@@ -1,13 +1,20 @@
-/* MCU1 gateway (Phase 1): CAN1 = fixed C3 bus1 (FDCAN1, normal mode, no application TX),
- * CAN2 = car port (FDCAN2, hardware bus monitoring), SPI1 master to MCU2 (CAN3/CAN4),
- * Config v3 A/B Flash store, passive 3-bus line identification, USB CDC management + capture. */
+/* MCU1 gateway (Phase 2, flashed onto 2077308F4D4D):
+ *   FDCAN1 = CAN3 car port (hardware bus monitoring, 0-TX)
+ *   FDCAN2 = CAN4 fixed C3 bus1 (normal mode, auto-retransmission; the only TX port, FORWARD_ACTIVE only)
+ *   SPI1 master to MCU2 (CAN1/CAN2), Config v4 A/B Flash store, strict-bijection line identification
+ *   over CAN1..CAN3, forward router + ID remapper -> CAN4, R1-R4 telemetry, R5 blackbox,
+ *   R6 fault snapshot A/B Flash, USB CDC management + capture. */
+#include "gw_blackbox.h"
 #include "gw_board.h"
 #include "gw_can.h"
+#include "gw_fault_store.h"
 #include "gw_flash_stm32.h"
 #include "gw_line_id.h"
 #include "gw_mgmt.h"
 #include "gw_ota.h"
+#include "gw_router.h"
 #include "gw_spi_link.h"
+#include "gw_telemetry.h"
 #include "usb_device.h"
 #include <string.h>
 
@@ -15,25 +22,57 @@
 #error "mcu1_gateway must be built with GW_MCU_ROLE=1"
 #endif
 
-static gw_can_frame_t s_can1_store[GW_CAN_RING_SLOTS], s_can2_store[GW_CAN_RING_SLOTS];
-static gw_can_frame_t s_spi_store[GW_CAN_RING_SLOTS], s_cap_store[GW_USB_RING_SLOTS];
-static gw_ring_t s_can1_ring, s_can2_ring, s_spi_ring, s_cap_ring;
-static gw_can_t s_can1, s_can2;
+#define TX_STALL_MS 50U /* frames older than this are aborted rather than delivered late to C3 */
+
+static gw_can_frame_t s_can3_store[GW_CAN_RING_SLOTS], s_c3rx_store[GW_CAN_RING_SLOTS];
+static gw_can_frame_t s_spi_store[GW_SPI_RING_SLOTS], s_cap_store[GW_USB_RING_SLOTS], s_tx_store[GW_TX_RING_SLOTS];
+static gw_ring_t s_can3_ring, s_c3rx_ring, s_spi_ring, s_cap_ring, s_tx_ring;
+static gw_can_t s_can3, s_c3;
 static gw_spi_master_t s_spi;
 static gw_flash_store_t s_store;
 static gw_config_t s_cfg;
 static uint8_t s_image[GW_CFG_IMAGE_SIZE];
 static uint8_t s_have_cfg;
+static uint8_t s_id_filter[GW_ID_FILTER_BYTES];
 static gw_line_id_t s_line;
+static gw_router_stats_t s_router;
+static gw_telemetry_t s_telem;
+static gw_blackbox_t s_bb;
+static gw_fault_store_t s_faults;
 static uint32_t s_map_epoch;
-static uint32_t s_rx_remote[2]; /* CAN3/CAN4 frames received via SPI */
+static uint32_t s_rx_remote[2]; /* CAN1/CAN2 frames received via SPI */
+static uint32_t s_tx_last_progress_ms, s_tx_prev_pending;
+static uint8_t s_prev_car_bo;
 
-static uint8_t mode(void) { return s_have_cfg ? GW_MODE_SAFE_LISTEN : GW_MODE_SAFE_UNCONFIGURED; }
+static uint8_t car_bus_off_mask(void)
+{
+  return (uint8_t)(((s_spi.slave_health & GW_HEALTH_BUSOFF_A) ? 0x02U : 0U) |
+                   ((s_spi.slave_health & GW_HEALTH_BUSOFF_B) ? 0x04U : 0U) | (s_can3.bus_off ? 0x08U : 0U));
+}
+
+static uint8_t mode(void)
+{
+  if (!s_have_cfg) return GW_MODE_SAFE_UNCONFIGURED;
+  if (s_line.state == GW_LINE_IDENTIFIED && !s_c3.bus_off && !car_bus_off_mask()) return GW_MODE_FORWARD_ACTIVE;
+  return GW_MODE_SAFE_LISTEN;
+}
+
+static uint8_t fault_reason(void)
+{
+  if (car_bus_off_mask() || s_c3.bus_off) return GW_FAULT_BUS_OFF;
+  if (s_line.state == GW_LINE_AMBIGUOUS) return GW_FAULT_LINE_AMBIGUOUS;
+  if (s_line.state == GW_LINE_MISMATCH) return GW_FAULT_LINE_MISMATCH;
+  return GW_FAULT_NONE;
+}
+
 static const uint8_t *cfg_image(void) { return s_have_cfg ? s_image : NULL; }
 
 static void apply_config(void)
 {
   GwLineId_Init(&s_line, s_have_cfg ? &s_cfg : NULL, HAL_GetTick());
+  GwTelemetry_Init(&s_telem, s_have_cfg ? &s_cfg : NULL);
+  if (s_have_cfg) GwConfig_BuildIdFilter(&s_cfg, s_id_filter);
+  else memset(s_id_filter, 0, sizeof(s_id_filter));
   s_spi.cfg_image = s_have_cfg ? s_image : NULL;
   s_spi.cfg_hash = s_have_cfg ? GwConfig_ImageHash(s_image) : 0U;
 }
@@ -55,6 +94,8 @@ static int cfg_commit(const uint8_t *image, uint32_t *hash)
   return GW_ST_OK;
 }
 
+static uint32_t total_drops(void) { return s_can3_ring.drops + s_c3rx_ring.drops + s_spi_ring.drops + s_spi.slave_drops; }
+
 static void fill_status(gw_status_t *st)
 {
   st->mode = mode();
@@ -62,53 +103,165 @@ static void fill_status(gw_status_t *st)
   memcpy(st->port_of_bus, s_line.port_of_bus, 3);
   st->config_hash = s_have_cfg ? GwConfig_ImageHash(s_image) : 0U;
   st->map_epoch = s_map_epoch;
-  st->rx_frames[0] = s_can1.rx;
-  st->rx_frames[1] = s_can2.rx;
-  st->rx_frames[2] = s_rx_remote[0];
-  st->rx_frames[3] = s_rx_remote[1];
-  st->drops = s_can1_ring.drops + s_can2_ring.drops + s_spi_ring.drops + s_spi.slave_drops;
-  st->bus_off_mask = (uint8_t)((s_can1.bus_off ? 0x02U : 0U) | (s_can2.bus_off ? 0x04U : 0U) |
-                               ((s_spi.slave_health & GW_HEALTH_BUSOFF_A) ? 0x08U : 0U) |
-                               ((s_spi.slave_health & GW_HEALTH_BUSOFF_B) ? 0x10U : 0U));
-  st->passive_mask = (uint8_t)((s_can1.passive ? 0x02U : 0U) | (s_can2.passive ? 0x04U : 0U) |
-                               ((s_spi.slave_health & GW_HEALTH_PASSIVE_A) ? 0x08U : 0U) |
-                               ((s_spi.slave_health & GW_HEALTH_PASSIVE_B) ? 0x10U : 0U));
+  st->rx_frames[0] = s_rx_remote[0];
+  st->rx_frames[1] = s_rx_remote[1];
+  st->rx_frames[2] = s_can3.rx;
+  st->rx_frames[3] = s_c3.rx;
+  st->drops = total_drops();
+  st->bus_off_mask = (uint8_t)(car_bus_off_mask() | (s_c3.bus_off ? 0x10U : 0U));
+  st->passive_mask = (uint8_t)(((s_spi.slave_health & GW_HEALTH_PASSIVE_A) ? 0x02U : 0U) |
+                               ((s_spi.slave_health & GW_HEALTH_PASSIVE_B) ? 0x04U : 0U) |
+                               (s_can3.passive ? 0x08U : 0U) | (s_c3.passive ? 0x10U : 0U));
   st->spi_ok = s_spi.rx_ok;
   st->spi_err = s_spi.rx_err;
   st->peer_seen = s_spi.slave_seen;
   st->peer_cfg_synced = (uint8_t)GwSpiMaster_CfgSynced(&s_spi);
-  st->tx_frames = s_can1.tx + s_can2.tx; /* Phase 1: always 0 */
-  st->hw_lost = s_can1.hw_lost + s_can2.hw_lost;
+  st->tx_frames = s_c3.tx + s_can3.tx; /* s_can3.tx is always 0: monitoring port */
+  st->hw_lost = s_can3.hw_lost + s_c3.hw_lost;
+  st->forwarded = s_router.forwarded;
+  st->remapped = s_router.remapped;
+  st->tx_drops = s_router.tx_drops;
 }
 
-static const gw_mgmt_hooks_t s_hooks = {fill_status, cfg_commit, cfg_image, mode};
+static uint16_t diag(uint8_t type, const uint8_t *p, uint16_t len, uint8_t *out)
+{
+  switch (type)
+  {
+    case GW_CMD_GET_TELEMETRY:
+      return GwTelemetry_EncodePage(&s_telem, len >= 1U ? p[0] : 0U, HAL_GetTick(), out);
+    case GW_CMD_BLACKBOX_CTRL:
+      if (len != 1U || p[0] < GW_BB_OP_FREEZE || p[0] > GW_BB_OP_CLEAR) break;
+      if (p[0] == GW_BB_OP_FREEZE) GwBlackbox_Freeze(&s_bb, GW_FAULT_MANUAL);
+      else if (p[0] == GW_BB_OP_RESUME) GwBlackbox_Resume(&s_bb);
+      else GwBlackbox_Clear(&s_bb);
+      return GwBlackbox_EncodeState(&s_bb, out);
+    case GW_CMD_BLACKBOX_READ:
+      if (len != 2U) break;
+      return GwBlackbox_EncodePage(&s_bb, gw_get_u16(p), out);
+    case GW_CMD_GET_FAULTS:
+      return GwFaultStore_EncodeReport(&s_faults, out);
+    default:
+      break;
+  }
+  out[0] = GW_ST_BAD_LEN;
+  return 1U;
+}
 
-static void drain(gw_ring_t *r, int observe)
+static const gw_mgmt_hooks_t s_hooks = {fill_status, cfg_commit, cfg_image, mode, diag};
+
+/* Car-side frame (CAN1/CAN2 via SPI, CAN3 local): line-ID, blackbox, telemetry, forward to C3. */
+static void process_car(const gw_can_frame_t *f, uint32_t now_ms)
+{
+  if (f->port == GW_PORT_CAN1) s_rx_remote[0]++;
+  if (f->port == GW_PORT_CAN2) s_rx_remote[1]++;
+  GwLineId_Observe(&s_line, f);
+  if (!s_have_cfg || !GwIdFilter_Has(s_id_filter, f)) return;
+  GwBlackbox_Record(&s_bb, f);
+  if (s_line.state != GW_LINE_IDENTIFIED) return;
+  GwTelemetry_Observe(&s_telem, s_line.bus_of_port[f->port - GW_PORT_CAN1], f, now_ms);
+  if (mode() != GW_MODE_FORWARD_ACTIVE) return;
+  gw_can_frame_t out;
+  if (GwRouter_Forward(&s_cfg, s_line.bus_of_port, f, &out, &s_router) < 0) return;
+  if (GwRing_Push(&s_tx_ring, &out) != 0) s_router.tx_drops++;
+}
+
+static void drain(gw_ring_t *r, uint32_t now_ms)
 {
   gw_can_frame_t f;
   for (int i = 0; i < 64 && GwRing_Pop(r, &f) == 0; i++)
   {
-    if (observe) GwLineId_Observe(&s_line, &f);
-    if (f.port == GW_PORT_CAN3) s_rx_remote[0]++;
-    if (f.port == GW_PORT_CAN4) s_rx_remote[1]++;
+    if (GW_IS_CAR_PORT(f.port)) process_car(&f, now_ms);
     GwMgmt_Capture(&f);
   }
+}
+
+/* Feed the 3-deep CAN4 hardware FIFO from the forward queue; never deliver stale frames. */
+static void service_tx(uint32_t now_ms, uint32_t now_us)
+{
+  gw_can_frame_t f;
+  uint8_t m = mode();
+  if (m != GW_MODE_FORWARD_ACTIVE)
+  {
+    while (GwRing_Pop(&s_tx_ring, &f) == 0) {} /* left FORWARD_ACTIVE: discard queue */
+    (void)GwCan_TxAbort(&s_c3);
+    s_tx_prev_pending = 0U;
+    s_tx_last_progress_ms = now_ms;
+    return;
+  }
+  uint32_t pending = GwCan_TxPending(&s_c3);
+  if (pending == 0U || pending != s_tx_prev_pending)
+  {
+    s_tx_last_progress_ms = now_ms;
+  }
+  else if ((uint32_t)(now_ms - s_tx_last_progress_ms) >= TX_STALL_MS)
+  {
+    /* C3 not acknowledging: abort stalled hardware requests AND flush queued stale frames. */
+    s_router.tx_drops += GwCan_TxAbort(&s_c3);
+    while (GwRing_Pop(&s_tx_ring, &f) == 0) s_router.tx_drops++;
+    s_tx_last_progress_ms = now_ms;
+  }
+  uint32_t free_slots = GwCan_TxFree(&s_c3);
+  while (free_slots && GwRing_Pop(&s_tx_ring, &f) == 0)
+  {
+    if ((uint32_t)(now_us - f.ts_us) > TX_STALL_MS * 1000U)
+    {
+      s_router.tx_drops++;
+      continue;
+    }
+    if (GwCan_Transmit(&s_c3, &f, m) != 0) s_router.tx_drops++;
+    else free_slots--;
+  }
+  s_tx_prev_pending = GwCan_TxPending(&s_c3);
+}
+
+static void check_car_bus_off(uint32_t now_ms)
+{
+  uint8_t car_bo = car_bus_off_mask();
+  if (car_bo & ~s_prev_car_bo)
+  {
+    s_map_epoch++;
+    GwLineId_Restart(&s_line, now_ms);
+  }
+  s_prev_car_bo = car_bo;
+}
+
+static void on_fault(uint8_t reason, uint32_t now_ms)
+{
+  static gw_fault_record_t rec;
+  GwBlackbox_Freeze(&s_bb, reason);
+  memset(&rec, 0, sizeof(rec));
+  rec.reason = reason;
+  rec.line_state = s_line.state;
+  rec.bus_off_mask = (uint8_t)(car_bus_off_mask() | (s_c3.bus_off ? 0x10U : 0U));
+  rec.passive_mask = (uint8_t)(((s_spi.slave_health & GW_HEALTH_PASSIVE_A) ? 0x02U : 0U) |
+                               ((s_spi.slave_health & GW_HEALTH_PASSIVE_B) ? 0x04U : 0U) |
+                               (s_can3.passive ? 0x08U : 0U) | (s_c3.passive ? 0x10U : 0U));
+  rec.uptime_ms = now_ms;
+  rec.map_epoch = s_map_epoch;
+  rec.spi_err = s_spi.rx_err;
+  rec.drops = total_drops();
+  rec.hw_lost = s_can3.hw_lost + s_c3.hw_lost;
+  GwFaultRecord_FromBlackbox(&rec, &s_bb);
+  (void)GwFaultStore_Save(&s_faults, &rec, now_ms); /* rate limited: <= 1 Flash write per 60 s */
 }
 
 int main(void)
 {
   GwBoard_Init();
-  GwRing_Init(&s_can1_ring, s_can1_store, GW_CAN_RING_SLOTS);
-  GwRing_Init(&s_can2_ring, s_can2_store, GW_CAN_RING_SLOTS);
-  GwRing_Init(&s_spi_ring, s_spi_store, GW_CAN_RING_SLOTS);
+  GwRing_Init(&s_can3_ring, s_can3_store, GW_CAN_RING_SLOTS);
+  GwRing_Init(&s_c3rx_ring, s_c3rx_store, GW_CAN_RING_SLOTS);
+  GwRing_Init(&s_spi_ring, s_spi_store, GW_SPI_RING_SLOTS);
   GwRing_Init(&s_cap_ring, s_cap_store, GW_USB_RING_SLOTS);
+  GwRing_Init(&s_tx_ring, s_tx_store, GW_TX_RING_SLOTS);
   /* CAN first: listening within a few ms of reset (cold boot target < 150 ms). */
-  if (GwCan_Init(&s_can1, FDCAN1, GW_PORT_CAN1, 0U, &s_can1_ring) != 0) Error_Handler();
-  if (GwCan_Init(&s_can2, FDCAN2, GW_PORT_CAN2, 1U, &s_can2_ring) != 0) Error_Handler();
+  if (GwCan_Init(&s_can3, FDCAN1, GW_PORT_CAN3, 1U, &s_can3_ring) != 0) Error_Handler();
+  if (GwCan_Init(&s_c3, FDCAN2, GW_PORT_C3, 0U, &s_c3rx_ring) != 0) Error_Handler();
 
   GwSpiMaster_Init(&s_spi);
+  GwBlackbox_Clear(&s_bb);
   s_have_cfg = GwFlashStore_Load(&s_store, &g_gw_flash_stm32_ops, &s_cfg, s_image) == GW_STORE_OK;
   apply_config(); /* both slots empty/corrupt -> SAFE_UNCONFIGURED */
+  (void)GwFaultStore_Init(&s_faults, &g_gw_flash_stm32_ops);
   GwSpiLink_Init(1U);
 
   GwOta_ReleaseUsbDplus(); /* finish the board-hub D+ hold, CAN already receiving */
@@ -116,27 +269,31 @@ int main(void)
   MX_USB_Device_Init();
 
   uint32_t last_xfer_us = GwBoard_Micros(), interval_us = 1000U;
-  uint8_t xfer_active = 0U;
+  uint8_t xfer_active = 0U, prev_fault = GW_FAULT_NONE;
   for (;;)
   {
     uint32_t now_ms = HAL_GetTick(), now_us = GwBoard_Micros();
-    drain(&s_can1_ring, 0);
-    drain(&s_can2_ring, 1);
-    drain(&s_spi_ring, 1);
+    check_car_bus_off(now_ms); /* invalidate mapping before draining or queuing any CAN4 TX */
+    drain(&s_can3_ring, now_ms);
+    drain(&s_spi_ring, now_ms);
+    drain(&s_c3rx_ring, now_ms); /* C3 side: capture only, reverse path is Phase 3 */
+    service_tx(now_ms, now_us);
 
     int done = xfer_active ? GwSpiLink_MasterDone(now_ms) : 0;
     if (done)
     {
       xfer_active = 0U;
       if (done > 0) (void)GwSpiMaster_Receive(&s_spi, g_spi_rx, &s_spi_ring);
+      check_car_bus_off(now_ms);
       interval_us = (s_spi.slave_health & GW_HEALTH_BACKLOG) ? 500U : 1000U;
     }
     if (!xfer_active && (uint32_t)(now_us - last_xfer_us) >= interval_us)
     {
       s_spi.mode = mode();
       s_spi.map_epoch = s_map_epoch;
-      s_spi.drops = s_can1_ring.drops + s_can2_ring.drops + s_spi_ring.drops;
-      s_spi.health = (uint8_t)((s_can1.bus_off ? GW_HEALTH_BUSOFF_A : 0U) | (s_can2.bus_off ? GW_HEALTH_BUSOFF_B : 0U) |
+      s_spi.drops = s_can3_ring.drops + s_c3rx_ring.drops + s_spi_ring.drops;
+      s_spi.capture_all = (GwMgmt_CaptureMask() & ((1U << GW_PORT_CAN1) | (1U << GW_PORT_CAN2))) ? 1U : 0U;
+      s_spi.health = (uint8_t)((s_can3.bus_off ? GW_HEALTH_BUSOFF_A : 0U) | (s_c3.bus_off ? GW_HEALTH_BUSOFF_B : 0U) |
                                (s_have_cfg ? GW_HEALTH_CFG_VALID : 0U));
       GwSpiMaster_Build(&s_spi, g_spi_tx, now_us);
       if (GwSpiLink_MasterStart() == 0) xfer_active = 1U;
@@ -148,7 +305,13 @@ int main(void)
     if (st == GW_LINE_IDENTIFIED && prev != GW_LINE_IDENTIFIED) s_map_epoch++;
     if (st == GW_LINE_INCOMPLETE) GwLineId_Restart(&s_line, now_ms); /* bus asleep: keep listening */
 
-    GwCan_Service(&s_can1, now_ms);
+    uint8_t fault = fault_reason();
+    if (fault != GW_FAULT_NONE && prev_fault == GW_FAULT_NONE) on_fault(fault, now_ms);
+    prev_fault = fault;
+
+    GwCan_Service(&s_can3, now_ms);
+    GwCan_Service(&s_c3, now_ms);
+    GwBoard_LedService(now_ms, s_spi.slave_seen, mode(), fault != GW_FAULT_NONE);
     GwMgmt_Process();
   }
 }

@@ -5,8 +5,12 @@
   flash      AT+VER/AT+OTA -> ROM DFU -> full 256 KiB backup -> page-exact program of the
              application (<= 104 KiB) -> full 256 KiB readback compare -> leave -> post-boot check
 
-Bytes 0x0801A000..0x0803FFFF (fault slots, Config v3 slots, factory area) are never programmed;
+Bytes 0x0801A000..0x0803FFFF (fault slots, Config v4 slots, factory area) are never programmed;
 the readback must prove they are byte-identical to the pre-flash backup.
+
+Phase 2 physical roles: MCU1 = 2077308F4D4D (CAN3 + CAN4=C3), MCU2 = 206C387F4B4B (CAN1 + CAN2).
+Moving a board away from its Phase 1 provisional role needs --allow-role-change on calibrate and flash;
+serial, 104 KiB ceiling, backup, readback, factory SHA-256 and post-flash role checks still apply.
 """
 import argparse
 import hashlib
@@ -78,8 +82,9 @@ def cmd_calibrate(args):
     serial = args.serial or serial_from_port(port)
     kind, role, fw_serial, reply = identify(port)
     if kind == "gateway":
-        if role != args.role:
-            raise OtaError(f"refusing: firmware reports {role.upper()}, you asked for {args.role.upper()}")
+        if role != args.role and not args.allow_role_change:
+            raise OtaError(f"refusing: firmware reports {role.upper()}, you asked for {args.role.upper()} "
+                           "(pass --allow-role-change to migrate this board)")
         if serial and serial != fw_serial:
             raise OtaError(f"refusing: port serial {serial} != firmware serial {fw_serial}")
         serial = fw_serial
@@ -87,11 +92,19 @@ def cmd_calibrate(args):
         raise OtaError("cannot determine the 12-hex-char USB serial; pass --serial")
     manifest = load_manifest(args.manifest)
     devices = manifest.setdefault("devices", {})
-    if devices.get(serial, args.role) != args.role:
-        raise OtaError(f"refusing: {serial} is already bound to {devices[serial].upper()}")
-    for other, r in devices.items():
-        if r == args.role and other != serial:
-            raise OtaError(f"refusing: {args.role.upper()} is already bound to {other}")
+    holders = [other for other, r in devices.items() if r == args.role and other != serial]
+    if not args.allow_role_change:
+        if devices.get(serial, args.role) != args.role:
+            raise OtaError(f"refusing: {serial} is already bound to {devices[serial].upper()} "
+                           "(pass --allow-role-change to migrate)")
+        if holders:
+            raise OtaError(f"refusing: {args.role.upper()} is already bound to {holders[0]}")
+    else:
+        if devices.get(serial, args.role) != args.role:
+            print(f"role change: {serial} {devices[serial].upper()} -> {args.role.upper()}")
+        for other in holders:  # a role belongs to exactly one board: the previous holder must be re-calibrated
+            print(f"role change: unbinding {other} from {args.role.upper()} (calibrate it for its new role)")
+            del devices[other]
     devices[serial] = args.role
     Path(args.manifest).write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n")
     print(f"calibrated {serial} = {args.role.upper()} ({kind}: {reply.strip().decode(errors='replace')})")
@@ -148,8 +161,13 @@ def cmd_flash(args):
     if port_serial and port_serial != serial:
         raise OtaError(f"refusing: {port} belongs to {port_serial}, manifest binds {args.role.upper()} to {serial}")
     kind, fw_role, fw_serial, reply = identify(port)
-    if kind == "gateway" and (fw_role != args.role or fw_serial != serial):
-        raise OtaError(f"refusing: {port} runs {fw_role.upper()} SN={fw_serial}, expected {args.role.upper()} SN={serial}")
+    if kind == "gateway" and fw_serial != serial:
+        raise OtaError(f"refusing: {port} runs SN={fw_serial}, expected SN={serial}")
+    if kind == "gateway" and fw_role != args.role:
+        if not args.allow_role_change:
+            raise OtaError(f"refusing: {port} runs {fw_role.upper()} SN={fw_serial}, expected {args.role.upper()} "
+                           f"SN={serial} (pass --allow-role-change to migrate this board)")
+        print(f"role change: {serial} runs {fw_role.upper()} firmware, flashing the {args.role.upper()} image")
 
     backup = Path(args.backup_dir) if args.backup_dir else \
         Path(__file__).resolve().parent / "backups" / f"{serial}-{time.strftime('%Y%m%d-%H%M%S')}"
@@ -157,7 +175,7 @@ def cmd_flash(args):
     print(f"{serial} ({args.role.upper()}, {kind}) -> {image_kind} image {len(data)} bytes; backup in {backup}")
 
     if kind == "gateway":
-        role_id = 1 if args.role == "mcu1" else 2
+        role_id = 1 if fw_role == "mcu1" else 2  # the running firmware checks ENTER_OTA against its own role
         dev = gp.Device(str(port), timeout=2.0)
         try:
             body = dev.request("ENTER_OTA", bytes([0xA5, 0x5A, role_id]))
@@ -227,11 +245,15 @@ def main(argv=None):
     c.add_argument("--port", required=True)
     c.add_argument("--role", required=True, choices=["mcu1", "mcu2"])
     c.add_argument("--serial")
+    c.add_argument("--allow-role-change", action="store_true",
+                   help="explicitly move this board (and the role binding) to a different MCU role")
     f = sub.add_parser("flash")
     f.add_argument("--role", required=True, choices=["mcu1", "mcu2"])
     f.add_argument("--bin", required=True)
     f.add_argument("--port")
     f.add_argument("--backup-dir")
+    f.add_argument("--allow-role-change", action="store_true",
+                   help="allow flashing a board whose running gateway firmware reports the other role")
     args = ap.parse_args(argv)
     (cmd_calibrate if args.cmd == "calibrate" else cmd_flash)(args)
     return 0

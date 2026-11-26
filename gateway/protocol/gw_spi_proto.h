@@ -36,7 +36,8 @@ enum { GW_SPI_OK = 0, GW_SPI_E_MAGIC = -1, GW_SPI_E_VERSION = -2, GW_SPI_E_CRC =
 #define GW_HEALTH_DROPPED    0x10U /* at least one frame dropped since boot */
 #define GW_HEALTH_CFG_VALID  0x20U
 #define GW_HEALTH_BACKLOG    0x40U /* slave has more frames queued: master should poll sooner */
-#define GW_SPI_FLAG_SYNCED   0x01U /* master: ack_seq is meaningful */
+#define GW_SPI_FLAG_SYNCED      0x01U /* master: ack_seq is meaningful */
+#define GW_SPI_FLAG_CAPTURE_ALL 0x02U /* master: USB capture includes CAN1/CAN2 -> slave sends every frame */
 
 typedef struct
 {
@@ -63,6 +64,11 @@ typedef struct
   uint8_t mirror_image[GW_CFG_IMAGE_SIZE];
   uint8_t mirror_valid, send_cfg_ack;
   uint32_t mirror_hash, master_map_epoch;
+  uint8_t capture_all; /* last GW_SPI_FLAG_CAPTURE_ALL seen from the master */
+  /* Selective filter (built from the mirror on first use after every config change) */
+  uint8_t id_filter[GW_ID_FILTER_BYTES];
+  uint32_t filter_hash; /* mirror hash id_filter was built from, 0 = none */
+  uint32_t filtered;    /* frames withheld from SPI by the filter */
   /* Local status supplied by the application before each Build() */
   uint8_t health, mode;
   uint32_t drops;
@@ -72,6 +78,9 @@ typedef struct
 void GwSpiSlave_Init(gw_spi_slave_t *s, gw_ring_t *tx_ring);
 void GwSpiSlave_Receive(gw_spi_slave_t *s, const uint8_t in[GW_SPI_XFER_SIZE], uint32_t now_us);
 void GwSpiSlave_Build(gw_spi_slave_t *s, uint8_t out[GW_SPI_XFER_SIZE], uint32_t now_us);
+/* Queue a local car frame for MCU1. Without CAPTURE_ALL and with a valid mirror, only fingerprint /
+ * forward-rule IDs are queued. Returns 1 queued, 0 filtered out, -1 ring full (counted in drops). */
+int GwSpiSlave_Offer(gw_spi_slave_t *s, const gw_can_frame_t *f);
 
 typedef struct
 {
@@ -79,10 +88,10 @@ typedef struct
   uint16_t expect_seq, tx_seq;
   const uint8_t *cfg_image; /* active config image to mirror to MCU2, NULL = none */
   uint32_t cfg_hash, sync_hash, map_epoch, drops;
-  uint8_t mode, health;
+  uint8_t mode, health, capture_all;
   /* Last valid slave status */
   uint8_t slave_seen, slave_health, slave_mode;
-  uint16_t slave_cfg_progress;
+  uint16_t slave_cfg_progress, err_streak;
   uint32_t slave_hash, slave_drops, slave_map_epoch;
   uint32_t rx_ok, rx_err, rx_dup, rx_backpressure, frames_rx;
 } gw_spi_master_t;

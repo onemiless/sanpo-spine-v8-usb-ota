@@ -127,9 +127,13 @@ def check_app(app, role, errors):
     bad = sorted(n for n in elf.symbols if FORBIDDEN_SYMBOLS.search(n))
     check(not bad, f"forbidden symbols linked: {bad}")
     check(b"GW331" not in binary and b"gw331" not in binary, "GW331 string present")
-    # Phase 1 is 0-TX: no FDCAN TX API may even be linked.
+    # Phase 2: MCU2 owns car ports CAN1/CAN2 only and must not link any FDCAN TX API. MCU1 may link exactly
+    # the TX FIFO queue call used for CAN4 (C3); dedicated TX buffers are never used.
     tx = sorted(n for n in elf.symbols if n.startswith("HAL_FDCAN_AddMessageToTx") or n == "HAL_FDCAN_EnableTxBufferRequest")
-    check(not tx, f"FDCAN TX functions linked in Phase 1: {tx}")
+    if role == "MCU2":
+        check(not tx, f"FDCAN TX functions linked in MCU2 (car-side 0-TX): {tx}")
+    else:
+        check(tx == ["HAL_FDCAN_AddMessageToTxFifoQ"], f"MCU1 must link only HAL_FDCAN_AddMessageToTxFifoQ, got {tx}")
     return {"flash": len(binary), "ram": ram_end - RAM_BASE}
 
 

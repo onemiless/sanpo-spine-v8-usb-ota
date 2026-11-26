@@ -91,6 +91,7 @@ void GwSpiSlave_Receive(gw_spi_slave_t *s, const uint8_t in[GW_SPI_XFER_SIZE], u
   s->rx_ok++;
   s->time_offset_us = (int32_t)(h.tx_time_us - now_us);
   s->master_map_epoch = h.map_epoch;
+  s->capture_all = (h.flags & GW_SPI_FLAG_CAPTURE_ALL) ? 1U : 0U;
   if (h.msg_type == GW_SPI_MSG_CFG_SYNC) slave_cfg_chunk(s, in + GW_SPI_HDR_SIZE);
 
   if (!(h.flags & GW_SPI_FLAG_SYNCED)) return;
@@ -148,6 +149,20 @@ void GwSpiSlave_Build(gw_spi_slave_t *s, uint8_t out[GW_SPI_XFER_SIZE], uint32_t
   s->send_seq++;
 }
 
+int GwSpiSlave_Offer(gw_spi_slave_t *s, const gw_can_frame_t *f)
+{
+  if (!s->capture_all && s->mirror_valid)
+  {
+    if (s->filter_hash != s->mirror_hash)
+    {
+      GwConfig_BuildIdFilter(&s->mirror, s->id_filter);
+      s->filter_hash = s->mirror_hash;
+    }
+    if (!GwIdFilter_Has(s->id_filter, f)) { s->filtered++; return 0; }
+  }
+  return GwRing_Push(s->tx_ring, f) == 0 ? 1 : -1;
+}
+
 /* ------------------------------------------------------------------ master (MCU1) */
 
 void GwSpiMaster_Init(gw_spi_master_t *m) { memset(m, 0, sizeof(*m)); }
@@ -167,7 +182,7 @@ void GwSpiMaster_Build(gw_spi_master_t *m, uint8_t out[GW_SPI_XFER_SIZE], uint32
   h.health = m->health;
   h.mode = m->mode;
   h.ack_seq = (uint16_t)(m->expect_seq - 1U);
-  h.flags = m->synced ? GW_SPI_FLAG_SYNCED : 0U;
+  h.flags = (uint8_t)((m->synced ? GW_SPI_FLAG_SYNCED : 0U) | (m->capture_all ? GW_SPI_FLAG_CAPTURE_ALL : 0U));
   if (m->cfg_image && m->slave_seen && m->slave_hash != m->cfg_hash)
   {
     if (m->sync_hash != m->cfg_hash)
@@ -194,7 +209,21 @@ int GwSpiMaster_Receive(gw_spi_master_t *m, const uint8_t in[GW_SPI_XFER_SIZE], 
   gw_spi_hdr_t h;
   int rc = GwSpi_Decode(in, &h);
   if (rc == GW_SPI_OK && (h.role != GW_ROLE_MCU2 || h.msg_type == GW_SPI_MSG_CFG_SYNC)) rc = GW_SPI_E_FORMAT;
-  if (rc != GW_SPI_OK) { m->rx_err++; return rc; }
+  if (rc != GW_SPI_OK)
+  {
+    m->rx_err++;
+    if (m->err_streak < 100U) m->err_streak++;
+    if (m->err_streak >= 100U)
+    {
+      m->slave_seen = 0U;
+      m->slave_health = 0U;
+      m->slave_mode = 0U;
+      m->slave_hash = 0U;
+      m->synced = 0U;
+    }
+    return rc;
+  }
+  m->err_streak = 0U;
   m->rx_ok++;
   m->slave_seen = 1U;
   m->slave_health = h.health;

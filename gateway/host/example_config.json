@@ -1,5 +1,5 @@
 {
-  "_comment": "Format example only. IDs below are placeholders, NOT verified vehicle fingerprints. Default firmware state is an empty table (SAFE_UNCONFIGURED).",
+  "_comment": "Format example only. IDs below are placeholders, NOT verified vehicle fingerprints. Default firmware state is an empty table (SAFE_UNCONFIGURED). Real vehicle config: hw4_modely_2024_config.json.",
   "revision": 1,
   "expected_port_map": {},
   "fingerprints": [
@@ -8,6 +8,6 @@
     {"logical_bus": "LOGICAL_BUS_3", "can_id": "0x303", "dlc": 4}
   ],
   "rules": [
-    {"dir": "forward", "src": "LOGICAL_BUS_1", "dst": "CAN1", "can_id": "0x120", "dlc": 0}
+    {"dir": "forward", "src": "LOGICAL_BUS_1", "dst": "C3", "can_id": "0x120", "dlc": 0, "remap_id": "0x520"}
   ]
 }

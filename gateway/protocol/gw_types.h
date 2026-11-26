@@ -6,37 +6,40 @@
 #include <stdint.h>
 
 #define GW_FW_VERSION_MAJOR 1U
-#define GW_FW_VERSION_MINOR 0U
+#define GW_FW_VERSION_MINOR 1U
 #define GW_FW_VERSION_PATCH 0U
 
 #ifndef GW_PHASE
-#define GW_PHASE 1U
+#define GW_PHASE 2U
 #endif
 
 /* Role 1 = MCU1 gateway, role 2 = MCU2 collector. */
 #define GW_ROLE_MCU1 1U
 #define GW_ROLE_MCU2 2U
 
-/* Neutral physical port IDs. CAN1 = fixed C3 bus1; CAN2..CAN4 = car-side ports. */
+/* Neutral physical port IDs (enclosure silkscreen). CAN1..CAN3 = car-side ports (always 0-TX in
+ * Phase 2); CAN4 = fixed C3 bus1 (MCU1 FDCAN2), the only port that may ever transmit in Phase 2. */
 #define GW_PORT_NONE 0U
 #define GW_PORT_CAN1 1U
 #define GW_PORT_CAN2 2U
 #define GW_PORT_CAN3 3U
 #define GW_PORT_CAN4 4U
 #define GW_CAR_PORT_COUNT 3U
-#define GW_IS_CAR_PORT(p) ((p) >= GW_PORT_CAN2 && (p) <= GW_PORT_CAN4)
+#define GW_PORT_C3 GW_PORT_CAN4
+#define GW_IS_CAR_PORT(p) ((p) >= GW_PORT_CAN1 && (p) <= GW_PORT_CAN3)
 
-/* Configurable logical bus slots (meaning is defined only by the loaded Config v3). */
+/* Configurable logical bus slots (meaning is defined only by the loaded Config v4). */
 #define GW_LOGICAL_BUS_1 0x11U
 #define GW_LOGICAL_BUS_2 0x12U
 #define GW_LOGICAL_BUS_3 0x13U
 #define GW_LOGICAL_BUS_COUNT 3U
 #define GW_IS_LOGICAL_BUS(b) ((b) >= GW_LOGICAL_BUS_1 && (b) <= GW_LOGICAL_BUS_3)
 
-/* Operating modes. Phase 1 firmware can only ever be in a SAFE_* mode. */
+/* Operating modes. FORWARD_ACTIVE = valid Config v4 + line IDENTIFIED + C3 port not bus-off:
+ * the only mode in which MCU1 may transmit, and only on CAN4 (C3). */
 #define GW_MODE_SAFE_UNCONFIGURED 0U
 #define GW_MODE_SAFE_LISTEN       1U
-#define GW_MODE_ACTIVE            2U /* not reachable in Phase 1 */
+#define GW_MODE_FORWARD_ACTIVE    2U
 
 #define GW_FRAME_FLAG_EXT 0x01U
 #define GW_FRAME_FLAG_RTR 0x02U

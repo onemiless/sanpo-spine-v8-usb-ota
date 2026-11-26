@@ -1,6 +1,9 @@
-/* Passive 3-bus identification: maps LOGICAL_BUS_1..3 onto physical car ports CAN2..CAN4
- * using an exclusive (logical_bus, can_id, exact_dlc) fingerprint table from Config v3.
- * Strict bijection or fail closed. Observing never transmits anything. */
+/* Passive 3-bus identification: maps LOGICAL_BUS_1..3 onto physical car ports CAN1..CAN3
+ * using an exclusive (logical_bus, can_id, exact_dlc) fingerprint table from Config v4.
+ * Strict bijection or fail closed. Observing never transmits anything.
+ *
+ * A port qualifies for logical bus b only when it saw hits from b alone and at least
+ * min(3, n_cfg(b)) distinct fingerprints of b, each >= (n_cfg(b) >= 2 ? 2 : 1) times. */
 #ifndef GW_LINE_ID_H
 #define GW_LINE_ID_H
 
@@ -16,7 +19,7 @@ enum
   GW_LINE_PENDING = 1,
   GW_LINE_IDENTIFIED = 2,
   GW_LINE_AMBIGUOUS = 3,    /* cross-bus hits on a port, or two ports claim one logical bus */
-  GW_LINE_INCOMPLETE = 4,   /* at least one car port produced no fingerprint hit */
+  GW_LINE_INCOMPLETE = 4,   /* at least one car port silent or not (yet) qualified */
   GW_LINE_MISMATCH = 5      /* bijection found but differs from configured expected_port_map */
 };
 
@@ -28,8 +31,10 @@ typedef struct
   uint8_t state;
   uint32_t started_ms;
   uint32_t hits[GW_CAR_PORT_COUNT][GW_LOGICAL_BUS_COUNT];
+  uint8_t fp_hits[GW_CAR_PORT_COUNT][GW_CFG_MAX_FPS]; /* per-fingerprint hits, saturating at 255 */
   uint32_t ignored;
-  uint8_t port_of_bus[GW_LOGICAL_BUS_COUNT]; /* valid when IDENTIFIED */
+  uint8_t port_of_bus[GW_LOGICAL_BUS_COUNT]; /* valid when IDENTIFIED: CAN1..CAN3 */
+  uint8_t bus_of_port[GW_CAR_PORT_COUNT];    /* valid when IDENTIFIED: LOGICAL_BUS_1..3 */
 } gw_line_id_t;
 
 void GwLineId_Init(gw_line_id_t *ctx, const gw_config_t *cfg, uint32_t now_ms); /* cfg may be NULL */

@@ -20,6 +20,10 @@
 enum
 {
   GW_CMD_GET_IDENTITY = 0x01, GW_CMD_GET_STATUS = 0x02, GW_CMD_SET_CAPTURE = 0x03,
+  GW_CMD_GET_TELEMETRY = 0x04,  /* MCU1: start u8 -> see GwTelemetry_EncodePage */
+  GW_CMD_BLACKBOX_CTRL = 0x05,  /* MCU1: op u8 (1 freeze, 2 resume, 3 clear) -> GwBlackbox_EncodeState */
+  GW_CMD_BLACKBOX_READ = 0x06,  /* MCU1: start u16 -> GwBlackbox_EncodePage */
+  GW_CMD_GET_FAULTS = 0x07,     /* MCU1: no payload -> GwFaultStore_EncodeReport */
   GW_CMD_CFG_BEGIN = 0x10, GW_CMD_CFG_WRITE_CHUNK = 0x11, GW_CMD_CFG_COMMIT = 0x12,
   GW_CMD_CFG_ABORT = 0x13, GW_CMD_CFG_READ_CHUNK = 0x14,
   GW_CMD_ENTER_OTA = 0x20,
@@ -62,13 +66,13 @@ int GwUsbParser_Feed(gw_usb_parser_t *p, uint8_t byte, gw_usb_msg_t *msg);
 /* Returns total encoded size, or 0 if it does not fit in cap / payload too long. */
 size_t GwUsb_Encode(uint8_t *out, size_t cap, uint8_t type, uint8_t seq, const uint8_t *payload, uint16_t len);
 
-/* GET_STATUS response payload (identical layout on MCU1 and MCU2), 59 bytes:
+/* GET_STATUS response payload (identical layout on MCU1 and MCU2), 71 bytes:
  *  0 role | 1 mode | 2 line_state | 3 port_of_bus[3] | 6 config_hash u32 | 10 map_epoch u32 |
  * 14 uptime_ms u32 | 18 rx_frames[4] u32 (CAN1..CAN4, 0 = not observed) | 34 drops u32 |
  * 38 bus_off_mask u8 | 39 passive_mask u8 (bit n = CANn) | 40 spi_ok u32 | 44 spi_err u32 |
- * 48 peer_seen u8 | 49 peer_cfg_synced u8 | 50 capture_mask u8 | 51 tx_frames u32 (Phase 1: 0) |
- * 55 hw_lost u32 (FDCAN RX FIFO overruns) */
-#define GW_STATUS_SIZE 59U
+ * 48 peer_seen u8 | 49 peer_cfg_synced u8 | 50 capture_mask u8 | 51 tx_frames u32 (CAN4 only) |
+ * 55 hw_lost u32 (FDCAN RX FIFO overruns) | 59 forwarded u32 | 63 remapped u32 | 67 tx_drops u32 */
+#define GW_STATUS_SIZE 71U
 typedef struct
 {
   uint8_t role, mode, line_state, port_of_bus[3];
@@ -77,6 +81,7 @@ typedef struct
   uint32_t spi_ok, spi_err;
   uint8_t peer_seen, peer_cfg_synced, capture_mask;
   uint32_t tx_frames, hw_lost;
+  uint32_t forwarded, remapped, tx_drops;
 } gw_status_t;
 void GwStatus_Encode(const gw_status_t *s, uint8_t out[GW_STATUS_SIZE]);
 

@@ -1,8 +1,8 @@
 /* SANPO SPINE V8 gateway linker script (MCU1 and MCU2), STM32G0B1RCTx.
  *
  *   0x08000000 .. 0x08019FFF  104 KiB  application (hard ceiling 0x0801A000)
- *   0x0801A000 .. 0x0801AFFF    4 KiB  fault / bus-off snapshot slots A/B (reserved)
- *   0x0801B000 .. 0x0801BFFF    4 KiB  Config v3 slot A (0x0801B000) / slot B (0x0801B800)
+ *   0x0801A000 .. 0x0801AFFF    4 KiB  R6 fault / bus-off snapshot slot A (0x0801A000) / slot B (0x0801A800)
+ *   0x0801B000 .. 0x0801BFFF    4 KiB  Config v4 slot A (0x0801B000) / slot B (0x0801B800)
  *   0x0801C000 .. 0x0803FFFF  144 KiB  FACTORY PROTECTED: never erased or written
  */
 ENTRY(Reset_Handler)

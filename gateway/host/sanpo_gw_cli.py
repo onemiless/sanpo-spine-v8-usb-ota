@@ -1,12 +1,16 @@
 #!/usr/bin/env python3
-"""SANPO SPINE gateway Mac USB CLI: identity, status, cfg-write, cfg-read, capture.
+"""SANPO SPINE gateway Mac USB CLI: identity, status, cfg-write, cfg-read, capture, telemetry, blackbox, faults.
 
+MCU1 (gateway, CAN3 + CAN4=C3) = 2077308F4D4D, MCU2 (collector, CAN1 + CAN2) = 206C387F4B4B.
 Examples:
-  sanpo_gw_cli.py --port /dev/cu.usbmodem206C387F4B4B1 identity
-  sanpo_gw_cli.py --serial 206C387F4B4B status
-  sanpo_gw_cli.py --serial 206C387F4B4B cfg-write gateway/host/example_config.json
-  sanpo_gw_cli.py --serial 206C387F4B4B capture --duration 10 --ports 1,2,3,4 --out run1
-  sanpo_gw_cli.py --serial 206C387F4B4B capture --duration 30 --trigger-id 0x123 --pre-ms 2000 --post-ms 3000 --out ev
+  sanpo_gw_cli.py --port /dev/cu.usbmodem2077308F4D4D1 identity
+  sanpo_gw_cli.py --serial 2077308F4D4D status
+  sanpo_gw_cli.py --serial 2077308F4D4D cfg-write gateway/host/hw4_modely_2024_config.json
+  sanpo_gw_cli.py --serial 2077308F4D4D capture --duration 10 --ports 1,2,3,4 --out run1
+  sanpo_gw_cli.py --serial 2077308F4D4D capture --duration 30 --trigger-id 0x123 --pre-ms 2000 --post-ms 3000 --out ev
+  sanpo_gw_cli.py --serial 2077308F4D4D telemetry
+  sanpo_gw_cli.py --serial 2077308F4D4D blackbox --freeze --out bb1
+  sanpo_gw_cli.py --serial 2077308F4D4D faults
 """
 import argparse
 import datetime
@@ -70,7 +74,9 @@ def cmd_cfg_read(dev, args):
 def cmd_cfg_write(dev, args):
     src = Path(args.config)
     image = src.read_bytes() if src.suffix == ".bin" else gp.encode_config(gp.config_from_json(json.loads(src.read_text())))
-    gp.decode_config(image)  # local sanity (firmware runs the authoritative static validator)
+    verdict = gp.validate_config(gp.decode_config(image))  # local mirror; firmware runs the authoritative validator
+    if verdict != "OK":
+        raise SystemExit(f"cfg-write: config rejected locally by the static validator: {verdict}")
     if dev.request("CFG_BEGIN", struct.pack("<H", len(image)))[0] != 0:
         raise SystemExit("CFG_BEGIN rejected")
     for off in range(0, len(image), gp.CFG_CHUNK):
@@ -91,6 +97,56 @@ def cmd_cfg_write(dev, args):
     print(f"cfg-write OK: {len(image)} bytes committed, read back byte-for-byte, config_hash 0x{hash_dev:08X}")
     print(gp.format_config(gp.decode_config(readback)))
     return hash_dev
+
+
+def cmd_telemetry(dev, args):
+    pages, start = [], 0
+    while True:
+        body = dev.request("GET_TELEMETRY", bytes([start]))
+        pages.append(body)
+        start += body[3]
+        if body[0] != 0 or body[3] == 0 or start >= body[1]:
+            break
+    entries = gp.decode_telemetry(pages)
+    print(f"{'bus':<14} {'id':<6} dlc {'data':<17} {'rx':>8} {'age_ms':>8}")
+    for e in entries:
+        age = "-" if e["age_ms"] is None else e["age_ms"]
+        print(f"{e['logical_bus']:<14} {e['can_id']:<6} {e['dlc']:>3} {e['data']:<17} {e['rx_count']:>8} {age:>8}")
+    return entries
+
+
+def cmd_blackbox(dev, args):
+    for op in ("freeze", "resume", "clear"):
+        if getattr(args, op):
+            state = gp.decode_blackbox_state(dev.request("BLACKBOX_CTRL", bytes([gp.BB_OPS[op]])))
+            break
+    else:
+        state = gp.decode_blackbox_page(dev.request("BLACKBOX_READ", struct.pack("<H", 0xFFFF)))[0]
+    print(json.dumps(state))
+    if not args.out:
+        return state
+    if not state["frozen"]:
+        print("warning: blackbox is live (not frozen); readout may shift while reading", file=sys.stderr)
+    records, start = [], 0
+    while True:
+        st, off, recs = gp.decode_blackbox_page(dev.request("BLACKBOX_READ", struct.pack("<H", start)))
+        if off != start or not recs:
+            break
+        records += recs
+        start += len(recs)
+    frames = unwrap(records)
+    with open(f"{args.out}.jsonl", "w") as fh:
+        for f in frames:
+            fh.write(json.dumps({k: f[k] for k in ("t", "ts_us", "port", "id", "ext", "rtr", "dlc", "data")}) + "\n")
+    write_asc(f"{args.out}.asc", frames, datetime.datetime.now())
+    print(f"blackbox: {len(frames)} frames -> {args.out}.jsonl, {args.out}.asc")
+    return frames
+
+
+def cmd_faults(dev, args):
+    rep = gp.decode_faults(dev.request("GET_FAULTS"))
+    print(json.dumps(rep, indent=2))
+    return rep
 
 
 def unwrap(frames):
@@ -183,7 +239,7 @@ def main(argv=None):
     sub.add_parser("identity")
     sub.add_parser("status")
     w = sub.add_parser("cfg-write")
-    w.add_argument("config", help="Config JSON (see example_config.json) or a raw 984-byte .bin image")
+    w.add_argument("config", help="Config v4 JSON (see hw4_modely_2024_config.json) or a raw 984-byte .bin image")
     r = sub.add_parser("cfg-read")
     r.add_argument("--out")
     c = sub.add_parser("capture")
@@ -194,11 +250,20 @@ def main(argv=None):
     c.add_argument("--trigger-port", type=int)
     c.add_argument("--pre-ms", type=int, default=1000)
     c.add_argument("--post-ms", type=int, default=1000)
+    sub.add_parser("telemetry", help="R1-R4 latest frame of each key forward ID (MCU1)")
+    b = sub.add_parser("blackbox", help="R5 narrow-ID blackbox (MCU1)")
+    g = b.add_mutually_exclusive_group()
+    g.add_argument("--freeze", action="store_true")
+    g.add_argument("--resume", action="store_true")
+    g.add_argument("--clear", action="store_true")
+    b.add_argument("--out", help="output prefix for .jsonl and .asc readout")
+    sub.add_parser("faults", help="R6 fault / bus-off snapshots from Flash A/B (MCU1)")
     args = ap.parse_args(argv)
     dev = gp.Device(resolve_port(args), timeout=args.timeout)
     try:
         {"identity": cmd_identity, "status": cmd_status, "cfg-write": cmd_cfg_write, "cfg-read": cmd_cfg_read,
-         "capture": cmd_capture}[args.cmd](dev, args)
+         "capture": cmd_capture, "telemetry": cmd_telemetry, "blackbox": cmd_blackbox,
+         "faults": cmd_faults}[args.cmd](dev, args)
     finally:
         dev.close()
     return 0

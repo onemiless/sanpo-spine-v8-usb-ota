@@ -65,6 +65,47 @@ void GwBoard_Init(void)
   TIM2->ARR = 0xFFFFFFFFUL;
   TIM2->EGR = TIM_EGR_UG;
   TIM2->CR1 = TIM_CR1_CEN;
+
+  /* LED1 = PA3, LED2 = PC5 (SANPO_USB_OTA/Core/Inc/main.h): keep Analog Hi-Z (OFF) until a fault. */
+  __HAL_RCC_GPIOA_CLK_ENABLE();
+  __HAL_RCC_GPIOC_CLK_ENABLE();
+  MODIFY_REG(GPIOA->MODER, GPIO_MODER_MODE3, GPIO_MODER_MODE3);
+  MODIFY_REG(GPIOC->MODER, GPIO_MODER_MODE5, GPIO_MODER_MODE5);
+}
+
+static void set_led_pin(GPIO_TypeDef *port, uint32_t pin_pos, uint8_t enable, uint8_t level)
+{
+  uint32_t shift = pin_pos * 2U;
+  if (!enable)
+  {
+    /* Analog Hi-Z keeps the LED guaranteed off regardless of active-high or active-low wiring. */
+    MODIFY_REG(port->MODER, 3UL << shift, 3UL << shift);
+    return;
+  }
+  port->BSRR = level ? (1UL << pin_pos) : (1UL << (pin_pos + 16U));
+  MODIFY_REG(port->MODER, 3UL << shift, 1UL << shift);
+}
+
+void GwBoard_LedService(uint32_t now_ms, uint8_t peer_seen, uint8_t mode, uint8_t fault)
+{
+  if (fault)
+  {
+    uint8_t lvl = (uint8_t)((now_ms / 100U) & 1U); /* 5 Hz fast blink on both LEDs */
+    set_led_pin(GPIOA, 3U, 1U, lvl);
+    set_led_pin(GPIOC, 5U, 1U, lvl);
+    return;
+  }
+  uint8_t degraded = (now_ms >= 3000U) && (!peer_seen || mode == GW_MODE_SAFE_UNCONFIGURED);
+  if (degraded)
+  {
+    uint8_t lvl = (uint8_t)((now_ms / 333U) & 1U); /* ~1.5 Hz slow blink on LED2 only */
+    set_led_pin(GPIOA, 3U, 0U, 0U);
+    set_led_pin(GPIOC, 5U, 1U, lvl);
+    return;
+  }
+  /* Healthy (including C3 offroad / normal boot grace): both LEDs completely OFF. */
+  set_led_pin(GPIOA, 3U, 0U, 0U);
+  set_led_pin(GPIOC, 5U, 0U, 0U);
 }
 
 uint32_t GwBoard_Micros(void) { return TIM2->CNT; }
