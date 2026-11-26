@@ -127,13 +127,16 @@ def check_app(app, role, errors):
     bad = sorted(n for n in elf.symbols if FORBIDDEN_SYMBOLS.search(n))
     check(not bad, f"forbidden symbols linked: {bad}")
     check(b"GW331" not in binary and b"gw331" not in binary, "GW331 string present")
-    # Phase 2: MCU2 owns car ports CAN1/CAN2 only and must not link any FDCAN TX API. MCU1 may link exactly
-    # the TX FIFO queue call used for CAN4 (C3); dedicated TX buffers are never used.
-    tx = sorted(n for n in elf.symbols if n.startswith("HAL_FDCAN_AddMessageToTx") or n == "HAL_FDCAN_EnableTxBufferRequest")
-    if role == "MCU2":
-        check(not tx, f"FDCAN TX functions linked in MCU2 (car-side 0-TX): {tx}")
-    else:
-        check(tx == ["HAL_FDCAN_AddMessageToTxFifoQ"], f"MCU1 must link only HAL_FDCAN_AddMessageToTxFifoQ, got {tx}")
+    # Phase 3: both MCUs may link exactly the TX FIFO queue call (MCU1: CAN4 forward + CAN3 reverse, MCU2:
+    # CAN1/CAN2 reverse); dedicated TX buffers are never used. Car ports reach normal mode only through the
+    # least-privilege switch GwCan_SetCarTxMode, behind GwTxGate_Allowed.
+    tx = sorted(n for n in elf.symbols if n.startswith("HAL_FDCAN_AddMessageToTx") or n == "HAL_FDCAN_EnableTxBufferRequest"
+                or n.startswith("HAL_FDCAN_AddMessageToTxBuffer"))
+    check(tx == ["HAL_FDCAN_AddMessageToTxFifoQ"], f"{role} must link only HAL_FDCAN_AddMessageToTxFifoQ, got {tx}")
+    for sym in ("GwCan_SetCarTxMode", "GwTxGate_Allowed"):
+        check(sym in elf.symbols, f"{sym} not linked")
+    check(("GwRouter_MatchReverse" if role == "MCU1" else "GwRouter_VerifyCarTx") in elf.symbols,
+          "reverse path safety check not linked")
     return {"flash": len(binary), "ram": ram_end - RAM_BASE}
 
 

@@ -6,19 +6,20 @@
 #include <stdint.h>
 
 #define GW_FW_VERSION_MAJOR 1U
-#define GW_FW_VERSION_MINOR 1U
+#define GW_FW_VERSION_MINOR 2U
 #define GW_FW_VERSION_PATCH 0U
 
 #ifndef GW_PHASE
-#define GW_PHASE 2U
+#define GW_PHASE 3U
 #endif
 
 /* Role 1 = MCU1 gateway, role 2 = MCU2 collector. */
 #define GW_ROLE_MCU1 1U
 #define GW_ROLE_MCU2 2U
 
-/* Neutral physical port IDs (enclosure silkscreen). CAN1..CAN3 = car-side ports (always 0-TX in
- * Phase 2); CAN4 = fixed C3 bus1 (MCU1 FDCAN2), the only port that may ever transmit in Phase 2. */
+/* Neutral physical port IDs (enclosure silkscreen). CAN1..CAN3 = car-side ports (hardware bus monitoring;
+ * Phase 3 switches a car port to normal mode only while it is a reverse-rule exit in BIDIR_ACTIVE);
+ * CAN4 = fixed C3 bus1 (MCU1 FDCAN2). */
 #define GW_PORT_NONE 0U
 #define GW_PORT_CAN1 1U
 #define GW_PORT_CAN2 2U
@@ -35,14 +36,17 @@
 #define GW_LOGICAL_BUS_COUNT 3U
 #define GW_IS_LOGICAL_BUS(b) ((b) >= GW_LOGICAL_BUS_1 && (b) <= GW_LOGICAL_BUS_3)
 
-/* Operating modes. FORWARD_ACTIVE = valid Config v4 + line IDENTIFIED + C3 port not bus-off:
- * the only mode in which MCU1 may transmit, and only on CAN4 (C3). */
+/* Operating modes. FORWARD_ACTIVE = valid Config v4 + line IDENTIFIED + no port bus-off: TX on CAN4 (C3)
+ * only. BIDIR_ACTIVE (Phase 3) = FORWARD_ACTIVE + Config flag ENABLE_REVERSE_TX + MCU2 mirror in sync:
+ * additionally allows TX on the car ports that are reverse-rule exits. */
 #define GW_MODE_SAFE_UNCONFIGURED 0U
 #define GW_MODE_SAFE_LISTEN       1U
 #define GW_MODE_FORWARD_ACTIVE    2U
+#define GW_MODE_BIDIR_ACTIVE      3U
 
 #define GW_FRAME_FLAG_EXT 0x01U
 #define GW_FRAME_FLAG_RTR 0x02U
+#define GW_FRAME_FLAG_TX  0x04U /* frame transmitted by the gateway (blackbox / capture direction tag) */
 
 typedef struct
 {
@@ -68,7 +72,7 @@ static inline uint32_t gw_get_u32(const uint8_t *p)
 }
 
 /* 18-byte frame record shared by SPI batches and USB CAN_FRAME streaming:
- * ts_us u32 | id u32 (bit31 EXT, bit30 RTR) | port u8 | dlc u8 | data[8]. */
+ * ts_us u32 | id u32 (bit31 EXT, bit30 RTR, bit29 TX) | port u8 | dlc u8 | data[8]. */
 #define GW_FRAME_RECORD_SIZE 18U
 void GwFrame_Encode(uint8_t *out, const gw_can_frame_t *f);
 int GwFrame_Decode(const uint8_t *in, gw_can_frame_t *f); /* 0 = ok, -1 = invalid */

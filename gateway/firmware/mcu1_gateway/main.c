@@ -1,8 +1,10 @@
-/* MCU1 gateway (Phase 2, flashed onto 2077308F4D4D):
- *   FDCAN1 = CAN3 car port (hardware bus monitoring, 0-TX)
- *   FDCAN2 = CAN4 fixed C3 bus1 (normal mode, auto-retransmission; the only TX port, FORWARD_ACTIVE only)
+/* MCU1 gateway (Phase 3, flashed onto 2077308F4D4D):
+ *   FDCAN1 = CAN3 car port (hardware bus monitoring; normal mode only while it is a reverse-rule exit
+ *            in BIDIR_ACTIVE)
+ *   FDCAN2 = CAN4 fixed C3 bus1 (normal mode, auto-retransmission; TX in FORWARD_ACTIVE / BIDIR_ACTIVE)
  *   SPI1 master to MCU2 (CAN1/CAN2), Config v4 A/B Flash store, strict-bijection line identification
- *   over CAN1..CAN3, forward router + ID remapper -> CAN4, R1-R4 telemetry, R5 blackbox,
+ *   over CAN1..CAN3, forward router + ID remapper -> CAN4, controlled single-exit reverse path
+ *   CAN4 -> CAN3 (local) / CAN1, CAN2 (SPI REV_TX to MCU2), R1-R4 telemetry, R5 blackbox,
  *   R6 fault snapshot A/B Flash, USB CDC management + capture. */
 #include "gw_blackbox.h"
 #include "gw_board.h"
@@ -22,11 +24,15 @@
 #error "mcu1_gateway must be built with GW_MCU_ROLE=1"
 #endif
 
-#define TX_STALL_MS 50U /* frames older than this are aborted rather than delivered late to C3 */
+#define TX_STALL_MS 50U     /* frames older than this are aborted rather than delivered late to C3 */
+#define CAR_TX_STALL_MS 20U /* car port not acknowledging reverse TX: abort, never retry late */
 
 static gw_can_frame_t s_can3_store[GW_CAN_RING_SLOTS], s_c3rx_store[GW_CAN_RING_SLOTS];
 static gw_can_frame_t s_spi_store[GW_SPI_RING_SLOTS], s_cap_store[GW_USB_RING_SLOTS], s_tx_store[GW_TX_RING_SLOTS];
-static gw_ring_t s_can3_ring, s_c3rx_ring, s_spi_ring, s_cap_ring, s_tx_ring;
+static gw_can_frame_t s_can3_tx_store[GW_REV_RING_SLOTS], s_rev_spi_store[GW_REV_RING_SLOTS];
+static gw_ring_t s_can3_ring, s_c3rx_ring, s_spi_ring, s_cap_ring, s_tx_ring, s_can3_tx_ring, s_rev_spi_ring;
+static gw_tx_watch_t s_c3_watch, s_can3_watch;
+static gw_rev_limiter_t s_rev_lim;
 static gw_can_t s_can3, s_c3;
 static gw_spi_master_t s_spi;
 static gw_flash_store_t s_store;
@@ -41,7 +47,6 @@ static gw_blackbox_t s_bb;
 static gw_fault_store_t s_faults;
 static uint32_t s_map_epoch;
 static uint32_t s_rx_remote[2]; /* CAN1/CAN2 frames received via SPI */
-static uint32_t s_tx_last_progress_ms, s_tx_prev_pending;
 static uint8_t s_prev_car_bo;
 
 static uint8_t car_bus_off_mask(void)
@@ -53,8 +58,16 @@ static uint8_t car_bus_off_mask(void)
 static uint8_t mode(void)
 {
   if (!s_have_cfg) return GW_MODE_SAFE_UNCONFIGURED;
-  if (s_line.state == GW_LINE_IDENTIFIED && !s_c3.bus_off && !car_bus_off_mask()) return GW_MODE_FORWARD_ACTIVE;
-  return GW_MODE_SAFE_LISTEN;
+  if (s_line.state != GW_LINE_IDENTIFIED || s_c3.bus_off || car_bus_off_mask()) return GW_MODE_SAFE_LISTEN;
+  /* Reverse TX needs the Config opt-in AND MCU2 holding the identical config (it re-verifies every frame). */
+  if ((s_cfg.flags & GW_CFG_FLAG_ENABLE_REVERSE_TX) && GwSpiMaster_CfgSynced(&s_spi)) return GW_MODE_BIDIR_ACTIVE;
+  return GW_MODE_FORWARD_ACTIVE;
+}
+
+static uint8_t car_tx_mask(void)
+{
+  return (uint8_t)(((s_spi.slave_flags & GW_SPI_SLAVE_FLAG_TX_A) ? 0x02U : 0U) |
+                   ((s_spi.slave_flags & GW_SPI_SLAVE_FLAG_TX_B) ? 0x04U : 0U) | (s_can3.monitoring ? 0U : 0x08U));
 }
 
 static uint8_t fault_reason(void)
@@ -75,6 +88,8 @@ static void apply_config(void)
   else memset(s_id_filter, 0, sizeof(s_id_filter));
   s_spi.cfg_image = s_have_cfg ? s_image : NULL;
   s_spi.cfg_hash = s_have_cfg ? GwConfig_ImageHash(s_image) : 0U;
+  GwSpiMaster_FlushRev(&s_spi);
+  GwRevLimiter_Reset(&s_rev_lim);
 }
 
 static int cfg_commit(const uint8_t *image, uint32_t *hash)
@@ -116,11 +131,16 @@ static void fill_status(gw_status_t *st)
   st->spi_err = s_spi.rx_err;
   st->peer_seen = s_spi.slave_seen;
   st->peer_cfg_synced = (uint8_t)GwSpiMaster_CfgSynced(&s_spi);
-  st->tx_frames = s_c3.tx + s_can3.tx; /* s_can3.tx is always 0: monitoring port */
+  st->tx_frames = s_c3.tx + s_can3.tx; /* CAN3 transmits only reverse frames in BIDIR_ACTIVE */
   st->hw_lost = s_can3.hw_lost + s_c3.hw_lost;
   st->forwarded = s_router.forwarded;
   st->remapped = s_router.remapped;
   st->tx_drops = s_router.tx_drops;
+  st->rev_forwarded = s_router.rev_forwarded;
+  st->rev_remapped = s_router.rev_remapped;
+  st->rev_drops = s_router.rev_drops + s_router.rev_expired + s_spi.rev_expired;
+  st->rev_rejected = s_router.rev_rejected;
+  st->car_tx_mask = car_tx_mask();
 }
 
 static uint16_t diag(uint8_t type, const uint8_t *p, uint16_t len, uint8_t *out)
@@ -159,10 +179,32 @@ static void process_car(const gw_can_frame_t *f, uint32_t now_ms)
   GwBlackbox_Record(&s_bb, f);
   if (s_line.state != GW_LINE_IDENTIFIED) return;
   GwTelemetry_Observe(&s_telem, s_line.bus_of_port[f->port - GW_PORT_CAN1], f, now_ms);
-  if (mode() != GW_MODE_FORWARD_ACTIVE) return;
+  uint8_t m = mode();
+  if (m != GW_MODE_FORWARD_ACTIVE && m != GW_MODE_BIDIR_ACTIVE) return;
   gw_can_frame_t out;
   if (GwRouter_Forward(&s_cfg, s_line.bus_of_port, f, &out, &s_router) < 0) return;
   if (GwRing_Push(&s_tx_ring, &out) != 0) s_router.tx_drops++;
+}
+
+/* C3 frame: controlled reverse path (BIDIR_ACTIVE only) onto exactly one car port. */
+static void process_c3(const gw_can_frame_t *f)
+{
+  uint8_t m = mode();
+  if (m != GW_MODE_BIDIR_ACTIVE) return;
+  gw_can_frame_t out;
+  int ri = GwRouter_MatchReverse(&s_cfg, s_line.port_of_bus, f, &out, GW_PHASE, m);
+  if (ri == GW_REV_NO_MATCH) return;
+  if (ri < 0) { s_router.rev_rejected++; return; }
+  if (!GwRevLimiter_Allow(&s_rev_lim, (unsigned)ri, f->ts_us)) { s_router.rev_drops++; return; }
+  if (GwRing_Push(out.port == GW_PORT_CAN3 ? &s_can3_tx_ring : &s_rev_spi_ring, &out) != 0)
+  {
+    s_router.rev_drops++;
+    return;
+  }
+  s_router.rev_forwarded++;
+  if (s_cfg.rules[ri].remap_id && s_cfg.rules[ri].remap_id != s_cfg.rules[ri].can_id) s_router.rev_remapped++;
+  out.flags |= GW_FRAME_FLAG_TX;
+  GwBlackbox_Record(&s_bb, &out);
 }
 
 static void drain(gw_ring_t *r, uint32_t now_ms)
@@ -171,47 +213,23 @@ static void drain(gw_ring_t *r, uint32_t now_ms)
   for (int i = 0; i < 64 && GwRing_Pop(r, &f) == 0; i++)
   {
     if (GW_IS_CAR_PORT(f.port)) process_car(&f, now_ms);
+    else if (f.port == GW_PORT_C3) process_c3(&f);
     GwMgmt_Capture(&f);
   }
 }
 
-/* Feed the 3-deep CAN4 hardware FIFO from the forward queue; never deliver stale frames. */
+/* CAN4 forward queue and CAN3 reverse queue -> 3-deep hardware FIFOs; never deliver stale frames.
+ * Least privilege: CAN3 leaves bus monitoring only while it is a reverse exit in BIDIR_ACTIVE. */
 static void service_tx(uint32_t now_ms, uint32_t now_us)
 {
-  gw_can_frame_t f;
   uint8_t m = mode();
-  if (m != GW_MODE_FORWARD_ACTIVE)
-  {
-    while (GwRing_Pop(&s_tx_ring, &f) == 0) {} /* left FORWARD_ACTIVE: discard queue */
-    (void)GwCan_TxAbort(&s_c3);
-    s_tx_prev_pending = 0U;
-    s_tx_last_progress_ms = now_ms;
-    return;
-  }
-  uint32_t pending = GwCan_TxPending(&s_c3);
-  if (pending == 0U || pending != s_tx_prev_pending)
-  {
-    s_tx_last_progress_ms = now_ms;
-  }
-  else if ((uint32_t)(now_ms - s_tx_last_progress_ms) >= TX_STALL_MS)
-  {
-    /* C3 not acknowledging: abort stalled hardware requests AND flush queued stale frames. */
-    s_router.tx_drops += GwCan_TxAbort(&s_c3);
-    while (GwRing_Pop(&s_tx_ring, &f) == 0) s_router.tx_drops++;
-    s_tx_last_progress_ms = now_ms;
-  }
-  uint32_t free_slots = GwCan_TxFree(&s_c3);
-  while (free_slots && GwRing_Pop(&s_tx_ring, &f) == 0)
-  {
-    if ((uint32_t)(now_us - f.ts_us) > TX_STALL_MS * 1000U)
-    {
-      s_router.tx_drops++;
-      continue;
-    }
-    if (GwCan_Transmit(&s_c3, &f, m) != 0) s_router.tx_drops++;
-    else free_slots--;
-  }
-  s_tx_prev_pending = GwCan_TxPending(&s_c3);
+  if (m != GW_MODE_BIDIR_ACTIVE) GwSpiMaster_FlushRev(&s_spi);
+  s_router.tx_drops += GwCan_ServiceTxQueue(&s_c3, &s_tx_ring, &s_c3_watch, m, now_ms, now_us, TX_STALL_MS,
+                                            TX_STALL_MS * 1000U);
+  uint8_t need = s_line.state == GW_LINE_IDENTIFIED ? GwRouter_CarTxNeededMask(&s_cfg, s_line.port_of_bus, m) : 0U;
+  (void)GwCan_SetCarTxMode(&s_can3, (need & (1U << GW_PORT_CAN3)) != 0U);
+  s_router.rev_drops += GwCan_ServiceTxQueue(&s_can3, &s_can3_tx_ring, &s_can3_watch, m, now_ms, now_us,
+                                             CAR_TX_STALL_MS, GW_REV_MAX_AGE_US);
 }
 
 static void check_car_bus_off(uint32_t now_ms)
@@ -220,6 +238,7 @@ static void check_car_bus_off(uint32_t now_ms)
   if (car_bo & ~s_prev_car_bo)
   {
     s_map_epoch++;
+    GwSpiMaster_FlushRev(&s_spi);
     GwLineId_Restart(&s_line, now_ms);
   }
   s_prev_car_bo = car_bo;
@@ -253,11 +272,14 @@ int main(void)
   GwRing_Init(&s_spi_ring, s_spi_store, GW_SPI_RING_SLOTS);
   GwRing_Init(&s_cap_ring, s_cap_store, GW_USB_RING_SLOTS);
   GwRing_Init(&s_tx_ring, s_tx_store, GW_TX_RING_SLOTS);
+  GwRing_Init(&s_can3_tx_ring, s_can3_tx_store, GW_REV_RING_SLOTS);
+  GwRing_Init(&s_rev_spi_ring, s_rev_spi_store, GW_REV_RING_SLOTS);
   /* CAN first: listening within a few ms of reset (cold boot target < 150 ms). */
   if (GwCan_Init(&s_can3, FDCAN1, GW_PORT_CAN3, 1U, &s_can3_ring) != 0) Error_Handler();
   if (GwCan_Init(&s_c3, FDCAN2, GW_PORT_C3, 0U, &s_c3rx_ring) != 0) Error_Handler();
 
   GwSpiMaster_Init(&s_spi);
+  s_spi.rev_ring = &s_rev_spi_ring;
   GwBlackbox_Clear(&s_bb);
   s_have_cfg = GwFlashStore_Load(&s_store, &g_gw_flash_stm32_ops, &s_cfg, s_image) == GW_STORE_OK;
   apply_config(); /* both slots empty/corrupt -> SAFE_UNCONFIGURED */
@@ -276,7 +298,8 @@ int main(void)
     check_car_bus_off(now_ms); /* invalidate mapping before draining or queuing any CAN4 TX */
     drain(&s_can3_ring, now_ms);
     drain(&s_spi_ring, now_ms);
-    drain(&s_c3rx_ring, now_ms); /* C3 side: capture only, reverse path is Phase 3 */
+    drain(&s_c3rx_ring, now_ms); /* C3 side: reverse path in BIDIR_ACTIVE + capture */
+    now_us = GwBoard_Micros();
     service_tx(now_ms, now_us);
 
     int done = xfer_active ? GwSpiLink_MasterDone(now_ms) : 0;
@@ -291,6 +314,8 @@ int main(void)
     {
       s_spi.mode = mode();
       s_spi.map_epoch = s_map_epoch;
+      if (s_line.state == GW_LINE_IDENTIFIED) memcpy(s_spi.port_of_bus, s_line.port_of_bus, 3);
+      else memset(s_spi.port_of_bus, 0, 3);
       s_spi.drops = s_can3_ring.drops + s_c3rx_ring.drops + s_spi_ring.drops;
       s_spi.capture_all = (GwMgmt_CaptureMask() & ((1U << GW_PORT_CAN1) | (1U << GW_PORT_CAN2))) ? 1U : 0U;
       s_spi.health = (uint8_t)((s_can3.bus_off ? GW_HEALTH_BUSOFF_A : 0U) | (s_c3.bus_off ? GW_HEALTH_BUSOFF_B : 0U) |

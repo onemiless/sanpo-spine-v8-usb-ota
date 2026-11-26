@@ -1,0 +1,1572 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#0b0f14">
+<meta name="color-scheme" content="dark">
+<title>SANPO Gateway Studio</title>
+<style>
+:root {
+  --bg: #0b0f14; --panel: #121821; --panel2: #171f2a; --line: #243041; --line2: #2f3d52;
+  --text: #e6edf3; --muted: #8b98a9; --acc: #3fb6ff; --acc2: #1f6feb;
+  --ok: #2ecc71; --warn: #f5a524; --err: #ff5c5c; --rev: #c084fc;
+  --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
+}
+* { box-sizing: border-box; }
+html { -webkit-text-size-adjust: 100%; }
+body { margin: 0; background: var(--bg); color: var(--text);
+  font: 14px/1.45 -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", system-ui, sans-serif; }
+.mono, input.mono, code { font-family: var(--mono); }
+code { background: var(--panel2); padding: 1px 5px; border-radius: 4px; font-size: 12px; }
+a { color: var(--acc); }
+header.top { position: sticky; top: 0; z-index: 30; background: rgba(11, 15, 20, .94); backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px); border-bottom: 1px solid var(--line);
+  padding: max(10px, env(safe-area-inset-top)) 16px 0; }
+.bar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; max-width: 1280px; margin: 0 auto; }
+.brand { font-weight: 700; font-size: 16px; letter-spacing: .2px; margin-right: auto; white-space: nowrap; }
+.brand b { color: var(--acc); }
+.brand small { color: var(--muted); font-weight: 500; margin-left: 6px; font-size: 12px; }
+.conn { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.note { max-width: 1280px; margin: 6px auto 0; color: var(--muted); font-size: 12px; }
+.note b { color: var(--text); font-weight: 600; }
+.tabs { display: flex; gap: 2px; overflow-x: auto; max-width: 1280px; margin: 8px auto 0; scrollbar-width: none; }
+.tabs::-webkit-scrollbar { display: none; }
+.tabs button { background: none; border: 0; border-bottom: 2px solid transparent; border-radius: 0; color: var(--muted);
+  padding: 8px 12px; white-space: nowrap; min-height: 40px; font-size: 14px; }
+.tabs button.on { color: var(--text); border-bottom-color: var(--acc); }
+main { max-width: 1280px; margin: 0 auto; padding: 14px 16px calc(60px + env(safe-area-inset-bottom)); }
+section[hidden] { display: none !important; }
+.card { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 14px; margin-bottom: 12px; min-width: 0; }
+.card h3 { margin: 0 0 10px; font-size: 14px; font-weight: 600; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.card h3 .sp { margin-left: auto; }
+.grid { display: grid; gap: 12px; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); }
+.grid > .card { margin-bottom: 0; }
+.row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.muted { color: var(--muted); }
+.small { font-size: 12px; }
+button, select, input { font: inherit; color: var(--text); }
+button { background: var(--panel2); border: 1px solid var(--line2); border-radius: 8px; padding: 6px 12px; min-height: 36px;
+  cursor: pointer; white-space: nowrap; touch-action: manipulation; }
+button:hover:not(:disabled) { border-color: var(--acc); }
+button:disabled { opacity: .45; cursor: not-allowed; }
+button.primary { background: var(--acc2); border-color: var(--acc2); color: #fff; }
+button.danger { color: var(--err); border-color: rgba(255, 92, 92, .45); }
+button.danger.solid { background: #b42323; color: #fff; border-color: #b42323; }
+button.ghost { background: none; }
+button.mini { min-height: 30px; padding: 3px 9px; font-size: 12px; }
+select, input[type=text], input[type=number], input:not([type]) { background: #0e141c; border: 1px solid var(--line2);
+  border-radius: 8px; padding: 6px 8px; min-height: 36px; width: 100%; min-width: 0; font-size: 16px; }
+input:focus, select:focus { outline: 2px solid rgba(63, 182, 255, .5); outline-offset: 0; border-color: var(--acc); }
+input:disabled, select:disabled { opacity: .55; }
+label.chk { display: inline-flex; gap: 6px; align-items: center; cursor: pointer; user-select: none; }
+.pill { display: inline-flex; align-items: center; gap: 5px; border-radius: 999px; padding: 2px 10px; font-size: 12px;
+  border: 1px solid var(--line2); background: var(--panel2); white-space: nowrap; }
+.pill.ok { color: var(--ok); border-color: rgba(46, 204, 113, .45); }
+.pill.warn { color: var(--warn); border-color: rgba(245, 165, 36, .5); }
+.pill.err { color: var(--err); border-color: rgba(255, 92, 92, .5); }
+.pill.info { color: var(--acc); border-color: rgba(63, 182, 255, .45); }
+.pill.rev { color: var(--rev); border-color: rgba(192, 132, 252, .5); }
+.dot { width: 8px; height: 8px; border-radius: 50%; background: currentColor; display: inline-block; }
+.badge-mode { font-size: 18px; font-weight: 700; padding: 6px 14px; border-radius: 10px; display: inline-block; font-family: var(--mono); }
+.m-BIDIR_ACTIVE { background: rgba(192, 132, 252, .16); color: var(--rev); }
+.m-FORWARD_ACTIVE { background: rgba(46, 204, 113, .14); color: var(--ok); }
+.m-SAFE_LISTEN { background: rgba(63, 182, 255, .14); color: var(--acc); }
+.m-SAFE_UNCONFIGURED, .m-none { background: var(--panel2); color: var(--muted); }
+dl.kv { display: grid; grid-template-columns: max-content 1fr; gap: 4px 12px; margin: 0; }
+dl.kv dt { color: var(--muted); }
+dl.kv dd { margin: 0; font-family: var(--mono); word-break: break-all; }
+.stats { display: grid; grid-template-columns: repeat(auto-fill, minmax(120px, 1fr)); gap: 8px; }
+.stat { background: var(--panel2); border-radius: 8px; padding: 8px 10px; }
+.stat .k { color: var(--muted); font-size: 11px; }
+.stat .v { font-family: var(--mono); font-size: 16px; font-weight: 600; }
+.txport { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 8px 10px; border-radius: 8px;
+  background: var(--panel2); margin-bottom: 6px; }
+.banner { border-radius: 10px; padding: 10px 12px; margin-bottom: 12px; display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+.banner.ok { background: rgba(46, 204, 113, .1); border: 1px solid rgba(46, 204, 113, .4); color: #b8f5cf; }
+.banner.err { background: rgba(255, 92, 92, .1); border: 1px solid rgba(255, 92, 92, .5); color: #ffd0d0; }
+.banner.warn { background: rgba(192, 132, 252, .1); border: 1px solid rgba(192, 132, 252, .5); color: #ead7ff; }
+.banner .sp { margin-left: auto; }
+.toolbar { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 12px; }
+.seg { display: inline-flex; background: var(--panel2); border: 1px solid var(--line2); border-radius: 9px; padding: 2px; overflow-x: auto; max-width: 100%; }
+.seg button { border: 0; background: none; min-height: 32px; padding: 4px 10px; border-radius: 7px; color: var(--muted); }
+.seg button.on { background: var(--acc2); color: #fff; }
+.seg button .n { opacity: .7; font-size: 11px; margin-left: 3px; }
+.switch { position: relative; display: inline-block; width: 46px; height: 26px; flex: none; }
+.switch input { opacity: 0; width: 0; height: 0; }
+.switch span { position: absolute; inset: 0; background: var(--line2); border-radius: 26px; transition: .15s; cursor: pointer; }
+.switch span::before { content: ""; position: absolute; width: 20px; height: 20px; left: 3px; top: 3px; background: #fff; border-radius: 50%; transition: .15s; }
+.switch input:checked + span { background: #b42323; }
+.switch input:checked + span::before { transform: translateX(20px); }
+.formgrid { display: grid; gap: 10px; grid-template-columns: 1fr 1fr; }
+.formgrid label > span, .rule label > span, .fp label > span { display: block; font-size: 11px; color: var(--muted); margin-bottom: 2px; }
+.ig { display: flex; gap: 4px; }
+.ig input { flex: 1; }
+/* rule rows: cards on phones, a table-like grid on desktop */
+.rules { display: flex; flex-direction: column; gap: 8px; }
+.rule { display: grid; gap: 8px; grid-template-columns: 1fr 1fr; padding: 10px; border: 1px solid var(--line);
+  border-left: 3px solid var(--acc); border-radius: 10px; background: var(--panel2);
+  grid-template-areas: "no ops" "dir dlc" "src dst" "id remap" "note note"; }
+.rule.rev { border-left-color: var(--rev); }
+.rule.err { border-color: var(--err); box-shadow: 0 0 0 1px var(--err) inset; }
+.rule.err2 { border-color: var(--warn); }
+.rule.flash { animation: flash 1.2s ease-out; }
+@keyframes flash { from { background: rgba(255, 92, 92, .35); } to { background: var(--panel2); } }
+.rule .f-no { grid-area: no; display: flex; align-items: center; gap: 6px; font-family: var(--mono); font-weight: 600; }
+.rule .f-dir { grid-area: dir; } .rule .f-src { grid-area: src; } .rule .f-dst { grid-area: dst; }
+.rule .f-id { grid-area: id; } .rule .f-dlc { grid-area: dlc; } .rule .f-remap { grid-area: remap; }
+.rule .f-note { grid-area: note; } .rule .f-ops { grid-area: ops; display: flex; gap: 4px; justify-content: flex-end; align-items: center; }
+.rule.head { display: none; }
+.slot { font-size: 10px; font-weight: 600; color: #0b0f14; background: var(--warn); padding: 0 5px; border-radius: 4px; }
+.rmk { font-size: 10px; color: var(--acc); border: 1px solid rgba(63, 182, 255, .45); padding: 0 4px; border-radius: 4px; }
+.fp { display: grid; gap: 8px; grid-template-columns: 52px 1fr 1fr 80px auto; align-items: end; padding: 8px 10px;
+  border: 1px solid var(--line); border-radius: 10px; background: var(--panel2); margin-bottom: 6px; }
+.fp.err { border-color: var(--err); }
+.fp .no { font-family: var(--mono); font-weight: 600; align-self: center; }
+table { border-collapse: collapse; width: 100%; }
+th, td { text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--line); vertical-align: middle; }
+th { color: var(--muted); font-weight: 500; font-size: 12px; white-space: nowrap; }
+td.mono { font-size: 12.5px; word-break: break-all; }
+tr.conflict td { background: rgba(255, 92, 92, .08); }
+.tblwrap { overflow-x: auto; }
+.drop { border: 1.5px dashed var(--line2); border-radius: 10px; padding: 16px; text-align: center; color: var(--muted); cursor: pointer; }
+.drop.over { border-color: var(--acc); color: var(--text); background: rgba(63, 182, 255, .06); }
+.log { font-family: var(--mono); font-size: 12px; background: #0e141c; border-radius: 8px; padding: 8px 10px; max-height: 160px;
+  overflow: auto; white-space: pre-wrap; margin-top: 8px; }
+.log:empty { display: none; }
+.progress { height: 4px; background: var(--line); border-radius: 4px; overflow: hidden; margin-top: 8px; }
+.progress i { display: block; height: 100%; background: var(--acc); width: 0; transition: width .2s linear; }
+#toast { position: fixed; left: 50%; bottom: calc(16px + env(safe-area-inset-bottom)); transform: translateX(-50%); z-index: 60;
+  display: flex; flex-direction: column; gap: 6px; width: min(520px, calc(100vw - 32px)); pointer-events: none; }
+.toast { background: #1d2733; border: 1px solid var(--line2); border-radius: 10px; padding: 10px 12px; box-shadow: 0 6px 24px rgba(0, 0, 0, .4); }
+.toast.err { border-color: var(--err); color: #ffd0d0; }
+.toast.ok { border-color: var(--ok); color: #c9f7da; }
+.modal { position: fixed; inset: 0; z-index: 50; background: rgba(0, 0, 0, .6); display: flex; align-items: center; justify-content: center; padding: 16px; }
+.modal[hidden] { display: none; }
+.modal .box { background: var(--panel); border: 1px solid var(--line2); border-radius: 14px; padding: 18px; width: min(520px, 100%); max-height: 90vh; overflow: auto; }
+.modal h4 { margin: 0 0 8px; font-size: 16px; }
+.modal .acts { display: flex; justify-content: flex-end; gap: 8px; margin-top: 14px; }
+.empty { color: var(--muted); text-align: center; padding: 18px; }
+@media (max-width: 719px) {
+  table.resp thead { display: none; }
+  table.resp tr { display: grid; grid-template-columns: 1fr 1fr; gap: 2px 10px; padding: 8px 10px; margin-bottom: 6px;
+    background: var(--panel2); border-radius: 10px; border: 1px solid var(--line); }
+  table.resp tr.conflict { border-color: var(--err); }
+  table.resp td { border: 0; padding: 2px 0; }
+  table.resp td::before { content: attr(data-l); display: block; font-size: 10.5px; color: var(--muted); font-family: inherit; }
+  table.resp td.wide { grid-column: 1 / -1; }
+  .fp { grid-template-columns: 40px 1fr 1fr; }
+  .fp .fpdlc { grid-column: 2; } .fp .fpdel { grid-column: 3; justify-self: end; }
+  .brand small { display: none; }
+}
+@media (min-width: 1024px) {
+  select, input[type=text], input[type=number], input:not([type]) { font-size: 13px; min-height: 32px; padding: 4px 7px; }
+  .rule { grid-template-columns: 66px 96px 134px 134px 86px 80px 206px minmax(120px, 1fr) 106px; align-items: center;
+    grid-template-areas: "no dir src dst id dlc remap note ops"; padding: 6px 8px; gap: 6px; border-radius: 8px; }
+  .rule label > span { display: none; }
+  .rule.head { display: grid; background: none; border: 0; border-left: 3px solid transparent; color: var(--muted); font-size: 12px; padding-top: 0; padding-bottom: 0; }
+  .formgrid { grid-template-columns: repeat(4, 1fr); }
+}
+</style>
+</head>
+<body>
+<header class="top">
+  <div class="bar">
+    <div class="brand"><b>SANPO</b> Gateway Studio<small>SPINE V8 · Phase 3 · Config v4</small></div>
+    <div class="conn">
+      <span id="connState" class="pill"><span class="dot"></span>未连接</span>
+      <button id="btnSerial" class="primary" hidden>USB 串口直连</button>
+      <button id="btnUsb" hidden>WebUSB 直连</button>
+      <span id="bridgeBox" class="row" hidden>
+        <select id="bridgePort" aria-label="桥接串口" style="width:auto;max-width:220px"></select>
+        <button id="btnBridge" class="primary">桥接连接</button>
+      </span>
+      <button id="btnDisconnect" class="danger" hidden>断开</button>
+    </div>
+  </div>
+  <div class="note" id="capNote"></div>
+  <nav class="tabs" id="tabs">
+    <button data-tab="status" class="on">总览与状态</button>
+    <button data-tab="rules">规则配置</button>
+    <button data-tab="scan">总线扫描</button>
+    <button data-tab="fps">指纹表</button>
+    <button data-tab="diag">实时诊断</button>
+  </nav>
+</header>
+
+<main>
+<!-- ============================================================ status -->
+<section id="tab-status">
+  <div class="toolbar">
+    <button id="btnRefresh">刷新</button>
+    <label class="chk"><input type="checkbox" id="autoStatus" checked> 自动刷新 1.5 s</label>
+    <span class="muted small" id="statusAge"></span>
+  </div>
+  <div class="grid">
+    <div class="card">
+      <h3>运行模式 <span class="sp" id="lineState"></span></h3>
+      <div id="modeBadge" class="badge-mode m-none">—</div>
+      <p class="muted small" id="modeHint" style="margin:8px 0 0">连接网关后显示。</p>
+    </div>
+    <div class="card">
+      <h3>设备身份</h3>
+      <dl class="kv" id="identity"><dt>状态</dt><dd>未连接</dd></dl>
+    </div>
+    <div class="card">
+      <h3>线路识别映射</h3>
+      <div id="lineMap" class="muted">—</div>
+    </div>
+    <div class="card">
+      <h3>车侧 TX 最小权限</h3>
+      <div id="carTx" class="muted">—</div>
+    </div>
+  </div>
+  <div class="card" style="margin-top:12px">
+    <h3>总线健康 <span class="sp" id="busPills"></span></h3>
+    <div class="stats" id="counters"></div>
+  </div>
+</section>
+
+<!-- ============================================================ rules -->
+<section id="tab-rules" hidden>
+  <div class="toolbar">
+    <button id="btnCfgRead">从网关读取当前配置</button>
+    <button id="btnImport">导入 JSON</button>
+    <button id="btnExport">导出 JSON</button>
+    <button id="btnDefault">载入默认模板</button>
+    <button id="btnCfgWrite" class="primary">写入网关并回读核验</button>
+    <input type="file" id="fileImport" accept=".json,application/json" hidden>
+  </div>
+  <div id="validBanner" class="banner ok">—</div>
+  <div id="revBanner" class="banner warn" hidden>
+    <b>反向发送已启用</b><span>写入后网关在 <code>BIDIR_ACTIVE</code> 下会把反向规则出口端口切到 Normal 模式（可发送、会 ACK）。仅限受控单出口反向规则，每条 ≤ 100 Hz、≤ 100 ms 时效。</span>
+  </div>
+  <div class="log" id="writeLog"></div>
+  <div class="card">
+    <h3>全局配置</h3>
+    <div class="formgrid">
+      <label><span>revision</span><div class="ig"><input id="gRev" type="number" min="0" max="4294967295" inputmode="numeric"><button id="btnRevBump" class="mini">+1</button></div></label>
+      <label><span>LOGICAL_BUS_1 期望端口</span><select id="gMap0" data-map="0"></select></label>
+      <label><span>LOGICAL_BUS_2 期望端口</span><select id="gMap1" data-map="1"></select></label>
+      <label><span>LOGICAL_BUS_3 期望端口</span><select id="gMap2" data-map="2"></select></label>
+    </div>
+    <div class="row" style="margin-top:12px;justify-content:space-between">
+      <button id="btnLockMap">一键锁定为当前实测映射</button>
+      <label class="chk"><span class="switch"><input type="checkbox" id="gRevTx"><span></span></span>
+        <span>reverse_tx_enabled <span class="muted small">（反向发送，默认关闭）</span></span></label>
+    </div>
+  </div>
+  <div class="toolbar" style="align-items:center">
+    <div class="seg" id="ruleFilter">
+      <button data-f="all" class="on">全部<span class="n"></span></button>
+      <button data-f="fwd">正向<span class="n"></span></button>
+      <button data-f="rev">反向<span class="n"></span></button>
+      <button data-f="remap">已改 ID<span class="n"></span></button>
+      <button data-f="telem">前 24 遥测<span class="n"></span></button>
+    </div>
+    <input id="ruleSearch" placeholder="搜索 ID / 备注" style="max-width:220px">
+    <button id="btnAddRule">+ 新增规则</button>
+  </div>
+  <div class="rules" id="ruleList"></div>
+</section>
+
+<!-- ============================================================ scan -->
+<section id="tab-scan" hidden>
+  <div class="grid">
+    <div class="card">
+      <h3>在线扫描（SET_CAPTURE）</h3>
+      <div class="row">
+        <select id="scanDur" style="width:auto"><option value="2">2 s</option><option value="5" selected>5 s</option><option value="10">10 s</option></select>
+        <label class="chk"><input type="checkbox" class="scanPort" value="1" checked>CAN1</label>
+        <label class="chk"><input type="checkbox" class="scanPort" value="2" checked>CAN2</label>
+        <label class="chk"><input type="checkbox" class="scanPort" value="3" checked>CAN3</label>
+        <label class="chk"><input type="checkbox" class="scanPort" value="4" checked>CAN4 (C3)</label>
+        <button id="btnScan" class="primary">开始扫描</button>
+      </div>
+      <div class="progress"><i id="scanProg"></i></div>
+    </div>
+    <div class="card">
+      <h3>离线导入抓包 (.jsonl)</h3>
+      <div class="drop" id="dropZone">拖拽 <code>.jsonl</code> 抓包文件到这里，或点击选择<br><span class="small">（sanpo_gw_cli.py capture / blackbox 输出）</span></div>
+      <input type="file" id="fileJsonl" accept=".jsonl,.json,.txt" hidden>
+    </div>
+  </div>
+  <div class="card" style="margin-top:12px">
+    <h3>总线汇总 <span class="muted small" id="scanInfo"></span>
+      <span class="sp row"><input id="scanSearch" placeholder="筛选 ID" style="max-width:140px"><label class="chk small"><input type="checkbox" id="scanConflictOnly"> 只看冲突</label></span></h3>
+    <div class="tblwrap" id="scanTable"><div class="empty">尚无数据：在线扫描或导入 .jsonl</div></div>
+  </div>
+</section>
+
+<!-- ============================================================ fingerprints -->
+<section id="tab-fps" hidden>
+  <div class="card">
+    <h3>线路识别指纹表 <span class="muted small" id="fpCount"></span>
+      <span class="sp row"><label class="chk"><span class="switch"><input type="checkbox" id="fpUnlock"><span></span></span>解锁编辑</label>
+      <button id="btnAddFp" disabled>+ 新增指纹</button></span></h3>
+    <p class="muted small" style="margin-top:0">每条指纹 = 逻辑总线 + 精确 DLC + 排他 11 位 ID；网关据此把 CAN1–CAN3 严格双射到 LOGICAL_BUS_1–3。上限 48 条。默认锁定防误改。</p>
+    <div id="fpList"></div>
+  </div>
+</section>
+
+<!-- ============================================================ diagnostics -->
+<section id="tab-diag" hidden>
+  <div class="card">
+    <h3>R1–R4 遥测（GET_TELEMETRY · 前 24 条正向规则）
+      <span class="sp row"><label class="chk small"><input type="checkbox" id="autoTelem"> 自动 1.5 s</label><button id="btnTelem">刷新</button></span></h3>
+    <div class="tblwrap" id="telemTable"><div class="empty">连接 MCU1 后刷新</div></div>
+  </div>
+  <div class="grid">
+    <div class="card">
+      <h3>R5 黑匣子</h3>
+      <dl class="kv" id="bbState"><dt>状态</dt><dd>—</dd></dl>
+      <div class="row" style="margin-top:10px">
+        <button id="bbRead">读取状态</button>
+        <button data-bb="freeze">冻结</button>
+        <button data-bb="resume">恢复</button>
+        <button data-bb="clear" class="danger">清空</button>
+        <button id="bbExport" class="primary">导出 .jsonl</button>
+      </div>
+    </div>
+    <div class="card">
+      <h3>R6 故障快照（Flash A/B） <span class="sp"><button id="btnFaults">读取</button></span></h3>
+      <div id="faults" class="muted">—</div>
+    </div>
+  </div>
+</section>
+</main>
+
+<div id="toast"></div>
+<div id="modal" class="modal" hidden>
+  <div class="box" role="dialog" aria-modal="true">
+    <h4 id="mTitle"></h4>
+    <div id="mBody"></div>
+    <div class="acts"><button id="mCancel">取消</button><button id="mOk" class="primary">确定</button></div>
+  </div>
+</div>
+
+<script type="application/json" id="defaultConfig">{"_comment":["2024 HW4 Model Y (15 s / 61,059 frame real capture). LOGICAL_BUS_1 = Chassis, LOGICAL_BUS_2 = Vehicle, LOGICAL_BUS_3 = Party.","Phase 3: forward whitelist car CAN1..CAN3 -> C3 (CAN4) covers all 13 dev-sp-npu Bus 1 RX IDs (within first 24 telemetry slots); 3 controlled reverse rules C3 -> Vehicle (LOGICAL_BUS_2) for the dev-sp-npu Bus 1 TX IDs, each a same-bus bidirectional pair with its forward rule. No bypass/spoof logic.","remap_id separates real cross-bus ID collisions on C3 (0x24A, 0x399, 0x219, 0x25D, 0x32B).","The first 24 forward rules are cached by R1-R4 read-only telemetry (config order).","reverse_tx_enabled = true opts in to BIDIR_ACTIVE; expected_port_map pins Chassis=CAN1, Vehicle=CAN2, Party=CAN3 so reverse TX never starts on a mis-wired harness."],"revision":3,"reverse_tx_enabled":true,"expected_port_map":["CAN1","CAN2","CAN3"],"fingerprints":[{"logical_bus":"LOGICAL_BUS_1","can_id":"0x3FE","dlc":8},{"logical_bus":"LOGICAL_BUS_1","can_id":"0x28E","dlc":8},{"logical_bus":"LOGICAL_BUS_1","can_id":"0x28F","dlc":8},{"logical_bus":"LOGICAL_BUS_1","can_id":"0x239","dlc":8},{"logical_bus":"LOGICAL_BUS_1","can_id":"0x247","dlc":8},{"logical_bus":"LOGICAL_BUS_1","can_id":"0x258","dlc":8},{"logical_bus":"LOGICAL_BUS_1","can_id":"0x259","dlc":8},{"logical_bus":"LOGICAL_BUS_1","can_id":"0x2B5","dlc":6},{"logical_bus":"LOGICAL_BUS_2","can_id":"0x132","dlc":6},{"logical_bus":"LOGICAL_BUS_2","can_id":"0x243","dlc":8},{"logical_bus":"LOGICAL_BUS_2","can_id":"0x2C1","dlc":8},{"logical_bus":"LOGICAL_BUS_2","can_id":"0x201","dlc":8},{"logical_bus":"LOGICAL_BUS_2","can_id":"0x142","dlc":8},{"logical_bus":"LOGICAL_BUS_2","can_id":"0x22B","dlc":8},{"logical_bus":"LOGICAL_BUS_2","can_id":"0x3A1","dlc":8},{"logical_bus":"LOGICAL_BUS_2","can_id":"0x229","dlc":3},{"logical_bus":"LOGICAL_BUS_3","can_id":"0x38E","dlc":6},{"logical_bus":"LOGICAL_BUS_3","can_id":"0x299","dlc":8},{"logical_bus":"LOGICAL_BUS_3","can_id":"0x38F","dlc":6},{"logical_bus":"LOGICAL_BUS_3","can_id":"0x11B","dlc":1},{"logical_bus":"LOGICAL_BUS_3","can_id":"0x30A","dlc":8},{"logical_bus":"LOGICAL_BUS_3","can_id":"0x104","dlc":7},{"logical_bus":"LOGICAL_BUS_3","can_id":"0x222","dlc":8},{"logical_bus":"LOGICAL_BUS_3","can_id":"0x248","dlc":3}],"rules":[{"dir":"forward","src":"LOGICAL_BUS_1","dst":"C3","can_id":"0x399","dlc":8,"_note":"R1 AP/DAS status; Chassis copy keeps 0x399"},{"dir":"forward","src":"LOGICAL_BUS_2","dst":"C3","can_id":"0x399","dlc":3,"remap_id":"0x699","_note":"Vehicle 0x399/3 collides with Chassis 0x399/8 -> remapped to 0x699"},{"dir":"forward","src":"LOGICAL_BUS_1","dst":"C3","can_id":"0x24A","dlc":8,"_note":"R1 DAS status; Chassis copy keeps 0x24A"},{"dir":"forward","src":"LOGICAL_BUS_2","dst":"C3","can_id":"0x24A","dlc":1,"remap_id":"0x64A","_note":"Vehicle 0x24A/1 collides with Chassis 0x24A/8 -> remapped to 0x64A"},{"dir":"forward","src":"LOGICAL_BUS_1","dst":"C3","can_id":"0x2B9","dlc":8,"_note":"R1 DAS_control (observed 25 Hz on Chassis & Party; sourced from Chassis)"},{"dir":"forward","src":"LOGICAL_BUS_2","dst":"C3","can_id":"0x229","dlc":3,"_note":"R2/R3 SCCM left stalk (observed 10 Hz exclusive on Vehicle)"},{"dir":"forward","src":"LOGICAL_BUS_2","dst":"C3","can_id":"0x3C2","dlc":8,"_note":"R2 VCLEFT switch status (observed 20 Hz on Vehicle & Chassis; sourced from Vehicle)"},{"dir":"forward","src":"LOGICAL_BUS_2","dst":"C3","can_id":"0x3F5","dlc":8,"_note":"R3 VCFRONT lighting / turn signals (observed 10 Hz; sourced from Vehicle)"},{"dir":"forward","src":"LOGICAL_BUS_1","dst":"C3","can_id":"0x239","dlc":8,"_note":"R4 Chassis status (observed 10 Hz exclusive on Chassis)"},{"dir":"forward","src":"LOGICAL_BUS_1","dst":"C3","can_id":"0x247","dlc":8,"_note":"R4 Chassis status (observed 10 Hz exclusive on Chassis)"},{"dir":"forward","src":"LOGICAL_BUS_2","dst":"C3","can_id":"0x132","dlc":6,"_note":"R4 HV battery 100 Hz (exclusive on Vehicle)"},{"dir":"forward","src":"LOGICAL_BUS_2","dst":"C3","can_id":"0x292","dlc":8,"_note":"R4 BMS SOC (observed 10 Hz exclusive on Vehicle)"},{"dir":"forward","src":"LOGICAL_BUS_1","dst":"C3","can_id":"0x3B8","dlc":4,"_note":"R4 Chassis state (observed 1 Hz exclusive on Chassis)"},{"dir":"forward","src":"LOGICAL_BUS_3","dst":"C3","can_id":"0x34F","dlc":7,"_note":"R4 Party status (observed 5.8 Hz exclusive on Party)"},{"dir":"forward","src":"LOGICAL_BUS_2","dst":"C3","can_id":"0x3DF","dlc":8,"_note":"dev-sp-npu Bus 1 RX: UI_status2 (HAS_VEHICLE_BUS detection, touch points, dark mode; 2 Hz)"},{"dir":"forward","src":"LOGICAL_BUS_2","dst":"C3","can_id":"0x249","dlc":4,"_note":"dev-sp-npu Bus 1 RX: SCCM_leftStalk neutral template (20 Hz)"},{"dir":"forward","src":"LOGICAL_BUS_2","dst":"C3","can_id":"0x679","dlc":7,"_note":"dev-sp-npu Bus 1 RX: blindspot ambient lighting template (2 Hz exclusive on Vehicle)"},{"dir":"forward","src":"LOGICAL_BUS_2","dst":"C3","can_id":"0x238","dlc":8,"_note":"dev-sp-npu Bus 1 RX: STW_ACTN_RQ / Vehicle 2 Hz"},{"dir":"forward","src":"LOGICAL_BUS_2","dst":"C3","can_id":"0x332","dlc":6,"_note":"dev-sp-npu Bus 1 RX: BMS cell thermistor/voltage extrema mux 0/1 (1 Hz exclusive on Vehicle)"},{"dir":"forward","src":"LOGICAL_BUS_2","dst":"C3","can_id":"0x352","dlc":8,"_note":"dev-sp-npu Bus 1 RX: BMS capacity/remaining kWh mux 0 (1.5 Hz exclusive on Vehicle)"},{"dir":"forward","src":"LOGICAL_BUS_2","dst":"C3","can_id":"0x3D2","dlc":8,"_note":"dev-sp-npu Bus 1 RX: BMS lifetime charge/discharge kWh (1 Hz exclusive on Vehicle)"},{"dir":"forward","src":"LOGICAL_BUS_2","dst":"C3","can_id":"0x212","dlc":8,"_note":"dev-sp-npu Bus 1 RX: BMS low-power warnings & contactor (10 Hz exclusive on Vehicle)"},{"dir":"forward","src":"LOGICAL_BUS_2","dst":"C3","can_id":"0x33A","dlc":8,"_note":"dev-sp-npu Bus 1 RX: BMS UI_SOC display % (1 Hz exclusive on Vehicle)"},{"dir":"forward","src":"LOGICAL_BUS_1","dst":"C3","can_id":"0x219","dlc":3,"_note":"Chassis copy keeps 0x219"},{"dir":"forward","src":"LOGICAL_BUS_2","dst":"C3","can_id":"0x219","dlc":7,"remap_id":"0x619","_note":"Vehicle 0x219/7 collides with Chassis 0x219/3 -> remapped to 0x619"},{"dir":"forward","src":"LOGICAL_BUS_2","dst":"C3","can_id":"0x25D","dlc":8,"_note":"Vehicle copy keeps 0x25D"},{"dir":"forward","src":"LOGICAL_BUS_1","dst":"C3","can_id":"0x25D","dlc":6,"remap_id":"0x65D","_note":"Chassis 0x25D/6 collides with Vehicle 0x25D/8 -> remapped to 0x65D"},{"dir":"forward","src":"LOGICAL_BUS_3","dst":"C3","can_id":"0x32B","dlc":5,"_note":"Party copy keeps 0x32B"},{"dir":"forward","src":"LOGICAL_BUS_1","dst":"C3","can_id":"0x32B","dlc":8,"remap_id":"0x62B","_note":"Chassis 0x32B/8 collides with Party 0x32B/5 -> remapped to 0x62B"},{"dir":"forward","src":"LOGICAL_BUS_1","dst":"C3","can_id":"0x3FE","dlc":8,"_note":"Chassis 26.5 Hz exclusive"},{"dir":"forward","src":"LOGICAL_BUS_1","dst":"C3","can_id":"0x129","dlc":8,"_note":"Steering angle 100 Hz (sourced from Chassis)"},{"dir":"forward","src":"LOGICAL_BUS_2","dst":"C3","can_id":"0x221","dlc":8,"_note":"Vehicle LV/power 20 Hz (sourced from Vehicle)"},{"dir":"forward","src":"LOGICAL_BUS_2","dst":"C3","can_id":"0x25A","dlc":6,"_note":"Vehicle 1 Hz (sourced from Vehicle)"},{"dir":"forward","src":"LOGICAL_BUS_2","dst":"C3","can_id":"0x273","dlc":8,"_note":"Vehicle UI/settings 2 Hz exclusive"},{"dir":"forward","src":"LOGICAL_BUS_2","dst":"C3","can_id":"0x286","dlc":5,"_note":"Vehicle 2 Hz exclusive"},{"dir":"forward","src":"LOGICAL_BUS_2","dst":"C3","can_id":"0x293","dlc":8,"_note":"UI_chassisControl 2 Hz (sourced from Vehicle)"},{"dir":"forward","src":"LOGICAL_BUS_2","dst":"C3","can_id":"0x318","dlc":8,"_note":"GTW_carState 10 Hz (sourced from Vehicle)"},{"dir":"forward","src":"LOGICAL_BUS_2","dst":"C3","can_id":"0x3E9","dlc":8,"_note":"Vehicle 2 Hz (sourced from Vehicle)"},{"dir":"reverse","src":"C3","dst":"LOGICAL_BUS_2","can_id":"0x679","dlc":7,"_note":"dev-sp-npu Bus 1 TX: blindspot ambient lighting (same-bus pair with forward 0x679)"},{"dir":"reverse","src":"C3","dst":"LOGICAL_BUS_2","can_id":"0x249","dlc":4,"_note":"dev-sp-npu Bus 1 TX: SCCM_leftStalk (same-bus pair with forward 0x249)"},{"dir":"reverse","src":"C3","dst":"LOGICAL_BUS_2","can_id":"0x3C2","dlc":8,"_note":"dev-sp-npu Bus 1 TX: VCLEFT switch status (same-bus pair with forward 0x3C2)"}]}</script>
+<script>
+/* GW_PROTO_START */
+// Byte-for-byte mirror of gateway/host/gw_proto.py (gateway/protocol/gw_usb_proto.h, gw_config.h).
+// ENTER_OTA (0x20) is intentionally absent: this UI never enters OTA/DFU.
+var GW = (function () {
+  'use strict';
+  const CMD = { GET_IDENTITY: 0x01, GET_STATUS: 0x02, SET_CAPTURE: 0x03, GET_TELEMETRY: 0x04, BLACKBOX_CTRL: 0x05,
+    BLACKBOX_READ: 0x06, GET_FAULTS: 0x07, CFG_BEGIN: 0x10, CFG_WRITE_CHUNK: 0x11, CFG_COMMIT: 0x12,
+    CFG_ABORT: 0x13, CFG_READ_CHUNK: 0x14 };
+  const EVT_CAN_FRAME = 0x40, RSP_ERROR = 0x7F, RSP_FLAG = 0x80, MAX_PAYLOAD = 480;
+  const STATUS_NAMES = ['OK', 'BAD_LEN', 'BAD_CRC', 'UNKNOWN_CMD', 'BAD_MAGIC', 'WRONG_ROLE', 'NOT_SUPPORTED', 'BUSY',
+    'NO_SESSION', 'CFG_INVALID', 'FLASH_ERROR', 'NO_CONFIG', 'BAD_OFFSET', 'BOOTLOADER_INVALID'];
+  const CFG_ERRORS = ['OK', 'LEN', 'MAGIC', 'VERSION', 'COUNT', 'CRC', 'RESERVED', 'RULE_DIR', 'RULE_BUS', 'RULE_ID',
+    'RULE_DLC', 'FWD_CONFLICT', 'REV_MULTI_EXIT', 'LOOP', 'FP_BUS', 'FP_ID', 'FP_DLC', 'FP_CONFLICT',
+    'PORT_MAP', 'REMAP_ID', 'FWD_OUT_COLLISION'];
+  const MODES = { 0: 'SAFE_UNCONFIGURED', 1: 'SAFE_LISTEN', 2: 'FORWARD_ACTIVE', 3: 'BIDIR_ACTIVE' };
+  const FAULT_REASONS = { 0: 'NONE', 1: 'BUS_OFF', 2: 'LINE_AMBIGUOUS', 3: 'LINE_MISMATCH', 0x10: 'MANUAL' };
+  const BB_OPS = { freeze: 1, resume: 2, clear: 3 };
+  const LINE_STATES = { 0: 'UNCONFIGURED', 1: 'PENDING', 2: 'IDENTIFIED', 3: 'AMBIGUOUS', 4: 'INCOMPLETE', 5: 'MISMATCH' };
+  const BUSES = { CAN1: 1, CAN2: 2, CAN3: 3, CAN4: 4, LOGICAL_BUS_1: 0x11, LOGICAL_BUS_2: 0x12, LOGICAL_BUS_3: 0x13 };
+  const BUS_NAMES = {};
+  for (const k of Object.keys(BUSES)) BUS_NAMES[BUSES[k]] = k;
+  BUSES.C3 = 4; BUSES.NONE = 0;
+  const CAR_PORTS = [1, 2, 3], C3_PORT = 4, LOGICAL_BUSES = [0x11, 0x12, 0x13];
+  const CFG_MAGIC = 0x34435747, CFG_VERSION = 4, CFG_IMAGE_SIZE = 984, MAX_RULES = 96, MAX_FPS = 48;
+  const OFF_MAP = 16, OFF_RULES = 20, OFF_FPS = 20 + 96 * 8, OFF_CRC = 20 + 96 * 8 + 48 * 4;
+  const CFG_FLAG_ENABLE_REVERSE_TX = 0x0001, STATUS_SIZE = 88, CFG_CHUNK = 256, RECORD_SIZE = 18;
+  const FAULT_RECORD_SIZE = 184, FAULT_MAGIC = 0x31465747, TELEM_MAX = 24;
+  const own = (o, k) => Object.prototype.hasOwnProperty.call(o, k);
+
+  function toBytes(x) {
+    if (x instanceof Uint8Array) return x;
+    if (typeof x === 'string') { const o = new Uint8Array(x.length); for (let i = 0; i < x.length; i++) o[i] = x.charCodeAt(i) & 0xFF; return o; }
+    if (x instanceof ArrayBuffer) return new Uint8Array(x);
+    return Uint8Array.from(x || []);
+  }
+  function crc16(data, crc = 0xFFFF) { // CCITT-FALSE, == binascii.crc_hqx(data, 0xFFFF)
+    for (const b of toBytes(data)) {
+      crc ^= b << 8;
+      for (let k = 0; k < 8; k++) crc = crc & 0x8000 ? ((crc << 1) ^ 0x1021) & 0xFFFF : (crc << 1) & 0xFFFF;
+    }
+    return crc;
+  }
+  const T32 = (() => {
+    const t = new Uint32Array(256);
+    for (let n = 0; n < 256; n++) { let c = n; for (let k = 0; k < 8; k++) c = c & 1 ? 0xEDB88320 ^ (c >>> 1) : c >>> 1; t[n] = c >>> 0; }
+    return t;
+  })();
+  function crc32(data) { // IEEE 802.3, == binascii.crc32
+    let c = 0xFFFFFFFF;
+    for (const b of toBytes(data)) c = T32[(c ^ b) & 0xFF] ^ (c >>> 8);
+    return (c ^ 0xFFFFFFFF) >>> 0;
+  }
+  const rd16 = (p, o) => p[o] | (p[o + 1] << 8);
+  const rd32 = (p, o) => (p[o] | (p[o + 1] << 8) | (p[o + 2] << 16) | (p[o + 3] << 24)) >>> 0;
+  function chk(v, max, what) {
+    if (!Number.isInteger(v) || v < 0 || v > max) throw new RangeError(`${what} out of range: ${v}`);
+    return v;
+  }
+  const wr8 = (p, o, v) => { p[o] = chk(v, 0xFF, 'u8'); };
+  const wr16 = (p, o, v) => { chk(v, 0xFFFF, 'u16'); p[o] = v & 0xFF; p[o + 1] = v >>> 8; };
+  const wr32 = (p, o, v) => { chk(v, 0xFFFFFFFF, 'u32'); p[o] = v & 0xFF; p[o + 1] = (v >>> 8) & 0xFF; p[o + 2] = (v >>> 16) & 0xFF; p[o + 3] = (v >>> 24) & 0xFF; };
+  const u16le = v => { const p = new Uint8Array(2); wr16(p, 0, v); return p; };
+  function concat(...parts) {
+    parts = parts.map(toBytes);
+    const out = new Uint8Array(parts.reduce((a, p) => a + p.length, 0));
+    let i = 0;
+    for (const p of parts) { out.set(p, i); i += p.length; }
+    return out;
+  }
+  const toHex = b => Array.from(toBytes(b), x => x.toString(16).padStart(2, '0')).join('');
+  function fromHex(s) {
+    s = String(s).replace(/\s+/g, '');
+    if (s.length % 2 || /[^0-9a-f]/i.test(s)) throw new Error('invalid hex string');
+    const o = new Uint8Array(s.length / 2);
+    for (let i = 0; i < o.length; i++) o[i] = parseInt(s.substr(2 * i, 2), 16);
+    return o;
+  }
+  const hexId = (n, w = 3) => Number.isInteger(n) && n >= 0 ? '0x' + n.toString(16).toUpperCase().padStart(w, '0') : String(n);
+  const hex8 = n => '0x' + (n >>> 0).toString(16).toUpperCase().padStart(8, '0');
+  const pyHex = n => (n < 0 ? '-0x' : '0x') + Math.abs(n).toString(16);
+  const statusName = c => c < STATUS_NAMES.length ? STATUS_NAMES[c] : '0x' + c.toString(16).toUpperCase().padStart(2, '0');
+
+  // ------------------------------------------------------------------ frames
+  function encodeFrame(type, seq, payload = []) {
+    payload = toBytes(payload);
+    const body = new Uint8Array(4 + payload.length);
+    wr8(body, 0, type); body[1] = seq & 0xFF; wr16(body, 2, payload.length); body.set(payload, 4);
+    const out = new Uint8Array(body.length + 4);
+    out[0] = 0xAA; out[1] = 0x55; out.set(body, 2); wr16(out, 2 + body.length, crc16(body));
+    return out;
+  }
+  // Streaming parser: yields {kind:'text', data} for bytes before a SOF and {kind:'frame', type, seq, payload}.
+  class FrameParser {
+    constructor() { this.buf = new Uint8Array(0); }
+    feed(data) {
+      let buf = concat(this.buf, data);
+      const out = [];
+      for (;;) {
+        let i = -1;
+        for (let k = 0; k + 1 < buf.length; k++) if (buf[k] === 0xAA && buf[k + 1] === 0x55) { i = k; break; }
+        if (i < 0) { buf = buf.slice(-1); break; }
+        if (i) { out.push({ kind: 'text', data: buf.slice(0, i) }); buf = buf.slice(i); }
+        if (buf.length < 6) break;
+        const type = buf[2], seq = buf[3], len = rd16(buf, 4);
+        if (len > MAX_PAYLOAD) { buf = buf.slice(2); continue; }
+        if (buf.length < 8 + len) break;
+        const body = buf.slice(2, 6 + len), crc = rd16(buf, 6 + len);
+        buf = buf.slice(8 + len);
+        if (crc16(body) === crc) out.push({ kind: 'frame', type, seq, payload: body.slice(4) });
+      }
+      this.buf = buf;
+      return out;
+    }
+  }
+  function decodeRecord(rec, off = 0) {
+    rec = toBytes(rec);
+    const ts = rd32(rec, off), raw = rd32(rec, off + 4), port = rec[off + 8], dlc = rec[off + 9];
+    const ext = (raw & 0x80000000) !== 0, rtr = (raw & 0x40000000) !== 0, tx = (raw & 0x20000000) !== 0;
+    return { ts_us: ts, port, id: ext ? raw & 0x1FFFFFFF : raw & 0x7FF, ext, rtr, tx, dlc,
+      data: toHex(rec.slice(off + 10, off + 10 + Math.min(dlc, 8))) };
+  }
+  function encodeRecord(f) {
+    const raw = (f.id | (f.ext ? 0x80000000 : 0) | (f.rtr ? 0x40000000 : 0) | (f.tx ? 0x20000000 : 0)) >>> 0;
+    const data = fromHex(f.data || '');
+    const out = new Uint8Array(10 + Math.max(8, data.length));
+    wr32(out, 0, f.ts_us); wr32(out, 4, raw); wr8(out, 8, f.port); wr8(out, 9, f.dlc); out.set(data, 10);
+    return out;
+  }
+
+  // ------------------------------------------------------------------ config
+  function bus(v) {
+    if (Number.isInteger(v)) return v;
+    if (typeof v !== 'string' || !own(BUSES, v)) throw new Error(`unknown bus ${JSON.stringify(v)}; use one of ${Object.keys(BUSES).sort().join(', ')}`);
+    return BUSES[v];
+  }
+  function int(v) { // Python int(v, 0) for strings, int(v) for numbers
+    if (typeof v === 'number' && Number.isFinite(v)) return Math.trunc(v);
+    if (typeof v === 'boolean') return v ? 1 : 0;
+    if (typeof v === 'string') {
+      const s = v.trim().replace(/_/g, '');
+      if (/^[+-]?\d+$/.test(s)) return parseInt(s, 10);
+      const m = /^([+-]?)0(?:(x)([0-9a-f]+)|(o)([0-7]+)|(b)([01]+))$/i.exec(s);
+      if (m) { const n = m[2] ? parseInt(m[3], 16) : m[4] ? parseInt(m[5], 8) : parseInt(m[7], 2); return m[1] === '-' ? -n : n; }
+    }
+    throw new Error(`invalid integer ${JSON.stringify(v)}`);
+  }
+  function extras(doc) { const x = {}; for (const k of Object.keys(doc)) if (k[0] === '_') x[k] = doc[k]; return x; }
+  function configFromJson(doc) {
+    const dirs = { forward: 1, reverse: 2 };
+    const rules = (doc.rules || []).map(r => {
+      if (!own(dirs, r.dir)) throw new Error(`unknown rule dir ${JSON.stringify(r.dir)}`);
+      const o = { dir: dirs[r.dir], src: bus(r.src), dst: bus(r.dst), dlc: int(r.dlc ?? 0), can_id: int(r.can_id), remap_id: int(r.remap_id ?? 0) };
+      if (r._note != null && r._note !== '') o._note = String(r._note);
+      return o;
+    });
+    const fps = (doc.fingerprints || []).map(f => ({ logical_bus: bus(f.logical_bus), dlc: int(f.dlc), can_id: int(f.can_id) }));
+    const epm = doc.expected_port_map ?? {};
+    let portMap;
+    if (Array.isArray(epm)) {
+      if (epm.length !== 3) throw new Error('expected_port_map list must have 3 entries');
+      portMap = epm.map(bus);
+    } else {
+      portMap = [0, 0, 0];
+      for (const [b, p] of Object.entries(epm)) {
+        const i = bus(b) - 0x11;
+        if (i < 0 || i > 2) throw new Error(`expected_port_map key ${b} is not LOGICAL_BUS_1..3`);
+        portMap[i] = bus(p);
+      }
+    }
+    const revTx = own(doc, 'reverse_tx_enabled') ? doc.reverse_tx_enabled : false;
+    if (typeof revTx !== 'boolean') throw new Error('reverse_tx_enabled must be true or false');
+    return { revision: int(doc.revision ?? 0), flags: revTx ? CFG_FLAG_ENABLE_REVERSE_TX : 0, rules, fingerprints: fps,
+      expected_port_map: portMap, _extra: extras(doc) };
+  }
+  const busName = p => p === C3_PORT ? 'C3' : (BUS_NAMES[p] || p);
+  function configToJson(cfg) {
+    const doc = Object.assign({}, cfg._extra || {});
+    doc.revision = cfg.revision;
+    doc.reverse_tx_enabled = !!((cfg.flags || 0) & CFG_FLAG_ENABLE_REVERSE_TX);
+    doc.expected_port_map = cfg.expected_port_map.map(p => p ? (BUS_NAMES[p] || p) : 'NONE');
+    doc.fingerprints = cfg.fingerprints.map(f => ({ logical_bus: BUS_NAMES[f.logical_bus] || f.logical_bus, can_id: hexId(f.can_id), dlc: f.dlc }));
+    doc.rules = cfg.rules.map(r => {
+      const o = { dir: r.dir === 1 ? 'forward' : r.dir === 2 ? 'reverse' : r.dir, src: busName(r.src), dst: busName(r.dst), can_id: hexId(r.can_id), dlc: r.dlc };
+      if (r.remap_id) o.remap_id = hexId(r.remap_id);
+      if (r._note) o._note = r._note;
+      return o;
+    });
+    return doc;
+  }
+  const c3Id = r => r.remap_id || r.can_id;
+
+  const ZH = {
+    OK: '配置通过 Phase 3 静态校验',
+    COUNT: '规则最多 96 条、指纹最多 48 条',
+    RESERVED: 'flags 只允许 bit0（ENABLE_REVERSE_TX），其它保留位必须为 0',
+    RULE_DIR: '方向必须是 正向(forward) 或 反向(reverse)',
+    RULE_BUS: '正向必须 LOGICAL_BUS_1..3 → C3(CAN4)；反向必须 C3(CAN4) → LOGICAL_BUS_1..3（正向永不直写车侧端口）',
+    RULE_DLC: '正向 DLC 取 0..8（0 = 任意）；反向 DLC 必须精确为 1..8',
+    RULE_ID: '车侧 ID 必须是 11 位标准 ID（0x000..0x7FF），反向规则车侧 ID 不能为 0',
+    REMAP_ID: 'remap_id（C3 侧 ID）必须 ≤ 0x7FF（留空 = 与车侧 ID 相同）',
+    FWD_CONFLICT: '两条正向规则会命中同一车侧帧（同逻辑总线 + 同 ID + DLC 重叠）',
+    FWD_OUT_COLLISION: '两条正向规则在 C3 上输出同一 ID —— 请给其中一条设置 remap_id（可点「自动避冲突」）',
+    REV_MULTI_EXIT: '同一 C3 ID 只能有一个反向出口（单出口原则）',
+    LOOP: '同一 C3 ID 同时被正向输出和反向输入：只允许“同逻辑总线 + 同车侧 ID”的双向对，跨总线会形成环路',
+    FP_BUS: '指纹逻辑总线必须是 LOGICAL_BUS_1..3',
+    FP_ID: '指纹 ID 必须 ≤ 0x7FF',
+    FP_DLC: '指纹 DLC 必须为 1..8',
+    FP_CONFLICT: '指纹 ID 必须在整张表内唯一（排他）',
+    PORT_MAP: 'expected_port_map 只能是 CAN1..CAN3（或 NONE）且互不重复',
+  };
+  function verdict(code, kind = null, index = null, other = null) {
+    let where = '';
+    if (kind === 'rule') where = `规则 #${index + 1}` + (other != null ? `（与规则 #${other + 1}）` : '') + '：';
+    else if (kind === 'fp') where = `指纹 #${index + 1}` + (other != null ? `（与指纹 #${other + 1}）` : '') + '：';
+    else if (kind === 'map') where = `LOGICAL_BUS_${index + 1} 期望端口：`;
+    return { code, ok: code === 'OK', kind, index, other, msg: where + (ZH[code] || code) };
+  }
+  // Mirror of GwConfig_Validate() / gw_proto.validate_config(): same check order, same first error.
+  function validateConfig(cfg) {
+    const rules = cfg.rules, fps = cfg.fingerprints, inr = (v, lo, hi) => lo <= v && v <= hi;
+    if (rules.length > MAX_RULES || fps.length > MAX_FPS) return verdict('COUNT');
+    if ((cfg.flags || 0) & ~CFG_FLAG_ENABLE_REVERSE_TX) return verdict('RESERVED');
+    for (let i = 0; i < rules.length; i++) {
+      const r = rules[i], R = c => verdict(c, 'rule', i);
+      if (r.dir === 1) {
+        if (!LOGICAL_BUSES.includes(r.src) || r.dst !== C3_PORT) return R('RULE_BUS');
+        if (!inr(r.dlc, 0, 8)) return R('RULE_DLC');
+      } else if (r.dir === 2) {
+        if (r.src !== C3_PORT || !LOGICAL_BUSES.includes(r.dst)) return R('RULE_BUS');
+        if (!inr(r.dlc, 1, 8)) return R('RULE_DLC');
+        if (r.can_id === 0) return R('RULE_ID');
+      } else return R('RULE_DIR');
+      if (!inr(r.can_id, 0, 0x7FF)) return R('RULE_ID');
+      if (!inr(r.remap_id ?? 0, 0, 0x7FF)) return R('REMAP_ID');
+      for (let j = 0; j < i; j++) {
+        const o = rules[j], same = c3Id(o) === c3Id(r), P = c => verdict(c, 'rule', i, j);
+        if (r.dir === 1 && o.dir === 1) {
+          if (o.src === r.src && o.can_id === r.can_id && (o.dlc === 0 || r.dlc === 0 || o.dlc === r.dlc)) return P('FWD_CONFLICT');
+          if (same) return P('FWD_OUT_COLLISION');
+        } else if (r.dir === 2 && o.dir === 2) {
+          if (same) return P('REV_MULTI_EXIT');
+        } else if (same) {
+          const [f, v] = r.dir === 1 ? [r, o] : [o, r];
+          if (f.src !== v.dst || f.can_id !== v.can_id) return P('LOOP');
+        }
+      }
+    }
+    for (let i = 0; i < fps.length; i++) {
+      const f = fps[i];
+      if (!LOGICAL_BUSES.includes(f.logical_bus)) return verdict('FP_BUS', 'fp', i);
+      if (!inr(f.can_id, 0, 0x7FF)) return verdict('FP_ID', 'fp', i);
+      if (!inr(f.dlc, 1, 8)) return verdict('FP_DLC', 'fp', i);
+      for (let j = 0; j < i; j++) if (fps[j].can_id === f.can_id) return verdict('FP_CONFLICT', 'fp', i, j);
+    }
+    const pm = cfg.expected_port_map;
+    for (let i = 0; i < pm.length; i++) {
+      const p = pm[i];
+      if (p && (!CAR_PORTS.includes(p) || pm.slice(0, i).includes(p))) return verdict('PORT_MAP', 'map', i);
+    }
+    return verdict('OK');
+  }
+  function encodeConfig(cfg) {
+    if (cfg.rules.length > MAX_RULES || cfg.fingerprints.length > MAX_FPS) throw new Error('too many rules or fingerprints');
+    const img = new Uint8Array(CFG_IMAGE_SIZE);
+    wr32(img, 0, CFG_MAGIC); wr16(img, 4, CFG_VERSION); wr8(img, 6, cfg.rules.length); wr8(img, 7, cfg.fingerprints.length);
+    wr32(img, 8, cfg.revision); wr16(img, 12, cfg.flags || 0); wr16(img, 14, 0);
+    cfg.expected_port_map.forEach((p, i) => wr8(img, OFF_MAP + i, p));
+    cfg.rules.forEach((r, i) => {
+      const o = OFF_RULES + 8 * i;
+      wr8(img, o, r.dir); wr8(img, o + 1, r.src); wr8(img, o + 2, r.dst); wr8(img, o + 3, r.dlc);
+      wr16(img, o + 4, r.can_id); wr16(img, o + 6, r.remap_id || 0);
+    });
+    cfg.fingerprints.forEach((f, i) => {
+      const o = OFF_FPS + 4 * i;
+      wr8(img, o, f.logical_bus); wr8(img, o + 1, f.dlc); wr16(img, o + 2, f.can_id);
+    });
+    wr32(img, OFF_CRC, crc32(img.subarray(0, OFF_CRC)));
+    return img;
+  }
+  function decodeConfig(img) {
+    img = toBytes(img);
+    if (img.length !== CFG_IMAGE_SIZE) throw new Error(`config image must be ${CFG_IMAGE_SIZE} bytes`);
+    if (rd32(img, 0) !== CFG_MAGIC || rd16(img, 4) !== CFG_VERSION || crc32(img.subarray(0, OFF_CRC)) !== rd32(img, OFF_CRC))
+      throw new Error('not a valid Config v4 image (magic/version/CRC)');
+    const rules = [], fps = [];
+    for (let i = 0; i < img[6]; i++) {
+      const o = OFF_RULES + 8 * i;
+      rules.push({ dir: img[o], src: img[o + 1], dst: img[o + 2], dlc: img[o + 3], can_id: rd16(img, o + 4), remap_id: rd16(img, o + 6) });
+    }
+    for (let i = 0; i < img[7]; i++) {
+      const o = OFF_FPS + 4 * i;
+      fps.push({ logical_bus: img[o], dlc: img[o + 1], can_id: rd16(img, o + 2) });
+    }
+    const flags = rd16(img, 12);
+    return { revision: rd32(img, 8), flags, reverse_tx_enabled: !!(flags & CFG_FLAG_ENABLE_REVERSE_TX), rules, fingerprints: fps,
+      expected_port_map: Array.from(img.subarray(OFF_MAP, OFF_MAP + 3)), hash: rd32(img, OFF_CRC) };
+  }
+  // Clean 11-bit C3-side ID that no rule uses yet: 0x600 | (carId & 0xFF), else 0x600..0x6FF, 0x700..0x7DF.
+  function suggestRemapId(rules, carId, avoid = []) {
+    const used = new Set(avoid);
+    for (const r of rules) used.add(c3Id(r));
+    const pref = 0x600 | (carId & 0xFF);
+    if (!used.has(pref)) return pref;
+    for (let id = 0x600; id <= 0x6FF; id++) if (!used.has(id)) return id;
+    for (let id = 0x700; id <= 0x7DF; id++) if (!used.has(id)) return id;
+    return null;
+  }
+
+  // ------------------------------------------------------------------ status / diagnostics
+  const portList = (m, n = 4) => { const o = []; for (let i = 1; i <= n; i++) if (m & (1 << i)) o.push('CAN' + i); return o; };
+  const ascii = b => Array.from(b, c => c < 0x80 ? String.fromCharCode(c) : '�').join('');
+  function decodeIdentity(p) {
+    p = toBytes(p);
+    const plen = p[23];
+    return { role: 'MCU' + p[0], version: `${p[1]}.${p[2]}.${p[3]}`, phase: p[4], mode: MODES[p[5]] ?? p[5],
+      serial: ascii(p.slice(6, 18)), config_hash: hex8(rd32(p, 18)), reset_flags: '0x' + p[22].toString(16).toUpperCase().padStart(2, '0'),
+      product: ascii(p.slice(24, 24 + plen)) };
+  }
+  function decodeStatus(p) {
+    p = toBytes(p);
+    if (p.length < 59) throw new Error(`status payload is ${p.length} bytes, expected ${STATUS_SIZE} (71 Phase 2, 59 Phase 1)`);
+    const pob = {}, rx = {};
+    for (let i = 0; i < 3; i++) { const v = p[3 + i]; pob['LOGICAL_BUS_' + (i + 1)] = v ? (BUS_NAMES[v] || '-') : '-'; }
+    for (let i = 0; i < 4; i++) rx['CAN' + (i + 1)] = rd32(p, 18 + 4 * i);
+    const st = { role: 'MCU' + p[0], mode: MODES[p[1]] ?? p[1], line_state: LINE_STATES[p[2]] ?? p[2], port_of_bus: pob,
+      config_hash: hex8(rd32(p, 6)), map_epoch: rd32(p, 10), uptime_ms: rd32(p, 14), rx_frames: rx, drops: rd32(p, 34),
+      bus_off: portList(p[38]), error_passive: portList(p[39]), spi_ok: rd32(p, 40), spi_err: rd32(p, 44),
+      peer_seen: !!p[48], peer_cfg_synced: !!p[49], capture_ports: portList(p[50]), tx_frames: rd32(p, 51), hw_lost: rd32(p, 55) };
+    if (p.length >= 71) Object.assign(st, { forwarded: rd32(p, 59), remapped: rd32(p, 63), tx_drops: rd32(p, 67) });
+    if (p.length >= STATUS_SIZE) Object.assign(st, { rev_forwarded: rd32(p, 71), rev_remapped: rd32(p, 75), rev_drops: rd32(p, 79),
+      rev_rejected: rd32(p, 83), car_tx_ports: portList(p[87], 3) });
+    return st;
+  }
+  function decodeTelemetry(pages) {
+    const out = [];
+    for (let p of pages) {
+      p = toBytes(p);
+      if (p[0] !== 0) throw new Error('telemetry: ' + statusName(p[0]));
+      const now = rd32(p, 4);
+      for (let i = 0; i < p[3]; i++) {
+        const o = 8 + 20 * i, b = p[o], dlc = p[o + 1], cid = rd16(p, o + 2), seen = rd32(p, o + 12), count = rd32(p, o + 16);
+        out.push({ logical_bus: BUS_NAMES[b] || pyHex(b), can_id: hexId(cid), dlc, data: toHex(p.slice(o + 4, o + 12).slice(0, dlc)),
+          rx_count: count, age_ms: count ? (now - seen) >>> 0 : null });
+      }
+    }
+    return out;
+  }
+  function decodeBlackboxState(p) {
+    p = toBytes(p);
+    if (p[0] !== 0) throw new Error('blackbox: ' + statusName(p[0]));
+    return { frozen: !!p[1], reason: FAULT_REASONS[p[2]] ?? p[2], count: rd16(p, 3) };
+  }
+  function decodeBlackboxPage(p) {
+    p = toBytes(p);
+    const st = decodeBlackboxState(p), start = rd16(p, 5), n = p[7], recs = [];
+    for (let i = 0; i < n; i++) recs.push(decodeRecord(p, 8 + i * RECORD_SIZE));
+    return [st, start, recs];
+  }
+  function decodeFaultRecord(r) {
+    r = toBytes(r);
+    if (r.length < FAULT_RECORD_SIZE || rd32(r, 0) !== FAULT_MAGIC || crc32(r.subarray(0, FAULT_RECORD_SIZE - 4)) !== rd32(r, FAULT_RECORD_SIZE - 4)) return null;
+    const frames = [];
+    for (let i = 0; i < Math.min(r[32], 8); i++) frames.push(decodeRecord(r, 36 + i * RECORD_SIZE));
+    return { generation: rd32(r, 4), reason: FAULT_REASONS[r[8]] ?? r[8], line_state: LINE_STATES[r[9]] ?? r[9],
+      bus_off: portList(r[10]), error_passive: portList(r[11]), uptime_ms: rd32(r, 12), map_epoch: rd32(r, 16),
+      spi_err: rd32(r, 20), drops: rd32(r, 24), hw_lost: rd32(r, 28), frames };
+  }
+  function decodeFaults(p) {
+    p = toBytes(p);
+    if (p[0] !== 0) throw new Error('faults: ' + statusName(p[0]));
+    const snaps = [];
+    for (let i = 0; i < p[1]; i++) { const r = decodeFaultRecord(p.slice(4 + i * FAULT_RECORD_SIZE, 4 + (i + 1) * FAULT_RECORD_SIZE)); if (r) snaps.push(r); }
+    return { valid_slots: p[1], suppressed_writes: rd16(p, 2), snapshots: snaps };
+  }
+
+  // ------------------------------------------------------------------ capture helpers
+  const M32 = 2 ** 32, mod32 = x => ((x % M32) + M32) % M32;
+  function unwrap(frames) { // mirror of sanpo_gw_cli.unwrap
+    let ref = null;
+    return frames.map(f => {
+      const ts = mod32(f.ts_us);
+      let tu;
+      if (ref === null) tu = ref = ts;
+      else { const delta = mod32(ts - mod32(ref) + 0x80000000) - 0x80000000; tu = ref + delta; if (tu > ref) ref = tu; }
+      return Object.assign({}, f, { tu, t: tu / 1e6 });
+    });
+  }
+  function summarizeFrames(frames, duration) {
+    const m = new Map();
+    for (const f of frames) {
+      const k = `${f.port}:${f.ext ? 1 : 0}:${f.id}`;
+      let e = m.get(k);
+      if (!e) m.set(k, e = { port: f.port, id: f.id, ext: !!f.ext, count: 0, dlcs: [], last: '' });
+      e.count++;
+      if (!e.dlcs.includes(f.dlc)) e.dlcs.push(f.dlc);
+      e.last = f.data || '';
+    }
+    const d = duration > 0 ? duration : 1;
+    return [...m.values()].map(e => { e.dlcs.sort((a, b) => a - b); e.hz = Math.round(e.count / d * 10) / 10; return e; })
+      .sort((a, b) => a.port - b.port || a.ext - b.ext || a.id - b.id);
+  }
+  // Standard IDs seen on more than one car port (CAN1..CAN3): would collide on C3 without remap_id.
+  function crossBusConflicts(rows) {
+    const by = new Map();
+    for (const r of rows) if (!r.ext && CAR_PORTS.includes(r.port)) { if (!by.has(r.id)) by.set(r.id, new Set()); by.get(r.id).add(r.port); }
+    return new Set([...by].filter(([, s]) => s.size > 1).map(([id]) => id));
+  }
+  function parseJsonl(text) {
+    const frames = [];
+    for (const line of String(text).split(/\r?\n/)) {
+      const s = line.trim();
+      if (!s) continue;
+      const o = JSON.parse(s);
+      frames.push({ t: o.t, ts_us: o.ts_us ?? 0, port: int(o.port), id: int(o.id), ext: !!o.ext, rtr: !!o.rtr, tx: !!o.tx, dlc: int(o.dlc ?? 0), data: o.data || '' });
+    }
+    let duration = 0;
+    if (frames.length > 1) {
+      const ts = frames.map(f => typeof f.t === 'number' ? f.t : f.ts_us / 1e6);
+      duration = Math.max(...ts) - Math.min(...ts);
+    }
+    return { frames, duration };
+  }
+
+  return { CMD, EVT_CAN_FRAME, RSP_ERROR, RSP_FLAG, MAX_PAYLOAD, STATUS_NAMES, CFG_ERRORS, MODES, FAULT_REASONS, BB_OPS,
+    LINE_STATES, BUSES, BUS_NAMES, CAR_PORTS, C3_PORT, LOGICAL_BUSES, CFG_MAGIC, CFG_VERSION, CFG_IMAGE_SIZE, MAX_RULES,
+    MAX_FPS, CFG_FLAG_ENABLE_REVERSE_TX, STATUS_SIZE, CFG_CHUNK, RECORD_SIZE, TELEM_MAX,
+    crc16, crc32, encodeFrame, FrameParser, decodeRecord, encodeRecord, configFromJson, configToJson, validateConfig,
+    encodeConfig, decodeConfig, c3Id, suggestRemapId, decodeIdentity, decodeStatus, decodeTelemetry, decodeBlackboxState,
+    decodeBlackboxPage, decodeFaultRecord, decodeFaults, statusName, unwrap, summarizeFrames, crossBusConflicts, parseJsonl,
+    toBytes, toHex, fromHex, hexId, hex8, u16le, concat, rd16, rd32, busName };
+})();
+/* GW_PROTO_END */
+
+(function () {
+'use strict';
+const $ = (s, r = document) => r.querySelector(s);
+const $$ = (s, r = document) => Array.from(r.querySelectorAll(s));
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+const DRAFT_KEY = 'sanpo-gw-studio-draft-v1', TAB_KEY = 'sanpo-gw-studio-tab';
+const VID = 0x1209, PID = 0x2324;
+const S = { cfg: null, api: null, identity: null, status: null, statusAt: 0, bridge: null, filter: 'all', q: '', scan: null, busy: false, polling: false };
+
+function toast(msg, kind = 'info', ms = 3600) {
+  const el = document.createElement('div');
+  el.className = 'toast ' + kind; el.textContent = msg;
+  $('#toast').appendChild(el);
+  setTimeout(() => el.remove(), ms);
+}
+function modal(title, html, okText = '确定', danger = false) {
+  return new Promise(res => {
+    $('#mTitle').textContent = title; $('#mBody').innerHTML = html;
+    const ok = $('#mOk'), cancel = $('#mCancel');
+    ok.textContent = okText; ok.className = danger ? 'danger solid' : 'primary';
+    $('#modal').hidden = false;
+    const done = v => { $('#modal').hidden = true; ok.onclick = cancel.onclick = null; res(v); };
+    ok.onclick = () => done(true); cancel.onclick = () => done(false);
+  });
+}
+function download(name, text, type = 'application/json') {
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(new Blob([text], { type }));
+  a.download = name; document.body.appendChild(a); a.click();
+  setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 1500);
+}
+async function guard(label, fn) {
+  try { return await fn(); }
+  catch (e) { console.error(e); toast(`${label}失败：${e && e.message || e}`, 'err', 7000); return undefined; }
+}
+function parseHexInput(s) { // hex by convention; blank = 0
+  s = String(s).trim();
+  if (!s) return 0;
+  const m = /^(?:0x)?([0-9a-f]{1,4})$/i.exec(s);
+  return m ? parseInt(m[1], 16) : NaN;
+}
+const hx = n => GW.hexId(n);
+const fmtN = n => n == null ? '—' : Number(n).toLocaleString('en-US');
+const fmtMs = ms => ms == null ? '—' : ms < 1000 ? ms + ' ms' : ms < 60000 ? (ms / 1000).toFixed(1) + ' s' : Math.floor(ms / 60000) + ' min ' + Math.floor(ms % 60000 / 1000) + ' s';
+
+// ============================================================ transports
+class FrameLink { // byte stream (Web Serial / WebUSB) -> request/response + CAN_FRAME events
+  constructor(write) { this.write = write; this.parser = new GW.FrameParser(); this.seq = 0; this.pending = null; this.chain = Promise.resolve(); this.onEvent = null; this.close = async () => {}; }
+  feed(chunk) {
+    for (const it of this.parser.feed(chunk)) {
+      if (it.kind !== 'frame') continue;
+      if (it.type === GW.EVT_CAN_FRAME) { if (this.onEvent) this.onEvent(it.payload); continue; }
+      const p = this.pending;
+      if (p && it.seq === p.seq && (it.type === (p.cmd | GW.RSP_FLAG) || it.type === GW.RSP_ERROR)) {
+        this.pending = null; clearTimeout(p.timer);
+        if (it.type === GW.RSP_ERROR) p.reject(new Error(`${p.name}: 设备错误 ${GW.statusName(it.payload[0])}`));
+        else p.resolve(it.payload);
+      }
+    }
+  }
+  request(name, payload = [], timeout = 2000) {
+    const run = () => new Promise((resolve, reject) => {
+      const cmd = GW.CMD[name];
+      if (cmd === undefined) return reject(new Error('unknown command ' + name));
+      this.seq = (this.seq + 1) & 0xFF;
+      const p = { name, cmd, seq: this.seq, resolve, reject };
+      p.timer = setTimeout(() => { if (this.pending === p) this.pending = null; reject(new Error(`${name}: 设备无响应`)); }, timeout);
+      this.pending = p;
+      Promise.resolve().then(() => this.write(GW.encodeFrame(cmd, p.seq, payload)))
+        .catch(e => { clearTimeout(p.timer); if (this.pending === p) this.pending = null; reject(e); });
+    });
+    const r = this.chain.then(run, run);
+    this.chain = r.catch(() => {});
+    return r;
+  }
+}
+
+class DirectApi {
+  constructor(link, label) { this.link = link; this.label = label; }
+  req(n, p, t) { return this.link.request(n, p, t); }
+  close() { return this.link.close(); }
+  async identity() { return GW.decodeIdentity(await this.req('GET_IDENTITY')); }
+  async status() { return GW.decodeStatus(await this.req('GET_STATUS')); }
+  async readConfig() {
+    let img = new Uint8Array(0), total = GW.CFG_IMAGE_SIZE;
+    while (img.length < total) {
+      const b = await this.req('CFG_READ_CHUNK', GW.concat(GW.u16le(img.length), [0]));
+      if (b[0] !== 0) throw new Error('读取配置：' + GW.statusName(b[0]));
+      const off = GW.rd16(b, 1);
+      total = GW.rd16(b, 3);
+      if (off !== img.length || b.length <= 5) throw new Error('读取配置：偏移异常');
+      img = GW.concat(img, b.slice(5));
+    }
+    return img;
+  }
+  async writeConfig(img, step = () => {}) {
+    step(`CFG_BEGIN (${img.length} B)`);
+    let b = await this.req('CFG_BEGIN', GW.u16le(img.length));
+    if (b[0] !== 0) throw new Error('CFG_BEGIN 被拒：' + GW.statusName(b[0]));
+    for (let off = 0; off < img.length; off += GW.CFG_CHUNK) {
+      step(`CFG_WRITE_CHUNK @${off}`);
+      b = await this.req('CFG_WRITE_CHUNK', GW.concat(GW.u16le(off), img.slice(off, off + GW.CFG_CHUNK)));
+      if (b[0] !== 0) { await this.req('CFG_ABORT').catch(() => {}); throw new Error(`CFG_WRITE_CHUNK @${off}：${GW.statusName(b[0])}`); }
+    }
+    step('CFG_COMMIT');
+    b = await this.req('CFG_COMMIT', [], 4000);
+    if (b[0] !== 0) throw new Error(`CFG_COMMIT 失败：${GW.statusName(b[0])}（固件校验器：${GW.CFG_ERRORS[b[1]] ?? b[1]}）`);
+    const devHash = GW.rd32(b, 2);
+    step('CFG_READ_CHUNK 回读 984 B');
+    const back = await this.readConfig();
+    if (back.length !== img.length || back.some((x, i) => x !== img[i])) throw new Error('回读镜像与写入镜像不一致');
+    if (devHash !== GW.decodeConfig(back).hash) throw new Error('设备 config_hash 与回读不一致');
+    return { hash: devHash, verified: true };
+  }
+  async telemetry() {
+    const pages = [];
+    let start = 0;
+    for (;;) {
+      const b = await this.req('GET_TELEMETRY', [start]);
+      pages.push(b);
+      start += b[3];
+      if (b[0] !== 0 || b[3] === 0 || start >= b[1]) break;
+    }
+    return GW.decodeTelemetry(pages);
+  }
+  async blackbox(op) {
+    if (op !== 'read') return { state: GW.decodeBlackboxState(await this.req('BLACKBOX_CTRL', [GW.BB_OPS[op]])) };
+    const state = GW.decodeBlackboxPage(await this.req('BLACKBOX_READ', GW.u16le(0xFFFF)))[0];
+    const recs = [];
+    for (let start = 0; ;) {
+      const [, off, page] = GW.decodeBlackboxPage(await this.req('BLACKBOX_READ', GW.u16le(start)));
+      if (off !== start || !page.length) break;
+      recs.push(...page); start += page.length;
+    }
+    return { state, frames: GW.unwrap(recs) };
+  }
+  async faults() { return GW.decodeFaults(await this.req('GET_FAULTS')); }
+  async capture(duration, ports) {
+    let mask = 0;
+    for (const p of ports) mask |= 1 << p;
+    const recs = [];
+    this.link.onEvent = ev => { for (let i = 0; i < ev[0] && 1 + (i + 1) * GW.RECORD_SIZE <= ev.length; i++) recs.push(GW.decodeRecord(ev, 1 + i * GW.RECORD_SIZE)); };
+    const t0 = performance.now();
+    let elapsed = duration;
+    try {
+      const b = await this.req('SET_CAPTURE', [1, mask]);
+      if (b[0] !== 0) throw new Error('SET_CAPTURE 被拒');
+      await sleep(duration * 1000);
+    } finally {
+      elapsed = (performance.now() - t0) / 1000;
+      await this.req('SET_CAPTURE', [0, 0]).catch(() => {});
+      await sleep(80);
+      this.link.onEvent = null;
+    }
+    const frames = GW.unwrap(recs);
+    return { duration: elapsed, total: frames.length, frames, summary: GW.summarizeFrames(frames, elapsed) };
+  }
+}
+
+class BridgeApi { // sanpo_gw_studio.py over HTTP (desktop / iPhone / any LAN browser)
+  constructor(port) { this.label = '桥接 ' + port; }
+  async j(path, body) {
+    const r = await fetch(path, body === undefined ? { cache: 'no-store' } :
+      { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+    const d = await r.json().catch(() => ({ error: `HTTP ${r.status}` }));
+    if (!r.ok) throw new Error(d.detail ? `${d.error}：${d.detail}` : (d.error || `HTTP ${r.status}`));
+    return d;
+  }
+  close() { return this.j('/api/disconnect', {}); }
+  identity() { return this.j('/api/identity'); }
+  status() { return this.j('/api/status'); }
+  async readConfig() { return GW.fromHex((await this.j('/api/config')).image); }
+  async writeConfig(img, step = () => {}) {
+    step('桥接：CFG_BEGIN → CFG_WRITE_CHUNK × 4 → CFG_COMMIT → CFG_READ_CHUNK 逐字节核验');
+    const r = await this.j('/api/config', { image: GW.toHex(img) });
+    return { hash: parseInt(r.hash, 16), verified: !!r.verified };
+  }
+  async telemetry() { return (await this.j('/api/telemetry')).entries; }
+  blackbox(op) { return this.j('/api/blackbox', { op }); }
+  faults() { return this.j('/api/faults'); }
+  capture(duration, ports) { return this.j('/api/capture', { duration, ports }); }
+}
+
+async function connectSerial() {
+  const port = await navigator.serial.requestPort({ filters: [{ usbVendorId: VID, usbProductId: PID }] })
+    .catch(async e => {
+      if (e.name !== 'NotFoundError') throw e;
+      // chooser cancelled or nothing matched the gateway VID/PID: offer every serial port
+      if (!await modal('未选择网关端口', '未选择端口，或没有发现 VID 0x1209 / PID 0x2324 的网关。要改为显示全部串口吗？', '显示全部串口')) return null;
+      return navigator.serial.requestPort({});
+    });
+  if (!port) return;
+  await port.open({ baudRate: 115200 });
+  const writer = port.writable.getWriter();
+  const link = new FrameLink(b => writer.write(b));
+  let alive = true, reader = null;
+  (async () => {
+    while (alive && port.readable) {
+      reader = port.readable.getReader();
+      try { for (;;) { const { value, done } = await reader.read(); if (done) break; if (value) link.feed(value); } }
+      catch (e) { console.warn(e); }
+      finally { try { reader.releaseLock(); } catch (e) { /* already released */ } }
+    }
+    if (alive) linkLost();
+  })();
+  link.close = async () => {
+    alive = false;
+    try { await reader?.cancel(); } catch (e) { /* closing */ }
+    try { writer.releaseLock(); } catch (e) { /* closing */ }
+    try { await port.close(); } catch (e) { /* closing */ }
+  };
+  await attach(new DirectApi(link, 'Web Serial'));
+}
+
+async function connectWebUsb() {
+  const dev = await navigator.usb.requestDevice({ filters: [{ vendorId: VID, productId: PID }] });
+  await dev.open();
+  if (!dev.configuration) await dev.selectConfiguration(1);
+  let ctrl = null, data = null, inEp = 3, outEp = 3;
+  for (const itf of dev.configuration.interfaces) {
+    const alt = itf.alternate || itf.alternates[0];
+    if (alt.interfaceClass === 0x02 && ctrl === null) ctrl = itf.interfaceNumber;
+    if (alt.interfaceClass === 0x0A && data === null) {
+      data = itf.interfaceNumber;
+      for (const ep of alt.endpoints) {
+        if (ep.type === 'bulk' && ep.direction === 'in') inEp = ep.endpointNumber;
+        if (ep.type === 'bulk' && ep.direction === 'out') outEp = ep.endpointNumber;
+      }
+    }
+  }
+  if (data === null) { await dev.close(); throw new Error('未找到 CDC Data 接口 (class 0x0A)'); }
+  try {
+    if (ctrl !== null) await dev.claimInterface(ctrl);
+    await dev.claimInterface(data);
+  } catch (e) {
+    await dev.close().catch(() => {});
+    throw new Error('无法占用 USB 接口（桌面系统驱动已占用时请改用「USB 串口直连」）：' + e.message);
+  }
+  const ci = ctrl ?? 0;
+  await dev.controlTransferOut({ requestType: 'class', recipient: 'interface', request: 0x20, value: 0, index: ci },
+    new Uint8Array([0x00, 0xC2, 0x01, 0x00, 0x00, 0x00, 0x08])); // SET_LINE_CODING 115200 8N1
+  await dev.controlTransferOut({ requestType: 'class', recipient: 'interface', request: 0x22, value: 0x03, index: ci }); // DTR | RTS
+  let alive = true;
+  const link = new FrameLink(async b => { for (let i = 0; i < b.length; i += 64) await dev.transferOut(outEp, b.slice(i, i + 64)); });
+  (async () => {
+    while (alive) {
+      try {
+        const r = await dev.transferIn(inEp, 64);
+        if (r.status === 'stall') { await dev.clearHalt('in', inEp); continue; }
+        if (r.data && r.data.byteLength) link.feed(new Uint8Array(r.data.buffer, r.data.byteOffset, r.data.byteLength));
+      } catch (e) { if (alive) { alive = false; console.warn(e); linkLost(); } }
+    }
+  })();
+  link.close = async () => {
+    alive = false;
+    try { await dev.releaseInterface(data); } catch (e) { /* closing */ }
+    if (ctrl !== null) try { await dev.releaseInterface(ctrl); } catch (e) { /* closing */ }
+    try { await dev.close(); } catch (e) { /* closing */ }
+  };
+  await attach(new DirectApi(link, 'WebUSB'));
+}
+
+async function connectBridge() {
+  const port = $('#bridgePort').value;
+  if (!port) return toast('桥接端未发现串口：请插上网关后刷新页面', 'err');
+  await new BridgeApi(port).j('/api/connect', { port });
+  await attach(new BridgeApi(port));
+}
+
+async function attach(api) {
+  S.api = api;
+  updateConn();
+  await refreshStatus(true);
+  if (S.identity) toast(`已连接 ${S.identity.role} · V${S.identity.version} · PHASE${S.identity.phase}`, 'ok');
+  if (S.identity && S.identity.role !== 'MCU1') toast('当前为 MCU2（采集端）：写配置与 R1–R6 诊断只在 MCU1 上可用', 'info', 6000);
+}
+function linkLost() {
+  if (!S.api) return;
+  S.api = null; S.identity = null;
+  updateConn(); renderStatus();
+  toast('USB 连接已断开', 'err');
+}
+async function disconnect() {
+  const api = S.api;
+  S.api = null; S.identity = null; S.status = null;
+  updateConn(); renderStatus();
+  if (api) await api.close().catch(() => {});
+}
+
+// ============================================================ capability bar
+const ua = navigator.userAgent;
+const CAPS = { serial: 'serial' in navigator, usb: 'usb' in navigator, secure: window.isSecureContext,
+  ios: /iPad|iPhone|iPod/.test(ua) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1), android: /Android/.test(ua) };
+async function detectBridge() {
+  if (!/^https?:$/.test(location.protocol)) return;
+  try {
+    const r = await fetch('/api/info', { cache: 'no-store' });
+    if (!r.ok) return;
+    const info = await r.json();
+    if (info.service !== 'sanpo-gw-studio') return;
+    S.bridge = info;
+    $('#bridgePort').innerHTML = info.ports.length ? info.ports.map(p => `<option value="${esc(p.name)}">${esc(p.name)}</option>`).join('')
+      : '<option value="">（无串口）</option>';
+    const pref = info.ports.find(p => /4D4D1$/.test(p.name)) || info.ports[0];
+    if (pref) $('#bridgePort').value = pref.name;
+    if (info.connected) await attach(new BridgeApi(info.connected));
+  } catch (e) { /* plain static hosting: no bridge */ }
+  updateConn();
+}
+function updateConn() {
+  const c = !!S.api, st = $('#connState');
+  st.className = 'pill ' + (c ? 'ok' : '');
+  st.innerHTML = `<span class="dot"></span>${c ? esc(S.api.label) + (S.identity ? ' · ' + esc(S.identity.role) : '') : '未连接'}`;
+  $('#btnSerial').hidden = c || !CAPS.serial;
+  $('#btnUsb').hidden = c || !CAPS.usb;
+  $('#bridgeBox').hidden = c || !S.bridge;
+  $('#btnDisconnect').hidden = !c;
+  let note;
+  if (S.bridge) note = `<b>桥接模式</b> · sanpo_gw_studio.py v${esc(S.bridge.version)}（${esc(S.bridge.platform)}）发现 ${S.bridge.ports.length} 个串口；所有操作经本地/局域网 Python 桥接执行。`;
+  else if (CAPS.ios) note = 'iOS 浏览器不支持直连 USB，可离线编辑/导出配置，或通过电脑/C3 运行 <code>sanpo_gw_studio.py --lan</code> 局域网直连网关。';
+  else if (!CAPS.secure) note = '当前页面不是安全上下文（局域网 http），浏览器禁用了 Web Serial / WebUSB：请使用桥接模式或在本机用 <code>http://127.0.0.1</code> 打开。';
+  else if (CAPS.android && CAPS.usb) note = '<b>Android</b>：USB-C OTG 线连接网关后点「WebUSB 直连」，免装 App。';
+  else if (CAPS.serial) note = '<b>桌面 Chrome / Edge</b>：USB 连接网关后点「USB 串口直连」（Web Serial，VID 0x1209 / PID 0x2324）。';
+  else if (CAPS.usb) note = '浏览器支持 WebUSB：点「WebUSB 直连」。';
+  else note = '当前浏览器不支持 Web Serial / WebUSB：可离线编辑/导出配置，或运行 <code>python3 gateway/host/sanpo_gw_studio.py</code> 使用桥接模式。';
+  $('#capNote').innerHTML = note;
+  $('#btnCfgWrite').title = c ? '' : '未连接网关';
+  $('#btnCfgWrite').disabled = !c || !(S.verdict && S.verdict.ok);
+}
+
+// ============================================================ status tab
+async function refreshStatus(withIdentity = false) {
+  if (!S.api || S.polling) return;
+  S.polling = true;
+  try {
+    if (withIdentity || !S.identity) S.identity = await S.api.identity();
+    S.status = await S.api.status();
+    S.statusAt = Date.now();
+  } catch (e) {
+    if (withIdentity) toast('读取状态失败：' + e.message, 'err');
+  } finally { S.polling = false; }
+  renderStatus(); updateConn();
+}
+const MODE_HINT = {
+  BIDIR_ACTIVE: '双向：正向转发到 C3，受控反向规则出口端口可发送。',
+  FORWARD_ACTIVE: '仅正向：车侧 → C3 转发，车侧端口全部只听 0-TX。',
+  SAFE_LISTEN: '安全监听：配置已加载但线路未识别/不匹配，全部端口 0-TX。',
+  SAFE_UNCONFIGURED: '未配置：无有效配置，全部端口 0-TX。',
+};
+function renderStatus() {
+  const id = S.identity, st = S.status;
+  const mode = (st && st.mode) || (id && id.mode) || null;
+  $('#modeBadge').className = 'badge-mode m-' + (mode || 'none');
+  $('#modeBadge').textContent = mode || '—';
+  $('#modeHint').textContent = mode ? (MODE_HINT[mode] || '') : '连接网关后显示。';
+  $('#lineState').innerHTML = st ? `<span class="pill ${st.line_state === 'IDENTIFIED' ? 'ok' : /MISMATCH|AMBIGUOUS/.test(st.line_state) ? 'err' : 'warn'}">line ${esc(st.line_state)}</span>` : '';
+  $('#identity').innerHTML = id ? [
+    ['角色', id.role], ['产品', id.product], ['版本', 'V' + id.version], ['Phase', id.phase], ['序列号', id.serial],
+    ['config_hash', id.config_hash], ['reset_flags', id.reset_flags],
+  ].map(([k, v]) => `<dt>${k}</dt><dd>${esc(v)}</dd>`).join('') : '<dt>状态</dt><dd>未连接</dd>';
+  if (!st) { $('#lineMap').innerHTML = '—'; $('#carTx').innerHTML = '—'; $('#counters').innerHTML = ''; $('#busPills').innerHTML = ''; $('#statusAge').textContent = ''; return; }
+  $('#lineMap').innerHTML = `<dl class="kv">${[1, 2, 3].map(i => {
+    const got = st.port_of_bus['LOGICAL_BUS_' + i], exp = S.cfg.expected_port_map[i - 1];
+    const expName = exp ? GW.BUS_NAMES[exp] : null, bad = expName && got !== '-' && got !== expName;
+    return `<dt>BUS_${i}</dt><dd>→ ${esc(got)} ${bad ? `<span class="pill err">期望 ${esc(expName)}</span>` : expName && got === expName ? '<span class="pill ok">✓</span>' : ''}</dd>`;
+  }).join('')}<dt>map_epoch</dt><dd>${st.map_epoch}</dd></dl>`;
+  if (st.car_tx_ports) {
+    $('#carTx').innerHTML = [1, 2, 3].map(i => st.car_tx_ports.includes('CAN' + i)
+      ? `<div class="txport"><b class="mono">CAN${i}</b><span class="pill rev"><span class="dot"></span>反向发送已启用</span></div>`
+      : `<div class="txport"><b class="mono">CAN${i}</b><span class="pill ok"><span class="dot"></span>硬件只听 0-TX</span></div>`).join('') +
+      (st.role === 'MCU1' ? '<div class="muted small">MCU1 汇总 CAN1–CAN3（CAN1/CAN2 经 MCU2）。</div>' : '<div class="muted small">MCU2 只报告本地 CAN1/CAN2。</div>');
+  } else $('#carTx').innerHTML = '<div class="txport"><b>CAN1–CAN3</b><span class="pill ok">Phase 2 固件：车侧始终 0-TX</span></div>';
+  const pills = [];
+  for (const p of st.bus_off) pills.push(`<span class="pill err">${p} Bus-Off</span>`);
+  for (const p of st.error_passive) pills.push(`<span class="pill warn">${p} Error-Passive</span>`);
+  $('#busPills').innerHTML = pills.join(' ') || '<span class="pill ok">无 Bus-Off / Error-Passive</span>';
+  const C = [['CAN1 RX', st.rx_frames.CAN1], ['CAN2 RX', st.rx_frames.CAN2], ['CAN3 RX', st.rx_frames.CAN3], ['CAN4 (C3) RX', st.rx_frames.CAN4],
+    ['正向转发', st.forwarded], ['正向 remap', st.remapped], ['TX 丢弃', st.tx_drops], ['TX 帧', st.tx_frames],
+    ['反向转发', st.rev_forwarded], ['反向 remap', st.rev_remapped], ['反向丢弃', st.rev_drops], ['反向拒绝', st.rev_rejected],
+    ['丢帧 drops', st.drops], ['FIFO 溢出', st.hw_lost], ['SPI OK', st.spi_ok], ['SPI 错误', st.spi_err],
+    ['对端', st.peer_seen ? (st.peer_cfg_synced ? '在线·已同步' : '在线·未同步') : '未见'], ['运行时间', fmtMs(st.uptime_ms)]];
+  $('#counters').innerHTML = C.filter(([, v]) => v !== undefined).map(([k, v]) => `<div class="stat"><div class="k">${k}</div><div class="v">${typeof v === 'number' ? fmtN(v) : esc(v)}</div></div>`).join('');
+  $('#statusAge').textContent = '更新于 ' + new Date(S.statusAt).toLocaleTimeString();
+}
+
+// ============================================================ config model
+function defaultConfig() { return GW.configFromJson(JSON.parse($('#defaultConfig').textContent)); }
+async function loadDefault() {
+  if (S.bridge) {
+    try { const r = await fetch('/api/default-config', { cache: 'no-store' }); if (r.ok) return GW.configFromJson(await r.json()); } catch (e) { /* fall back */ }
+  }
+  return defaultConfig();
+}
+function saveDraft() { try { localStorage.setItem(DRAFT_KEY, JSON.stringify(GW.configToJson(S.cfg))); } catch (e) { /* storage unavailable */ } }
+function loadDraft() { try { const s = localStorage.getItem(DRAFT_KEY); return s ? GW.configFromJson(JSON.parse(s)) : null; } catch (e) { return null; } }
+function setCfg(cfg) { S.cfg = cfg; renderGlobal(); renderRules(); renderFps(); renderScan(); }
+function telemSlots(cfg) { const m = new Map(); let n = 0; cfg.rules.forEach((r, i) => { if (r.dir === 1 && n < GW.TELEM_MAX) m.set(i, n++); }); return m; }
+
+// ============================================================ rules tab
+const BUS_OPTS = [[0x11, 'LOGICAL_BUS_1'], [0x12, 'LOGICAL_BUS_2'], [0x13, 'LOGICAL_BUS_3'], [4, 'C3 (CAN4)'], [1, 'CAN1'], [2, 'CAN2'], [3, 'CAN3']];
+const opts = (list, v) => list.map(([k, t]) => `<option value="${k}"${k === v ? ' selected' : ''}>${esc(t)}</option>`).join('');
+function busOpts(v) { const l = BUS_OPTS.slice(); if (!l.some(([k]) => k === v)) l.push([v, '0x' + Number(v).toString(16)]); return opts(l, v); }
+function dlcOpts(dir, v) { const l = []; for (let d = dir === 2 ? 1 : 0; d <= 8; d++) l.push([d, d === 0 ? '0=任意' : String(d)]); if (!l.some(([k]) => k === v)) l.push([v, String(v)]); return opts(l, v); }
+function matchFilter(r, i, slots) {
+  if (S.filter === 'fwd' && r.dir !== 1) return false;
+  if (S.filter === 'rev' && r.dir !== 2) return false;
+  if (S.filter === 'remap' && !r.remap_id) return false;
+  if (S.filter === 'telem' && !slots.has(i)) return false;
+  const q = S.q.trim().toLowerCase();
+  if (!q) return true;
+  const qid = q.replace(/^0x/, '');
+  return [r.can_id, r.remap_id].some(n => Number.isInteger(n) && n.toString(16).includes(qid)) || (r._note || '').toLowerCase().includes(q);
+}
+function ruleRow(r, i, slot) {
+  return `<div class="rule${r.dir === 2 ? ' rev' : ''}" data-i="${i}">
+  <div class="f-no">#${i + 1}${slot != null ? `<span class="slot" title="R1–R4 遥测槽位">T${slot + 1}</span>` : ''}${r.remap_id ? '<span class="rmk">remap</span>' : ''}</div>
+  <label class="f-dir"><span>方向</span><select data-k="dir">${opts([[1, '正向 →C3'], [2, '反向 C3→']], r.dir)}</select></label>
+  <label class="f-src"><span>源 src</span><select data-k="src">${busOpts(r.src)}</select></label>
+  <label class="f-dst"><span>目的 dst</span><select data-k="dst">${busOpts(r.dst)}</select></label>
+  <label class="f-id"><span>车侧 can_id</span><input class="mono" data-k="can_id" value="${esc(hx(r.can_id))}" autocomplete="off" spellcheck="false"></label>
+  <label class="f-dlc"><span>DLC</span><select data-k="dlc">${dlcOpts(r.dir, r.dlc)}</select></label>
+  <label class="f-remap"><span>C3 侧 remap_id（空 = 同车侧）</span><div class="ig"><input class="mono" data-k="remap_id" value="${r.remap_id ? esc(hx(r.remap_id)) : ''}" placeholder="${esc(hx(r.can_id))}" autocomplete="off" spellcheck="false"><button class="mini" data-act="auto" title="自动选择不冲突的 C3 ID">自动避冲突</button></div></label>
+  <label class="f-note"><span>备注 _note</span><input data-k="_note" value="${esc(r._note || '')}" placeholder="备注"></label>
+  <div class="f-ops"><button class="mini ghost" data-act="up" aria-label="上移">↑</button><button class="mini ghost" data-act="down" aria-label="下移">↓</button><button class="mini danger" data-act="del" aria-label="删除">✕</button></div>
+</div>`;
+}
+function renderRules() {
+  const cfg = S.cfg, slots = telemSlots(cfg);
+  const counts = { all: cfg.rules.length, fwd: cfg.rules.filter(r => r.dir === 1).length, rev: cfg.rules.filter(r => r.dir === 2).length,
+    remap: cfg.rules.filter(r => r.remap_id).length, telem: slots.size };
+  $$('#ruleFilter button').forEach(b => { b.classList.toggle('on', b.dataset.f === S.filter); b.querySelector('.n').textContent = counts[b.dataset.f]; });
+  const head = '<div class="rule head"><div>#</div><div>方向</div><div>源 src</div><div>目的 dst</div><div>车侧 ID</div><div>DLC</div><div>C3 侧 remap_id</div><div>备注</div><div></div></div>';
+  const rows = cfg.rules.map((r, i) => [r, i]).filter(([r, i]) => matchFilter(r, i, slots)).map(([r, i]) => ruleRow(r, i, slots.get(i)));
+  $('#ruleList').innerHTML = head + (rows.join('') || '<div class="empty">没有匹配的规则</div>');
+  revalidate();
+}
+function renderGlobal() {
+  const cfg = S.cfg;
+  $('#gRev').value = cfg.revision;
+  const mapOpts = [[0, 'NONE（不锁定）'], [1, 'CAN1'], [2, 'CAN2'], [3, 'CAN3']];
+  [0, 1, 2].forEach(i => { $('#gMap' + i).innerHTML = opts(mapOpts.some(([k]) => k === cfg.expected_port_map[i]) ? mapOpts : mapOpts.concat([[cfg.expected_port_map[i], 'CAN' + cfg.expected_port_map[i]]]), cfg.expected_port_map[i]); });
+  $('#gRevTx').checked = !!(cfg.flags & 1);
+}
+function revalidate() {
+  const cfg = S.cfg, v = GW.validateConfig(cfg);
+  S.verdict = v;
+  const b = $('#validBanner');
+  if (v.ok) {
+    const hash = GW.decodeConfig(GW.encodeConfig(cfg)).hash;
+    b.className = 'banner ok';
+    b.innerHTML = `<b>校验通过</b><span>· ${cfg.rules.length}/${GW.MAX_RULES} 条规则 · ${cfg.fingerprints.length}/${GW.MAX_FPS} 指纹 · Hash <code>${GW.hex8(hash)}</code></span>`;
+  } else {
+    b.className = 'banner err';
+    b.innerHTML = `<b>${esc(v.code)}</b><span>${esc(v.msg)}</span>${v.kind ? '<button class="mini sp" id="btnJump">定位</button>' : ''}`;
+  }
+  $('#revBanner').hidden = !(cfg.flags & 1);
+  $$('#ruleList .rule[data-i]').forEach(el => {
+    const i = +el.dataset.i;
+    el.classList.toggle('err', v.kind === 'rule' && v.index === i);
+    el.classList.toggle('err2', v.kind === 'rule' && v.other === i);
+  });
+  $$('#fpList .fp').forEach(el => el.classList.toggle('err', v.kind === 'fp' && (v.index === +el.dataset.i || v.other === +el.dataset.i)));
+  [0, 1, 2].forEach(i => { $('#gMap' + i).style.borderColor = v.kind === 'map' && v.index === i ? 'var(--err)' : ''; });
+  $('#btnCfgWrite').disabled = !v.ok || !S.api;
+  saveDraft();
+}
+function jumpToError() {
+  const v = S.verdict;
+  if (!v || !v.kind) return;
+  if (v.kind === 'fp') { showTab('fps'); setTimeout(() => $(`#fpList .fp[data-i="${v.index}"]`)?.scrollIntoView({ block: 'center', behavior: 'smooth' }), 50); return; }
+  if (v.kind === 'map') { $('#gMap' + v.index).scrollIntoView({ block: 'center', behavior: 'smooth' }); $('#gMap' + v.index).focus(); return; }
+  S.filter = 'all'; S.q = ''; $('#ruleSearch').value = '';
+  renderRules();
+  const el = $(`#ruleList .rule[data-i="${v.index}"]`);
+  if (el) { el.scrollIntoView({ block: 'center', behavior: 'smooth' }); el.classList.add('flash'); setTimeout(() => el.classList.remove('flash'), 1300); }
+}
+function onRuleEdit(e) {
+  const el = e.target.closest('[data-k]'), row = e.target.closest('.rule[data-i]');
+  if (!el || !row) return;
+  const r = S.cfg.rules[+row.dataset.i], k = el.dataset.k;
+  if (k === 'can_id' || k === 'remap_id') r[k] = parseHexInput(el.value);
+  else if (k === '_note') { if (el.value) r._note = el.value; else delete r._note; }
+  else r[k] = +el.value;
+  if (k === 'dir' && e.type === 'change') { // keep src/dst/dlc consistent with the new direction
+    const car = [r.src, r.dst].find(p => GW.LOGICAL_BUSES.includes(p)) || 0x11;
+    if (r.dir === 1) { r.src = car; r.dst = 4; } else { r.src = 4; r.dst = car; if (r.dlc === 0) r.dlc = 8; }
+    return renderRules();
+  }
+  if (k === 'can_id') { const rm = row.querySelector('[data-k="remap_id"]'); if (rm) rm.placeholder = Number.isNaN(r.can_id) ? '' : hx(r.can_id); }
+  revalidate();
+}
+async function onRuleClick(e) {
+  const b = e.target.closest('[data-act]'), row = e.target.closest('.rule[data-i]');
+  if (!b || !row) return;
+  const i = +row.dataset.i, rules = S.cfg.rules;
+  if (b.dataset.act === 'up' && i > 0) [rules[i - 1], rules[i]] = [rules[i], rules[i - 1]];
+  else if (b.dataset.act === 'down' && i < rules.length - 1) [rules[i + 1], rules[i]] = [rules[i], rules[i + 1]];
+  else if (b.dataset.act === 'del') {
+    if (!await modal('删除规则', `确定删除规则 #${i + 1}（${esc(hx(rules[i].can_id))}）吗？`, '删除', true)) return;
+    rules.splice(i, 1);
+  } else if (b.dataset.act === 'auto') {
+    const r = rules[i];
+    if (!Number.isInteger(r.can_id)) return toast('先填写有效的车侧 ID', 'err');
+    const id = GW.suggestRemapId(rules.filter((_, j) => j !== i), r.can_id, scanC3Ids());
+    if (id == null) return toast('0x600–0x7DF 已无可用 C3 ID', 'err');
+    r.remap_id = id;
+    toast(`#${i + 1} remap_id → ${hx(id)}`, 'ok');
+  } else return;
+  renderRules();
+}
+async function addRule() {
+  if (S.cfg.rules.length >= GW.MAX_RULES) return toast('已达 96 条规则上限', 'err');
+  S.cfg.rules.push({ dir: 1, src: 0x11, dst: 4, dlc: 0, can_id: 0, remap_id: 0 });
+  S.filter = 'all'; S.q = ''; $('#ruleSearch').value = '';
+  renderRules();
+  const el = $('#ruleList .rule[data-i]:last-child');
+  if (el) { el.scrollIntoView({ block: 'center', behavior: 'smooth' }); el.querySelector('[data-k="can_id"]').select(); }
+}
+async function onRevTx(e) {
+  if (e.target.checked) {
+    const ok = await modal('⚠️ 启用反向发送 (reverse_tx_enabled)',
+      `<p style="color:var(--err);font-weight:600">启用后，写入的配置会在 <code>BIDIR_ACTIVE</code> 下让反向规则出口所在的车侧端口离开只听模式：可向车上发送帧、会对总线帧 ACK 并参与错误帧。</p>
+       <p>网关仍强制：每个 C3 ID 单出口、同总线双向对、≤ 100 Hz/规则、≤ 100 ms 时效、线路识别必须与 expected_port_map 一致。</p>
+       <p class="muted">当前配置有 ${S.cfg.rules.filter(r => r.dir === 2).length} 条反向规则。确认你理解风险并已在台架验证。</p>`, '我已了解，启用', true);
+    if (!ok) { e.target.checked = false; return; }
+    S.cfg.flags |= 1;
+  } else S.cfg.flags &= ~1;
+  revalidate();
+}
+function lockMap() {
+  if (!S.status) return toast('先连接网关并读取状态', 'err');
+  const pm = [1, 2, 3].map(i => GW.BUSES[S.status.port_of_bus['LOGICAL_BUS_' + i]] || 0);
+  if (!pm.some(Boolean)) return toast('网关尚未识别出任何逻辑总线（line ' + S.status.line_state + '）', 'err');
+  S.cfg.expected_port_map = pm;
+  renderGlobal(); revalidate();
+  toast('expected_port_map → ' + pm.map((p, i) => `BUS_${i + 1}=${p ? 'CAN' + p : 'NONE'}`).join(', '), 'ok');
+}
+function reattachNotes(cfg, old) {
+  const key = r => `${r.dir}:${r.src}:${r.dst}:${r.can_id}:${r.dlc}`, notes = new Map();
+  for (const r of old.rules) if (r._note) notes.set(key(r), r._note);
+  for (const r of cfg.rules) if (notes.has(key(r))) r._note = notes.get(key(r));
+  cfg._extra = old._extra;
+  return cfg;
+}
+async function cfgRead() {
+  if (!S.api) return toast('未连接网关', 'err');
+  const img = await S.api.readConfig();
+  const d = GW.decodeConfig(img);
+  setCfg(reattachNotes({ revision: d.revision, flags: d.flags, rules: d.rules, fingerprints: d.fingerprints, expected_port_map: d.expected_port_map }, S.cfg));
+  toast(`已读取网关配置 rev ${d.revision} · ${d.rules.length} 条规则 · ${GW.hex8(d.hash)}`, 'ok');
+}
+async function cfgWrite() {
+  const v = GW.validateConfig(S.cfg);
+  if (!v.ok) return toast('配置未通过校验，禁止写入：' + v.msg, 'err');
+  if (!S.api) return toast('未连接网关', 'err');
+  const img = GW.encodeConfig(S.cfg), hash = GW.decodeConfig(img).hash, rev = S.cfg.flags & 1;
+  if (!await modal('写入网关', `<p>将写入 Config v4（984 B）rev <b>${S.cfg.revision}</b>，${S.cfg.rules.length} 条规则，Hash <code>${GW.hex8(hash)}</code>，写后自动逐字节回读核验。</p>
+    ${rev ? '<p style="color:var(--err);font-weight:600">reverse_tx_enabled = true：BIDIR_ACTIVE 下反向出口端口将可发送。</p>' : '<p class="muted">reverse_tx_enabled = false：仅正向，车侧端口保持 0-TX。</p>'}`,
+    '写入并核验', !!rev)) return;
+  const log = $('#writeLog');
+  log.textContent = '';
+  const step = s => { log.textContent += `${new Date().toLocaleTimeString()}  ${s}\n`; log.scrollTop = log.scrollHeight; };
+  S.busy = true;
+  try {
+    const r = await S.api.writeConfig(img, step);
+    if (r.hash !== hash || !r.verified) throw new Error(`核验失败：设备 hash ${GW.hex8(r.hash)}，期望 ${GW.hex8(hash)}`);
+    step(`✓ 回读 984 B 逐字节一致 · config_hash ${GW.hex8(r.hash)}`);
+    toast(`写入成功并核验 · ${GW.hex8(r.hash)}`, 'ok');
+  } catch (e) { step('✗ ' + e.message); throw e; }
+  finally { S.busy = false; }
+  await refreshStatus(true);
+}
+async function importJson(file) {
+  const doc = JSON.parse(await file.text());
+  setCfg(GW.configFromJson(doc));
+  toast(`已导入 ${file.name}`, 'ok');
+}
+function exportJson() {
+  download(`sanpo_gw_config_rev${S.cfg.revision}.json`, JSON.stringify(GW.configToJson(S.cfg), null, 2) + '\n');
+}
+
+// ============================================================ scan tab
+function portToLogical(port) {
+  const i = S.cfg.expected_port_map.indexOf(port);
+  if (i >= 0) return 0x11 + i;
+  if (S.status) for (let k = 1; k <= 3; k++) if (S.status.port_of_bus['LOGICAL_BUS_' + k] === 'CAN' + port) return 0x10 + k;
+  return 0x10 + port;
+}
+function scanC3Ids() { return S.scan ? S.scan.rows.filter(r => r.port === 4 && !r.ext).map(r => r.id) : []; }
+function findFwd(lb, id, dlc) { return S.cfg.rules.findIndex(r => r.dir === 1 && r.src === lb && r.can_id === id && (r.dlc === 0 || dlc === 0 || r.dlc === dlc)); }
+function renderScan() {
+  const box = $('#scanTable');
+  if (!S.scan) return;
+  const rows = S.scan.rows, conflicts = GW.crossBusConflicts(rows);
+  const q = $('#scanSearch').value.trim().toLowerCase().replace(/^0x/, ''), only = $('#scanConflictOnly').checked;
+  $('#scanInfo').textContent = `${S.scan.source} · ${rows.length} 个 (端口, ID) · ${fmtN(S.scan.total)} 帧 · ${conflicts.size} 个跨总线冲突 ID`;
+  const shown = rows.filter(r => (!q || r.id.toString(16).includes(q)) && (!only || conflicts.has(r.id)));
+  if (!shown.length) { box.innerHTML = '<div class="empty">没有匹配的数据</div>'; return; }
+  box.innerHTML = `<table class="resp"><thead><tr><th>端口</th><th>ID</th><th>帧数</th><th>Hz</th><th>DLC</th><th>最新样本</th><th>状态</th><th></th></tr></thead><tbody>${shown.map(r => {
+    const c = conflicts.has(r.id), car = GW.CAR_PORTS.includes(r.port) && !r.ext && r.id <= 0x7FF;
+    const lb = car ? portToLogical(r.port) : 0, dlc = r.dlcs.length === 1 ? r.dlcs[0] : 0, have = car ? findFwd(lb, r.id, dlc) : -1;
+    const stat = [c ? '<span class="pill err">跨总线冲突</span>' : '', have >= 0 ? `<span class="pill ok">已在规则 #${have + 1}</span>` : ''].join(' ');
+    const act = !car ? `<span class="muted small">${r.port === 4 ? 'C3 侧' : '扩展帧'}</span>`
+      : have >= 0 ? '' : `<button class="mini" data-add="${r.port}:${r.id}:${dlc}">+ 加入正向转发 → BUS_${lb - 0x10}</button>`;
+    return `<tr class="${c ? 'conflict' : ''}"><td data-l="端口" class="mono">CAN${r.port}${r.port === 4 ? ' (C3)' : ''}</td><td data-l="ID" class="mono"><b>${r.ext ? '0x' + r.id.toString(16).toUpperCase() + 'x' : hx(r.id)}</b></td>
+      <td data-l="帧数" class="mono">${fmtN(r.count)}</td><td data-l="Hz" class="mono">${r.hz}</td><td data-l="DLC" class="mono">${r.dlcs.join(',')}</td>
+      <td data-l="最新样本" class="mono wide">${esc(r.last)}</td><td data-l="状态">${stat}</td><td data-l="操作" class="wide">${act}</td></tr>`;
+  }).join('')}</tbody></table>`;
+}
+function addFromScan(port, id, dlc) {
+  if (S.cfg.rules.length >= GW.MAX_RULES) return toast('已达 96 条规则上限', 'err');
+  const lb = portToLogical(port);
+  if (findFwd(lb, id, dlc) >= 0) return toast('该 ID 已在正向规则中', 'info');
+  const collide = S.cfg.rules.some(r => GW.c3Id(r) === id) || scanC3Ids().includes(id);
+  let remap = 0;
+  if (collide) {
+    remap = GW.suggestRemapId(S.cfg.rules, id, scanC3Ids());
+    if (remap == null) return toast('0x600–0x7DF 已无可用 C3 ID，无法自动避冲突', 'err');
+  }
+  S.cfg.rules.push({ dir: 1, src: lb, dst: 4, dlc, can_id: id, remap_id: remap, _note: `扫描加入 CAN${port}${remap ? ` · C3 冲突 → ${hx(remap)}` : ''}` });
+  renderRules(); renderScan();
+  const v = GW.validateConfig(S.cfg);
+  toast(`已加入规则 #${S.cfg.rules.length}：LOGICAL_BUS_${lb - 0x10} ${hx(id)}${remap ? ' → C3 ' + hx(remap) : ''}${v.ok ? '' : ' · 注意：' + v.code}`, v.ok ? 'ok' : 'err');
+}
+async function runScan() {
+  if (!S.api) return toast('未连接网关（也可离线导入 .jsonl）', 'err');
+  const dur = +$('#scanDur').value, ports = $$('.scanPort:checked').map(c => +c.value);
+  if (!ports.length) return toast('至少选择一个端口', 'err');
+  const btn = $('#btnScan'), bar = $('#scanProg'), t0 = Date.now();
+  btn.disabled = true; S.busy = true;
+  const tick = setInterval(() => { bar.style.width = Math.min(100, (Date.now() - t0) / (dur * 10)) + '%'; btn.textContent = `扫描中 ${Math.max(0, dur - (Date.now() - t0) / 1000).toFixed(1)} s`; }, 100);
+  try {
+    const r = await S.api.capture(dur, ports);
+    S.scan = { rows: r.summary, total: r.total, source: `在线 ${Number(r.duration).toFixed(1)} s · ${ports.map(p => 'CAN' + p).join('/')}` };
+    renderScan();
+  } finally { clearInterval(tick); bar.style.width = '0'; btn.disabled = false; btn.textContent = '开始扫描'; S.busy = false; }
+}
+async function importJsonl(file) {
+  const { frames, duration } = GW.parseJsonl(await file.text());
+  S.scan = { rows: GW.summarizeFrames(frames, duration), total: frames.length, source: `离线 ${file.name} · ${duration.toFixed(1)} s` };
+  renderScan();
+  toast(`已导入 ${frames.length} 帧`, 'ok');
+}
+
+// ============================================================ fingerprints tab
+function renderFps() {
+  const fps = S.cfg.fingerprints, locked = !$('#fpUnlock').checked;
+  const per = [0x11, 0x12, 0x13].map(b => fps.filter(f => f.logical_bus === b).length);
+  $('#fpCount').textContent = `${fps.length}/${GW.MAX_FPS} · BUS_1 ${per[0]} · BUS_2 ${per[1]} · BUS_3 ${per[2]}`;
+  $('#btnAddFp').disabled = locked || fps.length >= GW.MAX_FPS;
+  const fb = [[0x11, 'LOGICAL_BUS_1'], [0x12, 'LOGICAL_BUS_2'], [0x13, 'LOGICAL_BUS_3']];
+  const d = locked ? ' disabled' : '';
+  $('#fpList').innerHTML = fps.map((f, i) => `<div class="fp" data-i="${i}"><div class="no">#${i + 1}</div>
+    <label><span>逻辑总线</span><select data-k="logical_bus"${d}>${opts(fb.some(([k]) => k === f.logical_bus) ? fb : fb.concat([[f.logical_bus, '0x' + f.logical_bus.toString(16)]]), f.logical_bus)}</select></label>
+    <label><span>ID</span><input class="mono" data-k="can_id" value="${esc(hx(f.can_id))}"${d} autocomplete="off" spellcheck="false"></label>
+    <label class="fpdlc"><span>DLC</span><select data-k="dlc"${d}>${opts([1, 2, 3, 4, 5, 6, 7, 8].map(n => [n, String(n)]).concat([1, 2, 3, 4, 5, 6, 7, 8].includes(f.dlc) ? [] : [[f.dlc, String(f.dlc)]]), f.dlc)}</select></label>
+    <div class="fpdel"><button class="mini danger" data-act="del"${d}>✕</button></div></div>`).join('') || '<div class="empty">无指纹：线路无法识别，网关保持 SAFE 模式</div>';
+  revalidate();
+}
+function onFpEdit(e) {
+  const el = e.target.closest('[data-k]'), row = e.target.closest('.fp[data-i]');
+  if (!el || !row) return;
+  const f = S.cfg.fingerprints[+row.dataset.i];
+  f[el.dataset.k] = el.dataset.k === 'can_id' ? parseHexInput(el.value) : +el.value;
+  if (el.dataset.k !== 'can_id') renderFps(); else revalidate();
+}
+
+// ============================================================ diagnostics tab
+async function refreshTelem(silent) {
+  if (!S.api) { if (!silent) toast('未连接网关', 'err'); return; }
+  const entries = await S.api.telemetry();
+  $('#telemTable').innerHTML = entries.length ? `<table class="resp"><thead><tr><th>#</th><th>逻辑总线</th><th>ID</th><th>DLC</th><th>最新 payload</th><th>RX 计数</th><th>年龄</th></tr></thead><tbody>${entries.map((e, i) =>
+    `<tr><td data-l="槽位" class="mono">T${i + 1}</td><td data-l="逻辑总线" class="mono">${esc(e.logical_bus)}</td><td data-l="ID" class="mono"><b>${esc(e.can_id)}</b></td><td data-l="DLC" class="mono">${e.dlc}</td>
+     <td data-l="payload" class="mono wide">${esc(e.data) || '—'}</td><td data-l="RX" class="mono">${fmtN(e.rx_count)}</td>
+     <td data-l="年龄" class="mono">${e.age_ms == null ? '<span class="muted">未收到</span>' : `<span style="color:${e.age_ms > 1000 ? 'var(--warn)' : 'var(--ok)'}">${fmtMs(e.age_ms)}</span>`}</td></tr>`).join('')}</tbody></table>`
+    : '<div class="empty">无遥测条目（配置中无正向规则）</div>';
+}
+function renderBb(st, extra = '') {
+  $('#bbState').innerHTML = `<dt>状态</dt><dd>${st.frozen ? '<span class="pill warn">已冻结</span>' : '<span class="pill ok">记录中</span>'}</dd><dt>原因</dt><dd>${esc(st.reason)}</dd><dt>帧数</dt><dd>${st.count} / 512</dd>${extra}`;
+}
+async function bbOp(op) {
+  if (!S.api) return toast('未连接网关', 'err');
+  if (op === 'clear' && !await modal('清空黑匣子', '确定清空 R5 黑匣子中的全部帧？', '清空', true)) return;
+  const r = await S.api.blackbox(op);
+  renderBb(r.state);
+  if (op !== 'read') toast({ freeze: '已冻结', resume: '已恢复记录', clear: '已清空' }[op], 'ok');
+}
+async function bbExport() {
+  if (!S.api) return toast('未连接网关', 'err');
+  S.busy = true;
+  try {
+    const r = await S.api.blackbox('read');
+    renderBb(r.state);
+    if (!r.state.frozen) toast('黑匣子未冻结：读取期间内容可能滚动，建议先冻结', 'info', 5000);
+    const keys = ['t', 'ts_us', 'port', 'id', 'ext', 'rtr', 'tx', 'dlc', 'data'];
+    download(`sanpo_gw_blackbox_${Date.now()}.jsonl`, r.frames.map(f => JSON.stringify(Object.fromEntries(keys.map(k => [k, f[k] ?? false])))).join('\n') + (r.frames.length ? '\n' : ''), 'application/x-ndjson');
+    toast(`已导出 ${r.frames.length} 帧`, 'ok');
+  } finally { S.busy = false; }
+}
+async function refreshFaults() {
+  if (!S.api) return toast('未连接网关', 'err');
+  const rep = await S.api.faults();
+  const snaps = rep.snapshots.map((s, i) => `<div class="card" style="background:var(--panel2);margin:8px 0 0">
+    <h3>${i === 0 ? '最新' : '较早'} · 第 ${s.generation} 代 <span class="pill ${s.reason === 'NONE' ? '' : 'err'}">${esc(s.reason)}</span></h3>
+    <dl class="kv"><dt>line_state</dt><dd>${esc(s.line_state)}</dd><dt>Bus-Off</dt><dd>${s.bus_off.join(', ') || '—'}</dd><dt>Error-Passive</dt><dd>${s.error_passive.join(', ') || '—'}</dd>
+    <dt>uptime</dt><dd>${fmtMs(s.uptime_ms)}</dd><dt>map_epoch</dt><dd>${s.map_epoch}</dd><dt>spi_err / drops / hw_lost</dt><dd>${s.spi_err} / ${s.drops} / ${s.hw_lost}</dd></dl>
+    ${s.frames.length ? `<div class="tblwrap" style="margin-top:8px"><table><thead><tr><th>故障前帧</th><th>端口</th><th>ID</th><th>DLC</th><th>数据</th></tr></thead><tbody>${s.frames.map((f, k) =>
+      `<tr><td class="mono">${k + 1}</td><td class="mono">CAN${f.port}${f.tx ? ' Tx' : ''}</td><td class="mono">${f.ext ? '0x' + f.id.toString(16).toUpperCase() + 'x' : hx(f.id)}</td><td class="mono">${f.dlc}</td><td class="mono">${esc(f.data)}</td></tr>`).join('')}</tbody></table></div>` : ''}</div>`).join('');
+  $('#faults').innerHTML = `<div class="row"><span class="pill ${rep.valid_slots ? 'warn' : 'ok'}">有效槽 ${rep.valid_slots}/2</span><span class="pill">限速抑制写入 ${rep.suppressed_writes}</span></div>${snaps || '<div class="empty">无故障快照</div>'}`;
+}
+
+// ============================================================ tabs + wiring
+function showTab(t) {
+  $$('#tabs button').forEach(b => b.classList.toggle('on', b.dataset.tab === t));
+  $$('main > section').forEach(s => { s.hidden = s.id !== 'tab-' + t; });
+  try { localStorage.setItem(TAB_KEY, t); } catch (e) { /* storage unavailable */ }
+}
+function on(sel, ev, fn) { const el = typeof sel === 'string' ? $(sel) : sel; el.addEventListener(ev, fn); }
+function act(sel, label, fn) { on(sel, 'click', () => guard(label, fn)); }
+
+on('#tabs', 'click', e => { const b = e.target.closest('[data-tab]'); if (b) showTab(b.dataset.tab); });
+act('#btnSerial', '连接', connectSerial);
+act('#btnUsb', '连接', connectWebUsb);
+act('#btnBridge', '连接', connectBridge);
+act('#btnDisconnect', '断开', disconnect);
+act('#btnRefresh', '刷新', () => refreshStatus(true));
+act('#btnCfgRead', '读取配置', cfgRead);
+act('#btnCfgWrite', '写入配置', cfgWrite);
+on('#btnImport', 'click', () => $('#fileImport').click());
+on('#fileImport', 'change', e => { const f = e.target.files[0]; e.target.value = ''; if (f) guard('导入', () => importJson(f)); });
+on('#btnExport', 'click', exportJson);
+act('#btnDefault', '载入模板', async () => {
+  if (!await modal('载入默认模板', '用 2024 HW4 Model Y 默认配置（hw4_modely_2024_config.json）替换当前编辑内容？', '载入')) return;
+  setCfg(await loadDefault()); toast('已载入默认模板', 'ok');
+});
+on('#gRev', 'input', e => { S.cfg.revision = e.target.value === '' ? NaN : Number(e.target.value); revalidate(); });
+on('#btnRevBump', 'click', () => { S.cfg.revision = (Number.isInteger(S.cfg.revision) ? S.cfg.revision : 0) + 1; renderGlobal(); revalidate(); });
+[0, 1, 2].forEach(i => on('#gMap' + i, 'change', e => { S.cfg.expected_port_map[i] = +e.target.value; revalidate(); renderStatus(); }));
+on('#btnLockMap', 'click', lockMap);
+on('#gRevTx', 'change', onRevTx);
+on('#validBanner', 'click', e => { if (e.target.id === 'btnJump') jumpToError(); });
+on('#ruleFilter', 'click', e => { const b = e.target.closest('[data-f]'); if (b) { S.filter = b.dataset.f; renderRules(); } });
+on('#ruleSearch', 'input', e => { S.q = e.target.value; renderRules(); });
+act('#btnAddRule', '新增', addRule);
+on('#ruleList', 'input', onRuleEdit);
+on('#ruleList', 'change', onRuleEdit);
+on('#ruleList', 'click', e => guard('操作', () => onRuleClick(e)));
+act('#btnScan', '扫描', runScan);
+on('#scanSearch', 'input', renderScan);
+on('#scanConflictOnly', 'change', renderScan);
+on('#scanTable', 'click', e => { const b = e.target.closest('[data-add]'); if (b) { const [p, id, dlc] = b.dataset.add.split(':').map(Number); addFromScan(p, id, dlc); } });
+const dz = $('#dropZone');
+on(dz, 'click', () => $('#fileJsonl').click());
+on(dz, 'dragover', e => { e.preventDefault(); dz.classList.add('over'); });
+on(dz, 'dragleave', () => dz.classList.remove('over'));
+on(dz, 'drop', e => { e.preventDefault(); dz.classList.remove('over'); const f = e.dataTransfer.files[0]; if (f) guard('导入抓包', () => importJsonl(f)); });
+on('#fileJsonl', 'change', e => { const f = e.target.files[0]; e.target.value = ''; if (f) guard('导入抓包', () => importJsonl(f)); });
+on('#fpUnlock', 'change', renderFps);
+on('#btnAddFp', 'click', () => { if (S.cfg.fingerprints.length < GW.MAX_FPS) { S.cfg.fingerprints.push({ logical_bus: 0x11, dlc: 8, can_id: 0 }); renderFps(); } });
+on('#fpList', 'input', onFpEdit);
+on('#fpList', 'change', onFpEdit);
+on('#fpList', 'click', async e => {
+  const b = e.target.closest('[data-act="del"]'), row = e.target.closest('.fp[data-i]');
+  if (!b || !row) return;
+  const i = +row.dataset.i;
+  if (await modal('删除指纹', `确定删除指纹 #${i + 1}（${esc(hx(S.cfg.fingerprints[i].can_id))}）？`, '删除', true)) { S.cfg.fingerprints.splice(i, 1); renderFps(); }
+});
+act('#btnTelem', '读取遥测', () => refreshTelem(false));
+act('#bbRead', '读取黑匣子', () => bbOp('read'));
+$$('[data-bb]').forEach(b => act(b, '黑匣子操作', () => bbOp(b.dataset.bb)));
+act('#bbExport', '导出黑匣子', bbExport);
+act('#btnFaults', '读取故障', refreshFaults);
+if (CAPS.serial) navigator.serial.addEventListener('disconnect', () => { if (S.api && S.api.label === 'Web Serial') linkLost(); });
+if (CAPS.usb) navigator.usb.addEventListener('disconnect', () => { if (S.api && S.api.label === 'WebUSB') linkLost(); });
+
+setInterval(() => {
+  if (!S.api || S.busy || document.visibilityState !== 'visible') return;
+  if ($('#autoStatus').checked) refreshStatus(false);
+  if ($('#autoTelem').checked && !$('#tab-diag').hidden) refreshTelem(true).catch(() => {});
+}, 1500);
+
+S.cfg = loadDraft() || defaultConfig();
+renderGlobal(); renderRules(); renderFps(); renderStatus(); updateConn();
+try { const t = localStorage.getItem(TAB_KEY); if (t && $('#tab-' + t)) showTab(t); } catch (e) { /* storage unavailable */ }
+detectBridge();
+})();
+</script>
+</body>
+</html>

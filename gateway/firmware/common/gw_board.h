@@ -16,8 +16,8 @@
 #define GW_ROLE_NAME "MCU2"
 #endif
 
-#if GW_PHASE != 2
-#error "This tree implements Phase 2 only: car-side ports CAN1..CAN3 are strictly 0-TX, CAN4 (C3) forward TX"
+#if GW_PHASE != 3
+#error "This tree implements Phase 3: CAN4 (C3) forward TX + controlled single-exit reverse TX (BIDIR_ACTIVE only)"
 #endif
 
 /* IRQ priorities (Cortex-M0+: 0 highest .. 3 lowest). FDCAN RX FIFO is only 3 deep. */

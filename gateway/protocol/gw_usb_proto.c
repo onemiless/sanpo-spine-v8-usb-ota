@@ -113,4 +113,9 @@ void GwStatus_Encode(const gw_status_t *s, uint8_t out[GW_STATUS_SIZE])
   gw_put_u32(out + 59, s->forwarded);
   gw_put_u32(out + 63, s->remapped);
   gw_put_u32(out + 67, s->tx_drops);
+  gw_put_u32(out + 71, s->rev_forwarded);
+  gw_put_u32(out + 75, s->rev_remapped);
+  gw_put_u32(out + 79, s->rev_drops);
+  gw_put_u32(out + 83, s->rev_rejected);
+  out[87] = s->car_tx_mask;
 }

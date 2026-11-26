@@ -1,36 +1,49 @@
-# SANPO SPINE V8 双 STM32G0B1 网关（Phase 2：正向转发 + CAN ID 重映射 → C3）
+# SANPO SPINE V8 双 STM32G0B1 网关（Phase 3：受控单出口反向发送 + 同总线双向 + 反向 remap_id）
 
-`SANPO_USB_OTA/` 是已验证的 V83 恢复基线，本目录不修改其中任何文件，只在构建时只读引用其 ST HAL、CMSIS 和 USB Device Library 源码。网关固件为裸机超级循环 + HAL 中断 + DMA，不链接 `libloop_function_v8_g0.a`，不使用 FreeRTOS。固件版本 `V1.1.0 PHASE2`。
+`SANPO_USB_OTA/` 是已验证的 V83 恢复基线，本目录不修改其中任何文件，只在构建时只读引用其 ST HAL、CMSIS 和 USB Device Library 源码。网关固件为裸机超级循环 + HAL 中断 + DMA，不链接 `libloop_function_v8_g0.a`，不使用 FreeRTOS。固件版本 `V1.2.0 PHASE3`。
 
 ## 架构（按外壳丝印与实测序列号，车上无需改线）
 
-| 端口 | MCU（序列号） | 外设 | Phase 2 行为 |
+| 端口 | MCU（序列号） | 外设 | Phase 3 行为 |
 | --- | --- | --- | --- |
-| CAN1（车侧） | MCU2 `206C387F4B4B` | FDCAN1 PB8/PB9 | 硬件 `FDCAN_MODE_BUS_MONITORING`，0-TX |
-| CAN2（车侧） | MCU2 `206C387F4B4B` | FDCAN2 PB5/PB6 | 硬件 Bus Monitoring，0-TX |
-| CAN3（车侧） | MCU1 `2077308F4D4D` | FDCAN1 PB8/PB9 | 硬件 Bus Monitoring，0-TX |
-| CAN4（固定 C3 bus1） | MCU1 `2077308F4D4D` | FDCAN2 PB5/PB6 | Normal 模式，自动重发；**唯一可发送端口**，仅在 `FORWARD_ACTIVE` 下发送 |
+| CAN1（车侧） | MCU2 `206C387F4B4B` | FDCAN1 PB8/PB9 | 上电硬件 `FDCAN_MODE_BUS_MONITORING`；仅当它是反向规则出口且处于 `BIDIR_ACTIVE` 时切到 Normal |
+| CAN2（车侧） | MCU2 `206C387F4B4B` | FDCAN2 PB5/PB6 | 同上 |
+| CAN3（车侧） | MCU1 `2077308F4D4D` | FDCAN1 PB8/PB9 | 同上 |
+| CAN4（固定 C3 bus1） | MCU1 `2077308F4D4D` | FDCAN2 PB5/PB6 | Normal 模式，自动重发；在 `FORWARD_ACTIVE` / `BIDIR_ACTIVE` 下发送正向帧 |
 
-- `mcu1_gateway`（`GW_MCU_ROLE=1`，SPI1 主机）：Config v4 A/B Flash、故障快照 A/B Flash、CAN1–CAN3 严格双射线路识别、正向路由 + ID 重映射 → CAN4、R1–R4 遥测、R5 黑匣子、R6 故障快照、USB 管理与抓包。
-- `mcu2_collector`（`GW_MCU_ROLE=2`，SPI1 从机）：CAN1/CAN2 监听、Config RAM 镜像（`CFG_SYNC`/`CFG_ACK`）、SPI 选择性过滤、本地 Bus-Off/Error-Passive 上报与自动恢复、本地 USB 身份/状态/抓包/OTA。
+模式：`SAFE_UNCONFIGURED`(0) → `SAFE_LISTEN`(1) → `FORWARD_ACTIVE`(2)：有效配置 + 线路 `IDENTIFIED` + 所有端口非 Bus-Off → `BIDIR_ACTIVE`(3)：再加配置 `reverse_tx_enabled` 且 MCU2 配置镜像哈希与 MCU1 一致（`GwSpiMaster_CfgSynced`）。正向路径在 `FORWARD_ACTIVE` 与 `BIDIR_ACTIVE` 下都工作。
+
+- `mcu1_gateway`（`GW_MCU_ROLE=1`，SPI1 主机）：Config v4 A/B Flash、故障快照 A/B Flash、CAN1–CAN3 严格双射线路识别、正向路由 + ID 重映射 → CAN4、反向路由 CAN4 → CAN3（本地）/ CAN1、CAN2（SPI `REV_TX` 下行到 MCU2）、R1–R4 遥测、R5 黑匣子（反向发送帧以 `GW_FRAME_FLAG_TX` 标记）、R6 故障快照、USB 管理与抓包。
+- `mcu2_collector`（`GW_MCU_ROLE=2`，SPI1 从机）：CAN1/CAN2 监听、Config RAM 镜像（`CFG_SYNC`/`CFG_ACK`）、SPI 选择性过滤、对 MCU1 下发的每一帧反向帧做零信任独立复核后在 CAN1/CAN2 发送、本地 Bus-Off/Error-Passive 上报与自动恢复、本地 USB 身份/状态/抓包/OTA。
 - 时钟：HSE 8 MHz → PLL 60 MHz（SYSCLK 与 FDCAN 内核时钟），USB 由 HSI48 + CRS 提供；500 kbit/s Classic CAN，采样点 80%。
 
 ### 发送安全边界
 
-- 车侧 CAN1/CAN2/CAN3 三重 0-TX：硬件监听模式；`GwCan_Init()` 拒绝以非监听模式初始化车侧端口；`GwTxGate_Allowed()` 对车侧端口恒为拒绝（任何 phase、任何模式）。
-- `verify_gw_elf.py` 检查 `mcu2_collector.elf` 未链接任何 FDCAN 发送函数（`HAL_FDCAN_AddMessageToTx*` / `HAL_FDCAN_EnableTxBufferRequest`）；`mcu1_gateway.elf` 只允许链接 `HAL_FDCAN_AddMessageToTxFifoQ`（CAN4 专用）。
-- CAN4 只在 `mode == FORWARD_ACTIVE` 时发送：有效 Config v4 + 线路 `IDENTIFIED`（CAN1–CAN3 严格双射）+ CAN4 非 Bus-Off。离开该模式时清空软件队列并中止硬件 TX FIFO 中的待发帧。
-- 软件 64 帧队列在 3 级硬件 TX FIFO 之前；FIFO 连续 50 ms 无空位（C3 未应答）即中止待发帧并计入 `tx_drops`，避免把过期数据迟发给 C3。CAN4 Bus-Off 后 100 ms 自动恢复。
-- 无反向发送：Config v4 校验器已支持反向规则与反向 `remap_id`，`GwRouter_MatchReverse()` 已有单元测试，但 Phase 2 闸门对所有车侧端口返回拒绝，固件也不调用反向路径。
-- 无任何驾驶员监控 / NAG / DMS / ISA / R79 / 限速 / ULC / 连续 AP 绕过或伪造逻辑，无 GW331，无 Wi-Fi/BLE/Web/S3XY。
+- 车侧端口最小权限：CAN1/CAN2/CAN3 **全部以硬件 Bus Monitoring 初始化**（`GwCan_Init()` 拒绝以非监听模式初始化车侧端口）。`GwCan_SetCarTxMode()` 只把 `GwRouter_CarTxNeededMask()` 中的端口（`BIDIR_ACTIVE` + `reverse_tx_enabled` + 有效端口映射下的反向规则出口）切到 Normal（自动重发），其余端口始终监听；一旦离开 `BIDIR_ACTIVE`，立即中止待发帧、清空反向队列并切回 Bus Monitoring。
+- 软件 TX 闸门 `GwTxGate_Allowed(phase, mode, port)`：phase < 2 全拒绝；phase 2 只允许 CAN4 + `FORWARD_ACTIVE`；phase ≥ 3 时 CAN4 允许 `FORWARD_ACTIVE`/`BIDIR_ACTIVE`，车侧端口**只**允许 `BIDIR_ACTIVE`。`GwCan_Transmit()`/`GwCan_TxFree()` 在两颗 MCU 上都要求 `!monitoring && !bus_off && 闸门放行`。
+- 两颗 MCU 只链接 `HAL_FDCAN_AddMessageToTxFifoQ`（及 `HAL_FDCAN_AbortTxRequest`），`verify_gw_elf.py` 检查不链接任何其他 FDCAN TX API，并检查 `GwCan_SetCarTxMode`、`GwTxGate_Allowed` 及反向安全检查已链接。
+- CAN4 正向：软件 64 帧队列在 3 级硬件 TX FIFO 之前；硬件 50 ms 无进展即中止并清空队列，超过 50 ms 的帧不发，计入 `tx_drops`。
+- 反向（C3 → 车）：
+  - MCU1 只在 `BIDIR_ACTIVE` 下运行 `GwRouter_MatchReverse()`：配置标志、闸门、端口映射有效、C3 ID 与精确 DLC 匹配、非扩展帧、非远程帧、来源必须是 CAN4；输出 ID = 规则 `can_id`，DLC/数据/时间戳原样保留。每条反向规则限速 ≤ 100 Hz（`GW_REV_MIN_INTERVAL_US = 10000`）。
+  - 目标 CAN3：进入 32 帧本地队列，超过 100 ms（`GW_REV_MAX_AGE_US`）的帧丢弃，硬件 20 ms 无进展即中止。目标 CAN1/CAN2：进入 32 帧 SPI 反向队列，经 `GW_SPI_MSG_REV_TX` 下发。
+  - **MCU2 六道零信任闸门**（任一不满足即拒绝，计入 `rev_rejected`；过期计入 `rev_drops`）：
+    1. `GwRouter_VerifyCarTx()`：本地镜像 `reverse_tx_enabled`、闸门放行、`port_of_bus` 是 CAN1..CAN3 双射且与 `expected_port_map` 一致、存在 `(dst = 该端口的逻辑总线, can_id, 精确 dlc)` 的反向规则、非扩展/非远程帧；
+    2. MCU1 头部 `config_hash` == 本地镜像哈希；
+    3. MCU1 `map_epoch > 0`；
+    4. MCU1 在线（250 ms 内有有效 SPI 帧）；
+    5. 帧龄 ≤ 100 ms（`now_us + time_offset_us` 换算到 MCU1 时基）；
+    6. 目标端口非 Bus-Off 且已不在监听模式。
+    通过后进入每端口 32 帧队列，硬件 20 ms 无进展即中止。
+- 无任何驾驶员监控 / NAG / DMS / ISA / R79 / 限速 / ULC / 连续 AP 绕过或伪造逻辑，无 GW331，无 Wi-Fi/BLE/Web/S3XY。车辆 CAN ID 只存在于 JSON 配置中。
 
-### Config v4（984 字节，`GWC4`，version 4）
+### Config v4（984 字节，`GWC4`，version 4，布局不变）
 
-每条 8 字节规则的保留字节 `p[6..7]` 现为 `remap_id`（`0` = 不重映射，`1..0x7FF` = C3 侧标准 ID）。
+每条 8 字节规则的 `p[6..7]` 为 `remap_id`（`0` = 不重映射，`1..0x7FF` = C3 侧标准 ID）。偏移 12 的 `flags`（u16）：`bit0 = GW_CFG_FLAG_ENABLE_REVERSE_TX`，其余位必须为 0（否则 `RESERVED`）。JSON 可选 `"reverse_tx_enabled": true/false`，缺省 `false` → `flags = 0`，与 Phase 2 的 JSON 和二进制镜像逐字节兼容。
 
 - 正向：`src` = `LOGICAL_BUS_1..3`，`dst` = `CAN4`（JSON 可写 `"C3"`），`dlc` 0 = 任意 1..8、1..8 = 精确匹配；车侧 `can_id` 在 C3 上以 `remap_id`（为 0 时用 `can_id`）发出，DLC 与 8 字节数据原样保留。
-- 反向（Phase 3 预留，Phase 2 只校验不发送）：`src` = `CAN4`，`dst` = `LOGICAL_BUS_1..3`，`dlc` 必须 1..8；C3 上的 `remap_id`（为 0 时用 `can_id`）翻译成车侧 `can_id`。
-- 静态校验：`remap_id > 0x7FF` 拒绝；正向 C3 输出 ID 唯一（`FWD_OUT_COLLISION`）；同一 `(src, can_id)` 只允许不同的非零精确 DLC（`FWD_CONFLICT`）；反向 C3 输入 ID 唯一（`REV_MULTI_EXIT`）；同一 C3 ID 不能既是正向输出又是反向输入（`LOOP`）；`expected_port_map` 每项为 `NONE` 或互不相同的 `CAN1..CAN3`。主机 `gw_proto.validate_config()` 与固件逐条一致，`cfg-write` 在发送前先本地校验。
+- 反向：`src` = `CAN4`，`dst` = `LOGICAL_BUS_1..3`，`dlc` 必须精确 1..8，`can_id` 1..0x7FF，`remap_id` ≤ 0x7FF；C3 上的 `remap_id`（为 0 时用 `can_id`）翻译成车侧 `can_id`。
+- 静态校验（`GwConfig_Validate()` 与主机 `gw_proto.validate_config()` 逐条一致，`cfg-write` 发送前先本地校验）：`remap_id > 0x7FF` 拒绝；正向 C3 输出 ID 唯一（`FWD_OUT_COLLISION`）；同一 `(src, can_id)` 只允许不同的非零精确 DLC（`FWD_CONFLICT`）；反向 C3 输入 ID 唯一，一个 C3 ID 只有一个出口（`REV_MULTI_EXIT`）；`expected_port_map` 每项为 `NONE` 或互不相同的 `CAN1..CAN3`。
+- **同总线双向规则**：正向 `f` 与反向 `r` 共用同一 C3 ID 时，**仅当** `f.src == r.dst && f.can_id == r.can_id`（同一逻辑车总线、同一车侧 ID）才允许——STM32 FDCAN 不会把自己发出的帧收进 RX FIFO0，不会形成回环；否则（不同总线或不同车侧 ID）一律 `LOOP` 拒绝。
 
 ### 线路识别（严格双射）
 
@@ -43,7 +56,11 @@
 
 ### SPI1 链路与选择性过滤
 
-每次固定 256 字节全双工，最多 12 帧，CRC-16，Go-Back-N（窗口 4），积压时轮询间隔 500 µs。两侧 SPI 环形缓冲均为 512 帧。实车 CAN1（1,038 fps）+ CAN2（2,255 fps）= 3,293 fps：
+每次固定 256 字节全双工，最多 12 帧，CRC-16，Go-Back-N（窗口 4），积压时轮询间隔 500 µs。两侧 SPI 环形缓冲均为 512 帧。
+
+Phase 3 头部扩展（不增加任何额外传输）：主机头部字节 31 = `map_ports`（`port_of_bus[0..2]` 各 2 bit：`p0 | p1 << 2 | p2 << 4`，每次传输都发送）；从机头部字节 30 = `GW_SPI_SLAVE_FLAG_TX_A/TX_B`（CAN1/CAN2 处于 Normal 模式），字节 31 = `rev_ack_seq`。`GW_SPI_MSG_REV_TX = 4`（仅主机 → 从机）：载荷 `rev_seq u8 (1..255) | 0 | count (1..12) × 18 B`。停等协议、**至多一次**投递：从机对重复的 `rev_seq` 只回 ACK 不再入队（CRC 重传绝不会让车上收到重复帧）；主机在 `rev_ack_seq == rev_seq` 前每次传输重发在途批次，批次内帧超过 100 ms 或模式离开 `BIDIR_ACTIVE` 时立即丢弃；新 `rev_seq` 取从机最后 ACK + 1（跳过 0），保证与从机记录不同。从机头部 `mode != BIDIR_ACTIVE` 的 `REV_TX` 计入 `rev_rejected` 丢弃。
+
+实车 CAN1（1,038 fps）+ CAN2（2,255 fps）= 3,293 fps：
 
 - MCU1 的 USB 抓包包含 CAN1 或 CAN2 时，主机在 SPI 头置 `GW_SPI_FLAG_CAPTURE_ALL (0x02)`，MCU2 转发全部帧。
 - 否则（且 MCU2 已有有效配置镜像）MCU2 只转发 ID 在指纹表或正向规则中的帧（2048 位位图，O(1)），稳态 SPI 负载降到约 500 fps；此时 MCU1 状态中的 `rx_frames.CAN1/CAN2` 只统计经 SPI 到达的帧。
@@ -71,7 +88,7 @@
 
 ```sh
 python3 gateway/tools/build_gw.py        # 生成 gateway/build/<app>/<app>.{elf,bin,map} 和 SHA256SUMS.txt
-python3 gateway/tools/verify_gw_elf.py   # Flash/RAM 边界、向量表、OTA 钩子、NOLOAD、角色标记、禁用符号、MCU2 零 FDCAN TX
+python3 gateway/tools/verify_gw_elf.py   # Flash/RAM 边界、向量表、OTA 钩子、NOLOAD、角色标记、禁用符号、仅 TxFifoQ 发送 API
 gcc -std=gnu11 -Wall -Wextra -Werror -Wshadow -Wconversion -fsyntax-only -Igateway/protocol gateway/protocol/*.c
 gcc -std=gnu11 -Wall -Wextra -Werror -fsanitize=address,undefined -Igateway/protocol \
     gateway/tests/test_gateway.c gateway/protocol/*.c -o gateway/build/test_gateway && gateway/build/test_gateway
@@ -122,7 +139,7 @@ python3 -m unittest discover -s gateway/tests -v
 
 ```sh
 python3 gateway/host/sanpo_gw_cli.py --serial 2077308F4D4D identity
-python3 gateway/host/sanpo_gw_cli.py --serial 2077308F4D4D status      # mode、line_state、port_of_bus、forwarded、remapped、tx_drops
+python3 gateway/host/sanpo_gw_cli.py --serial 2077308F4D4D status      # mode、line_state、port_of_bus、forwarded、remapped、tx_drops、rev_*、car_tx_ports
 python3 gateway/host/sanpo_gw_cli.py --serial 2077308F4D4D cfg-write gateway/host/hw4_modely_2024_config.json
 python3 gateway/host/sanpo_gw_cli.py --serial 2077308F4D4D cfg-read --out cfg.bin
 python3 gateway/host/sanpo_gw_cli.py --serial 2077308F4D4D capture --duration 60 --ports 1,2,3,4 --out run1
@@ -132,15 +149,32 @@ python3 gateway/host/sanpo_gw_cli.py --serial 2077308F4D4D blackbox --freeze --o
 python3 gateway/host/sanpo_gw_cli.py --serial 2077308F4D4D faults
 ```
 
-`cfg-write` 先本地静态校验，写入后自动回读逐字节比对，并打印路由表（重映射显示为 `0x24A -> C3:0x64A`）。MCU1 抓包包含 CAN1–CAN4（CAN1/CAN2 经 SPI 并换算到 MCU1 时基）；MCU2 抓包只含本地 CAN1/CAN2。输出为 `.jsonl` 与 Vector `.asc`。
+`cfg-write` 先本地静态校验，写入后自动回读逐字节比对，并打印路由表（重映射显示为 `0x24A -> C3:0x64A`）与反向发送开关；`reverse_tx_enabled = true` 时在 stderr 给出提示。`GET_STATUS` 载荷扩展到 88 字节（前 71 字节不变）：`rev_forwarded`、`rev_remapped`、`rev_drops`、`rev_rejected`（u32）与 `car_tx_mask`（bit1..3 = CAN1..CAN3 处于 Normal 模式；MCU1 汇总三个车侧端口）。帧记录 ID 的 bit29 标记网关发送方向（`.asc` 中显示为 `Tx`）。MCU1 抓包包含 CAN1–CAN4（CAN1/CAN2 经 SPI 并换算到 MCU1 时基）；MCU2 抓包只含本地 CAN1/CAN2。输出为 `.jsonl` 与 Vector `.asc`。
+
+### 可视化配置页面（SANPO Gateway Studio）
+
+`host/sanpo_gw_studio.html` 是单文件网页（内联 CSS/JS，零依赖、零 CDN，可完全离线），中文界面同时适配手机（360–430 px）与桌面（≥ 1024 px）。功能：状态总览（模式、线路识别映射、车侧 CAN1–CAN3 是“硬件只听 0-TX”还是“反向发送已启用”、正向/反向/丢弃/SPI 计数、Bus-Off / Error-Passive）、规则编辑（每次修改都运行与固件一致的 Phase 3 静态校验，指出出错规则与原因，校验不通过禁止写入；`remap_id` 一键自动避冲突；写入后 984 B 逐字节回读核验）、总线扫描（在线 `SET_CAPTURE` 或离线导入 `.jsonl`，跨总线冲突 ID 标红，一键加入正向转发并自动填无冲突 `remap_id`）、指纹表、R1–R6 诊断。网页只使用现有 USB CDC 二进制协议，不包含 OTA/DFU。三种连接方式：
+
+- **桌面 Chrome / Edge（Mac / Windows / Linux）**：直接双击打开 `sanpo_gw_studio.html`，点「USB 串口直连」，通过 Web Serial 连接网关（VID 0x1209 / PID 0x2324），免安装。
+- **Android 手机**：USB-C OTG 线接网关，用 Chrome 打开同一页面，点「WebUSB 直连」，免装 App。
+- **本地 / 局域网桥接**（macOS Safari、iPhone 等不支持 Web Serial / WebUSB 的浏览器）：
+
+```sh
+python3 gateway/host/sanpo_gw_studio.py          # http://127.0.0.1:8765，只本机可访问
+python3 gateway/host/sanpo_gw_studio.py --lan    # 监听 0.0.0.0 并打印局域网地址，手机连同一 Wi-Fi 打开即可
+```
+
+桥接只用 Python 3 标准库（复用 `gw_proto.py` / `sanpo_gw_cli.py`），只提供身份、状态、配置读写（先本地校验，写后回读核验）、抓包、遥测、黑匣子、故障接口，**永不提供 OTA / DFU / shell**。`--lan` 模式没有登录认证，同一网络内任何人都能访问，仅在可信网络中使用。iOS 浏览器无法直连 USB，没有桥接时仍可离线编辑并导出配置 JSON。
 
 ### 2024 HW4 Model Y 配置
 
-`host/hw4_modely_2024_config.json`：`expected_port_map` 全部 `NONE`（CAN1–CAN3 全自动识别）；24 条排他指纹（Chassis / Vehicle / Party 各 8 条）；正向只读白名单，用 `remap_id` 消除实车跨总线 ID 冲突（`0x24A`、`0x399`、`0x219`、`0x25D`、`0x32B`）；无反向规则，无绕过/伪造规则。`_pending_bus_dlc` 列出的 ID 尚缺逻辑总线/DLC，不会被编码，补充前需对照抓包确认。`host/example_config.json` 只演示格式。
+`host/hw4_modely_2024_config.json`（`revision 3`）：`reverse_tx_enabled: true`；`expected_port_map` = `["CAN1", "CAN2", "CAN3"]`（Chassis=CAN1、Vehicle=CAN2、Party=CAN3，接线不符时为 `MISMATCH`，绝不开始反向发送）；24 条排他指纹（Chassis / Vehicle / Party 各 8 条）；38 条正向白名单，用 `remap_id` 消除实车跨总线 ID 冲突（`0x24A`、`0x399`、`0x219`、`0x25D`、`0x32B`）；3 条 dev-sp-npu Bus 1 反向规则 C3 → `LOGICAL_BUS_2`：`0x679`（DLC 7）、`0x249`（DLC 4）、`0x3C2`（DLC 8），均与对应正向规则构成同总线双向对。因此只有 CAN2（MCU2 FDCAN2）会在 `BIDIR_ACTIVE` 下离开监听模式，CAN1/CAN3 始终 0-TX。无绕过/伪造规则。`_pending_bus_dlc` 列出的 ID 尚缺逻辑总线/DLC，不会被编码，补充前需对照抓包确认。`host/example_config.json` 只演示格式。
 
 ## 已知限制
 
 - 尚未上板验证：本次只完成交叉编译、ELF 检查、原生单元测试（ASan + UBSan）与双 MCU 仿真、PTY 主机工具测试。
 - MCU1 写配置或故障快照时擦除 Flash 页，CPU 停顿约 20–25 ms，期间 CAN3/CAN4 可能溢出 3 级 RX FIFO（计入 `hw_lost`），CAN4 转发暂停；故障快照至多每 60 s 一次。
-- C3 未连接时 CAN4 无 ACK 进入 Error Passive（不是 Bus-Off），模式仍可为 `FORWARD_ACTIVE`，待发帧每 50 ms 被中止并计入 `tx_drops`。
+- C3 未连接时 CAN4 无 ACK 进入 Error Passive（不是 Bus-Off），模式仍可为 `FORWARD_ACTIVE`/`BIDIR_ACTIVE`，待发帧每 50 ms 被中止并计入 `tx_drops`。
+- 车侧端口在 Normal 模式下会对总线上的帧发送 ACK，并参与错误帧；这是反向发送的必然代价，因此只对反向规则出口端口开启，且仅在 `BIDIR_ACTIVE` 期间。模式切换会重新初始化该 FDCAN，期间（微秒级）可能丢失该端口 RX FIFO 中的帧。
+- 反向停等协议每批次至少占两次 SPI 传输（约 2 ms），容量远高于 3 条规则 × 100 Hz 的上限。
 - 主从任一侧刚上电、SPI 尚未同步前，从机最多有 4 个批次可能丢失；选择性过滤生效前（MCU2 尚无配置镜像）转发全部帧。

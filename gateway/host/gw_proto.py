@@ -21,17 +21,19 @@ STATUS_NAMES = ["OK", "BAD_LEN", "BAD_CRC", "UNKNOWN_CMD", "BAD_MAGIC", "WRONG_R
 CFG_ERRORS = ["OK", "LEN", "MAGIC", "VERSION", "COUNT", "CRC", "RESERVED", "RULE_DIR", "RULE_BUS", "RULE_ID",
               "RULE_DLC", "FWD_CONFLICT", "REV_MULTI_EXIT", "LOOP", "FP_BUS", "FP_ID", "FP_DLC", "FP_CONFLICT",
               "PORT_MAP", "REMAP_ID", "FWD_OUT_COLLISION"]
-MODES = {0: "SAFE_UNCONFIGURED", 1: "SAFE_LISTEN", 2: "FORWARD_ACTIVE"}
+MODES = {0: "SAFE_UNCONFIGURED", 1: "SAFE_LISTEN", 2: "FORWARD_ACTIVE", 3: "BIDIR_ACTIVE"}
 FAULT_REASONS = {0: "NONE", 1: "BUS_OFF", 2: "LINE_AMBIGUOUS", 3: "LINE_MISMATCH", 0x10: "MANUAL"}
 BB_OPS = {"freeze": 1, "resume": 2, "clear": 3}
 LINE_STATES = {0: "UNCONFIGURED", 1: "PENDING", 2: "IDENTIFIED", 3: "AMBIGUOUS", 4: "INCOMPLETE", 5: "MISMATCH"}
-# CAN1..CAN3 = car-side ports (0-TX), CAN4 = fixed C3 bus1 (alias "C3").
+# CAN1..CAN3 = car-side ports (TX only as Phase 3 reverse exits), CAN4 = fixed C3 bus1 (alias "C3").
 BUSES = {"CAN1": 1, "CAN2": 2, "CAN3": 3, "CAN4": 4, "LOGICAL_BUS_1": 0x11, "LOGICAL_BUS_2": 0x12, "LOGICAL_BUS_3": 0x13}
 BUS_NAMES = {v: k for k, v in BUSES.items()}
 BUSES.update({"C3": 4, "NONE": 0})
 CAR_PORTS, C3_PORT, LOGICAL_BUSES = (1, 2, 3), 4, (0x11, 0x12, 0x13)
 CFG_MAGIC, CFG_VERSION, CFG_IMAGE_SIZE, MAX_RULES, MAX_FPS = 0x34435747, 4, 984, 96, 48
 OFF_MAP, OFF_RULES, OFF_FPS, OFF_CRC = 16, 20, 20 + 96 * 8, 20 + 96 * 8 + 48 * 4
+CFG_FLAG_ENABLE_REVERSE_TX = 0x0001
+STATUS_SIZE = 88
 OTA_MAGIC = b"\xA5\x5A"
 ROLES = {"mcu1": 1, "mcu2": 2}
 CFG_CHUNK = 256
@@ -85,13 +87,14 @@ class FrameParser:
 
 def decode_record(rec):
     ts, raw_id, port, dlc = struct.unpack_from("<IIBB", rec)
-    ext, rtr = bool(raw_id & 0x80000000), bool(raw_id & 0x40000000)
+    ext, rtr, tx = bool(raw_id & 0x80000000), bool(raw_id & 0x40000000), bool(raw_id & 0x20000000)
     return {"ts_us": ts, "port": port, "id": raw_id & (0x1FFFFFFF if ext else 0x7FF), "ext": ext, "rtr": rtr,
-            "dlc": dlc, "data": bytes(rec[10:10 + min(dlc, 8)]).hex()}
+            "tx": tx, "dlc": dlc, "data": bytes(rec[10:10 + min(dlc, 8)]).hex()}
 
 
 def encode_record(frame):
-    raw_id = frame["id"] | (0x80000000 if frame.get("ext") else 0) | (0x40000000 if frame.get("rtr") else 0)
+    raw_id = frame["id"] | (0x80000000 if frame.get("ext") else 0) | (0x40000000 if frame.get("rtr") else 0) | \
+        (0x20000000 if frame.get("tx") else 0)
     data = bytes.fromhex(frame.get("data", "")).ljust(8, b"\0")
     return struct.pack("<IIBB", frame["ts_us"], raw_id, frame["port"], frame["dlc"]) + data
 
@@ -126,8 +129,11 @@ def config_from_json(doc):
         port_map = [0, 0, 0]
         for bus, port in epm.items():
             port_map[_bus(bus) - 0x11] = _bus(port)
-    return {"revision": _int(doc.get("revision", 0)), "rules": rules, "fingerprints": fps,
-            "expected_port_map": port_map}
+    rev_tx = doc.get("reverse_tx_enabled", False)
+    if not isinstance(rev_tx, bool):
+        raise ValueError("reverse_tx_enabled must be true or false")
+    return {"revision": _int(doc.get("revision", 0)), "flags": CFG_FLAG_ENABLE_REVERSE_TX if rev_tx else 0,
+            "rules": rules, "fingerprints": fps, "expected_port_map": port_map}
 
 
 def c3_id(rule):
@@ -139,6 +145,8 @@ def validate_config(cfg):
     rules, fps = cfg["rules"], cfg["fingerprints"]
     if len(rules) > MAX_RULES or len(fps) > MAX_FPS:
         return "COUNT"
+    if cfg.get("flags", 0) & ~CFG_FLAG_ENABLE_REVERSE_TX:
+        return "RESERVED"
     for i, r in enumerate(rules):
         if r["dir"] == 1:
             if r["src"] not in LOGICAL_BUSES or r["dst"] != C3_PORT:
@@ -150,6 +158,8 @@ def validate_config(cfg):
                 return "RULE_BUS"
             if not 1 <= r["dlc"] <= 8:
                 return "RULE_DLC"
+            if r["can_id"] == 0:
+                return "RULE_ID"
         else:
             return "RULE_DIR"
         if not 0 <= r["can_id"] <= 0x7FF:
@@ -167,7 +177,10 @@ def validate_config(cfg):
                 if same_c3:
                     return "REV_MULTI_EXIT"
             elif same_c3:
-                return "LOOP"
+                # only a same-bus bidirectional pair (same car bus + car ID) may share a C3 ID
+                f, v = (r, o) if r["dir"] == 1 else (o, r)
+                if f["src"] != v["dst"] or f["can_id"] != v["can_id"]:
+                    return "LOOP"
     for i, f in enumerate(fps):
         if f["logical_bus"] not in LOGICAL_BUSES:
             return "FP_BUS"
@@ -189,7 +202,7 @@ def encode_config(cfg):
         raise ValueError("too many rules or fingerprints")
     img = bytearray(CFG_IMAGE_SIZE)
     struct.pack_into("<IHBBIHH", img, 0, CFG_MAGIC, CFG_VERSION, len(cfg["rules"]), len(cfg["fingerprints"]),
-                     cfg["revision"], 0, 0)
+                     cfg["revision"], cfg.get("flags", 0), 0)
     img[OFF_MAP:OFF_MAP + 3] = bytes(cfg["expected_port_map"])
     for i, r in enumerate(cfg["rules"]):
         struct.pack_into("<BBBBHH", img, OFF_RULES + 8 * i, r["dir"], r["src"], r["dst"], r["dlc"], r["can_id"],
@@ -203,7 +216,7 @@ def encode_config(cfg):
 def decode_config(img):
     if len(img) != CFG_IMAGE_SIZE:
         raise ValueError(f"config image must be {CFG_IMAGE_SIZE} bytes")
-    magic, version, nrules, nfps, revision = struct.unpack_from("<IHBBI", img)
+    magic, version, nrules, nfps, revision, flags = struct.unpack_from("<IHBBIH", img)
     if magic != CFG_MAGIC or version != CFG_VERSION or crc32(img[:OFF_CRC]) != struct.unpack_from("<I", img, OFF_CRC)[0]:
         raise ValueError("not a valid Config v4 image (magic/version/CRC)")
     rules = []
@@ -214,8 +227,9 @@ def decode_config(img):
     for i in range(nfps):
         b, dlc, cid = struct.unpack_from("<BBH", img, OFF_FPS + 4 * i)
         fps.append({"logical_bus": b, "dlc": dlc, "can_id": cid})
-    return {"revision": revision, "rules": rules, "fingerprints": fps,
-            "expected_port_map": list(img[OFF_MAP:OFF_MAP + 3]), "hash": struct.unpack_from("<I", img, OFF_CRC)[0]}
+    return {"revision": revision, "flags": flags, "reverse_tx_enabled": bool(flags & CFG_FLAG_ENABLE_REVERSE_TX),
+            "rules": rules, "fingerprints": fps, "expected_port_map": list(img[OFF_MAP:OFF_MAP + 3]),
+            "hash": struct.unpack_from("<I", img, OFF_CRC)[0]}
 
 
 def _port_name(p):
@@ -227,11 +241,14 @@ def format_config(cfg):
              "Expected port map: " + ", ".join(
                  f"LOGICAL_BUS_{i + 1}->{BUS_NAMES.get(p, 'unset') if p else 'unset'}"
                  for i, p in enumerate(cfg["expected_port_map"])),
+             "Reverse TX: " + ("ENABLED (Phase 3 BIDIR_ACTIVE: C3 -> one car exit per C3 ID, <= 100 Hz/rule, "
+                               "<= 100 ms age)" if cfg.get("flags", 0) & CFG_FLAG_ENABLE_REVERSE_TX
+                               else "disabled (forward only)"),
              f"Fingerprints ({len(cfg['fingerprints'])}):"]
     lines += [f"  {BUS_NAMES.get(f['logical_bus'], hex(f['logical_bus'])):<14} id 0x{f['can_id']:03X}  dlc {f['dlc']}"
               for f in cfg["fingerprints"]]
-    lines.append(f"Routing table ({len(cfg['rules'])} rules; Phase 2: forward car -> C3 (CAN4) only, "
-                 "reverse rules validated but never transmitted):")
+    lines.append(f"Routing table ({len(cfg['rules'])} rules; forward car -> C3 (CAN4), "
+                 "reverse C3 -> car only when reverse TX is enabled):")
     lines.append("  #   dir      src            -> dst            car id -> C3 id      dlc")
     for i, r in enumerate(cfg["rules"]):
         car, c3 = f"0x{r['can_id']:03X}", f"C3:0x{c3_id(r):03X}"
@@ -255,7 +272,7 @@ def decode_identity(p):
 
 def decode_status(p):
     if len(p) < 59:
-        raise ValueError(f"status payload is {len(p)} bytes, expected 71 (59 from Phase 1 firmware)")
+        raise ValueError(f"status payload is {len(p)} bytes, expected {STATUS_SIZE} (71 Phase 2, 59 Phase 1)")
     (cfg_hash, epoch, uptime) = struct.unpack_from("<III", p, 6)
     rx = struct.unpack_from("<4I", p, 18)
     drops, = struct.unpack_from("<I", p, 34)
@@ -269,7 +286,9 @@ def decode_status(p):
             "error_passive": [f"CAN{i}" for i in range(1, 5) if p[39] & (1 << i)],
             "spi_ok": spi_ok, "spi_err": spi_err, "peer_seen": bool(p[48]), "peer_cfg_synced": bool(p[49]),
             "capture_ports": [f"CAN{i}" for i in range(1, 5) if p[50] & (1 << i)], "tx_frames": tx, "hw_lost": lost,
-            **(dict(zip(("forwarded", "remapped", "tx_drops"), struct.unpack_from("<3I", p, 59))) if len(p) >= 71 else {})}
+            **(dict(zip(("forwarded", "remapped", "tx_drops"), struct.unpack_from("<3I", p, 59))) if len(p) >= 71 else {}),
+            **(dict(zip(("rev_forwarded", "rev_remapped", "rev_drops", "rev_rejected"), struct.unpack_from("<4I", p, 71)),
+                    car_tx_ports=[f"CAN{i}" for i in range(1, 4) if p[87] & (1 << i)]) if len(p) >= STATUS_SIZE else {})}
 
 
 def decode_telemetry(pages):

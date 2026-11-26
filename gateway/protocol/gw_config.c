@@ -15,7 +15,7 @@
 int GwConfig_Validate(const gw_config_t *cfg)
 {
   if (cfg->rule_count > GW_CFG_MAX_RULES || cfg->fp_count > GW_CFG_MAX_FPS) return GW_CFG_E_COUNT;
-  if (cfg->flags != 0U) return GW_CFG_E_RESERVED;
+  if (cfg->flags & (uint16_t)~GW_CFG_FLAG_ENABLE_REVERSE_TX) return GW_CFG_E_RESERVED;
 
   for (unsigned i = 0; i < cfg->rule_count; i++)
   {
@@ -29,6 +29,7 @@ int GwConfig_Validate(const gw_config_t *cfg)
     {
       if (r->src != GW_PORT_C3 || !GW_IS_LOGICAL_BUS(r->dst)) return GW_CFG_E_RULE_BUS;
       if (r->dlc < 1U || r->dlc > 8U) return GW_CFG_E_RULE_DLC;
+      if (r->can_id == 0U) return GW_CFG_E_RULE_ID;
     }
     else return GW_CFG_E_RULE_DIR;
     if (r->can_id > 0x7FFU) return GW_CFG_E_RULE_ID;
@@ -49,7 +50,13 @@ int GwConfig_Validate(const gw_config_t *cfg)
       {
         if (oc3 == c3) return GW_CFG_E_REV_MULTI_EXIT; /* one C3 ID, one exit */
       }
-      else if (oc3 == c3) return GW_CFG_E_LOOP; /* C3 ID both forwarded onto and reversed from C3 */
+      else if (oc3 == c3)
+      {
+        /* C3 ID both forwarded onto and reversed from C3: allowed only as a same-bus bidirectional pair
+         * (car bus + car ID identical). FDCAN never receives its own TX, so that pair cannot echo. */
+        const gw_rule_t *f = r->dir == GW_RULE_FORWARD ? r : o, *v = r->dir == GW_RULE_FORWARD ? o : r;
+        if (f->src != v->dst || f->can_id != v->can_id) return GW_CFG_E_LOOP;
+      }
     }
   }
 
@@ -173,10 +180,11 @@ void GwCfgSession_Abort(gw_cfg_session_t *s)
 
 uint8_t GwTxGate_Allowed(uint8_t phase, uint8_t mode, uint8_t port)
 {
-  if (phase < 2U) return 0U;                     /* Phase 1: strictly 0-TX on every port */
-  if (mode != GW_MODE_FORWARD_ACTIVE) return 0U; /* SAFE_UNCONFIGURED / SAFE_LISTEN never transmit */
-  if (GW_IS_CAR_PORT(port)) return 0U;           /* Phase 2: car side strictly 0-TX (no reverse TX) */
-  return (uint8_t)(port == GW_PORT_C3);
+  if (phase < 2U) return 0U; /* Phase 1: strictly 0-TX on every port */
+  if (phase == 2U) return (uint8_t)(port == GW_PORT_C3 && mode == GW_MODE_FORWARD_ACTIVE);
+  if (port == GW_PORT_C3) return (uint8_t)(mode == GW_MODE_FORWARD_ACTIVE || mode == GW_MODE_BIDIR_ACTIVE);
+  if (GW_IS_CAR_PORT(port)) return (uint8_t)(mode == GW_MODE_BIDIR_ACTIVE); /* reverse exits only */
+  return 0U;
 }
 
 void GwConfig_BuildIdFilter(const gw_config_t *cfg, uint8_t bitmap[GW_ID_FILTER_BYTES])

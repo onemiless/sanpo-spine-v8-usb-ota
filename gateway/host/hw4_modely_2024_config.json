@@ -1,15 +1,17 @@
 {
   "_comment": [
     "2024 HW4 Model Y (15 s / 61,059 frame real capture). LOGICAL_BUS_1 = Chassis, LOGICAL_BUS_2 = Vehicle, LOGICAL_BUS_3 = Party.",
-    "Phase 2 read-only forward whitelist: car CAN1..CAN3 -> C3 (CAN4). Covers all 13 dev-sp-npu Bus 1 RX IDs (within first 24 telemetry slots). No reverse rules, no bypass/spoof.",
+    "Phase 3: forward whitelist car CAN1..CAN3 -> C3 (CAN4) covers all 13 dev-sp-npu Bus 1 RX IDs (within first 24 telemetry slots); 3 controlled reverse rules C3 -> Vehicle (LOGICAL_BUS_2) for the dev-sp-npu Bus 1 TX IDs, each a same-bus bidirectional pair with its forward rule. No bypass/spoof logic.",
     "remap_id separates real cross-bus ID collisions on C3 (0x24A, 0x399, 0x219, 0x25D, 0x32B).",
-    "The first 24 forward rules are cached by R1-R4 read-only telemetry (config order)."
+    "The first 24 forward rules are cached by R1-R4 read-only telemetry (config order).",
+    "reverse_tx_enabled = true opts in to BIDIR_ACTIVE; expected_port_map pins Chassis=CAN1, Vehicle=CAN2, Party=CAN3 so reverse TX never starts on a mis-wired harness."
   ],
-  "revision": 2,
+  "revision": 3,
+  "reverse_tx_enabled": true,
   "expected_port_map": [
-    "NONE",
-    "NONE",
-    "NONE"
+    "CAN1",
+    "CAN2",
+    "CAN3"
   ],
   "fingerprints": [
     {
@@ -442,6 +444,30 @@
       "can_id": "0x3E9",
       "dlc": 8,
       "_note": "Vehicle 2 Hz (sourced from Vehicle)"
+    },
+    {
+      "dir": "reverse",
+      "src": "C3",
+      "dst": "LOGICAL_BUS_2",
+      "can_id": "0x679",
+      "dlc": 7,
+      "_note": "dev-sp-npu Bus 1 TX: blindspot ambient lighting (same-bus pair with forward 0x679)"
+    },
+    {
+      "dir": "reverse",
+      "src": "C3",
+      "dst": "LOGICAL_BUS_2",
+      "can_id": "0x249",
+      "dlc": 4,
+      "_note": "dev-sp-npu Bus 1 TX: SCCM_leftStalk (same-bus pair with forward 0x249)"
+    },
+    {
+      "dir": "reverse",
+      "src": "C3",
+      "dst": "LOGICAL_BUS_2",
+      "can_id": "0x3C2",
+      "dlc": 8,
+      "_note": "dev-sp-npu Bus 1 TX: VCLEFT switch status (same-bus pair with forward 0x3C2)"
     }
   ]
 }

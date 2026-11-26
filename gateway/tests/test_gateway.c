@@ -56,6 +56,15 @@ static void test_crc_and_types(void)
   GwFrame_Encode(rec, &a);
   CHECK_EQ(GwFrame_Decode(rec, &b), 0);
   CHECK(b.flags == GW_FRAME_FLAG_RTR && b.id == 0x7FF);
+  a = mkframe(GW_PORT_CAN3, 0x123, 4, GW_FRAME_FLAG_TX, 9); /* bit 29 = gateway TX direction tag */
+  GwFrame_Encode(rec, &a);
+  CHECK_EQ(gw_get_u32(rec + 4), 0x20000123UL);
+  CHECK_EQ(GwFrame_Decode(rec, &b), 0);
+  CHECK(b.flags == GW_FRAME_FLAG_TX && b.id == 0x123);
+  a = mkframe(GW_PORT_CAN3, 0x1FFFFFFFUL, 8, GW_FRAME_FLAG_EXT | GW_FRAME_FLAG_TX, 9);
+  GwFrame_Encode(rec, &a);
+  CHECK_EQ(GwFrame_Decode(rec, &b), 0);
+  CHECK(b.flags == (GW_FRAME_FLAG_EXT | GW_FRAME_FLAG_TX) && b.id == 0x1FFFFFFFUL);
   rec[9] = 16; /* DLC > 15 */
   CHECK_EQ(GwFrame_Decode(rec, &b), -1);
   rec[9] = 8; rec[8] = 7; /* bad port */
@@ -135,7 +144,11 @@ static void test_config(void)
   REJECT(GW_CFG_E_FWD_OUT_COLLISION, x.rules[3] = (gw_rule_t){GW_RULE_FORWARD, GW_LOGICAL_BUS_3, GW_PORT_C3, 0, 0x120, 0}; x.rule_count = 4);
   REJECT(GW_CFG_E_FWD_CONFLICT, x.rules[3] = (gw_rule_t){GW_RULE_FORWARD, GW_LOGICAL_BUS_1, GW_PORT_C3, 8, 0x120, 0x620}; x.rule_count = 4);
   REJECT(GW_CFG_E_REV_MULTI_EXIT, x.rules[3] = (gw_rule_t){GW_RULE_REVERSE, GW_PORT_C3, GW_LOGICAL_BUS_1, 8, 0x500, 0}; x.rule_count = 4);
-  REJECT(GW_CFG_E_LOOP, x.rules[3] = (gw_rule_t){GW_RULE_REVERSE, GW_PORT_C3, GW_LOGICAL_BUS_1, 8, 0x120, 0}; x.rule_count = 4);
+  REJECT(GW_CFG_E_LOOP, x.rules[3] = (gw_rule_t){GW_RULE_REVERSE, GW_PORT_C3, GW_LOGICAL_BUS_2, 8, 0x120, 0}; x.rule_count = 4);
+  REJECT(GW_CFG_OK, x.rules[3] = (gw_rule_t){GW_RULE_REVERSE, GW_PORT_C3, GW_LOGICAL_BUS_1, 8, 0x120, 0}; x.rule_count = 4);
+  REJECT(GW_CFG_E_RULE_ID, x.rules[2].can_id = 0); /* reverse exit ID 1..0x7FF */
+  REJECT(GW_CFG_E_RULE_ID, x.rules[2].can_id = 0x800);
+  REJECT(GW_CFG_E_REMAP_ID, x.rules[2].remap_id = 0x800);
   REJECT(GW_CFG_E_RULE_BUS, x.rules[0].dst = GW_PORT_CAN1); /* forward only ever targets CAN4 (C3) */
   REJECT(GW_CFG_E_RULE_BUS, x.rules[2].src = GW_PORT_CAN3);
   REJECT(GW_CFG_E_RULE_DLC, x.rules[2].dlc = 0);
@@ -155,7 +168,20 @@ static void test_config(void)
   REJECT(GW_CFG_E_PORT_MAP, x.expected_port_map[0] = 0x05);
   REJECT(GW_CFG_E_PORT_MAP, (x.expected_port_map[0] = GW_PORT_CAN2, x.expected_port_map[1] = GW_PORT_CAN2));
   REJECT(GW_CFG_OK, (x.expected_port_map[0] = GW_PORT_CAN3, x.expected_port_map[1] = GW_PORT_CAN1));
-  REJECT(GW_CFG_E_RESERVED, x.flags = 1);
+  REJECT(GW_CFG_OK, x.flags = GW_CFG_FLAG_ENABLE_REVERSE_TX);
+  REJECT(GW_CFG_E_RESERVED, x.flags = 2);
+  REJECT(GW_CFG_E_RESERVED, x.flags = 0x8001);
+  {
+    gw_config_t x = base_config();
+    x.flags = GW_CFG_FLAG_ENABLE_REVERSE_TX;
+    GwConfig_Serialize(&x, img2);
+    CHECK_EQ(gw_get_u16(img2 + 12), 1);
+    CHECK_EQ(GwConfig_Parse(img2, sizeof(img2), &parsed), GW_CFG_OK);
+    CHECK_EQ(parsed.flags, GW_CFG_FLAG_ENABLE_REVERSE_TX);
+    gw_put_u16(img2 + 12, 4); /* unknown flag bit, valid CRC */
+    gw_put_u32(img2 + 980, GwCrc32(img2, 980));
+    CHECK_EQ(GwConfig_Parse(img2, sizeof(img2), &parsed), GW_CFG_E_RESERVED);
+  }
 
   /* staged session */
   gw_cfg_session_t s;
@@ -171,13 +197,21 @@ static void test_config(void)
   CHECK_EQ(GwCfgSession_Commit(&s, &parsed), GW_CFG_OK);
   CHECK_EQ(GwCfgSession_Commit(&s, &parsed), GW_CFG_E_LEN); /* session consumed */
 
-  /* TX gate: Phase 1 nothing; Phase 2 only CAN4 (C3) and only in FORWARD_ACTIVE; car ports never */
-  for (uint8_t mode = 0; mode < 4; mode++)
-    for (uint8_t port = 0; port <= 5; port++) CHECK_EQ(GwTxGate_Allowed(1, mode, port), 0);
-  for (uint8_t phase = 2; phase <= 3; phase++)
-    for (uint8_t mode = 0; mode < 4; mode++)
+  /* TX gate: Phase 1 nothing; Phase 2 only CAN4 (C3) in FORWARD_ACTIVE; Phase 3 adds car ports in BIDIR_ACTIVE */
+  for (uint8_t phase = 0; phase <= 1; phase++)
+    for (uint8_t mode = 0; mode < 6; mode++)
+      for (uint8_t port = 0; port <= 5; port++) CHECK_EQ(GwTxGate_Allowed(phase, mode, port), 0);
+  for (uint8_t mode = 0; mode < 6; mode++)
+    for (uint8_t port = 0; port <= 5; port++)
+      CHECK_EQ(GwTxGate_Allowed(2, mode, port), mode == GW_MODE_FORWARD_ACTIVE && port == GW_PORT_C3);
+  for (uint8_t phase = 3; phase <= 4; phase++)
+    for (uint8_t mode = 0; mode < 6; mode++)
       for (uint8_t port = 0; port <= 5; port++)
-        CHECK_EQ(GwTxGate_Allowed(phase, mode, port), mode == GW_MODE_FORWARD_ACTIVE && port == GW_PORT_C3);
+      {
+        int want = port == GW_PORT_C3 ? (mode == GW_MODE_FORWARD_ACTIVE || mode == GW_MODE_BIDIR_ACTIVE)
+                                      : (GW_IS_CAR_PORT(port) && mode == GW_MODE_BIDIR_ACTIVE);
+        CHECK_EQ(GwTxGate_Allowed(phase, mode, port), want);
+      }
 }
 
 /* ------------------------------------------------------------------ line id */
@@ -484,10 +518,25 @@ static void test_config_v4_remap(void)
   c = rules_config(rev_ok, 2);
   CHECK_EQ(GwConfig_Validate(&c), GW_CFG_OK);
 
-  /* echo loop: a C3 ID both forwarded onto C3 and reversed from C3 */
-  const gw_rule_t loop1[] = {FWD(GW_LOGICAL_BUS_1, 8, 0x24A, 0), REV(GW_LOGICAL_BUS_1, 8, 0x24A, 0)};
+  /* Phase 3 same-bus bidirectional pair: same C3 ID, same car bus, same car ID -> allowed (no self-RX) */
+  const gw_rule_t pair1[] = {FWD(GW_LOGICAL_BUS_1, 8, 0x24A, 0), REV(GW_LOGICAL_BUS_1, 8, 0x24A, 0)};
+  c = rules_config(pair1, 2);
+  CHECK_EQ(GwConfig_Validate(&c), GW_CFG_OK);
+  const gw_rule_t pair2[] = {REV(GW_LOGICAL_BUS_2, 4, 0x24A, 0x64A), FWD(GW_LOGICAL_BUS_2, 0, 0x24A, 0x64A)};
+  c = rules_config(pair2, 2);
+  CHECK_EQ(GwConfig_Validate(&c), GW_CFG_OK); /* order independent, remapped pair */
+  /* echo loop: a C3 ID both forwarded onto C3 and reversed from C3 onto another bus or car ID */
+  const gw_rule_t loop1[] = {FWD(GW_LOGICAL_BUS_1, 8, 0x24A, 0), REV(GW_LOGICAL_BUS_2, 8, 0x24A, 0)};
   c = rules_config(loop1, 2);
   CHECK_EQ(GwConfig_Validate(&c), GW_CFG_E_LOOP);
+  const gw_rule_t loop4[] = {FWD(GW_LOGICAL_BUS_1, 8, 0x24B, 0x64A), REV(GW_LOGICAL_BUS_1, 8, 0x24A, 0x64A)};
+  c = rules_config(loop4, 2);
+  CHECK_EQ(GwConfig_Validate(&c), GW_CFG_E_LOOP);
+  /* two reverse rules still may not share a C3 ID even when one pairs with a forward rule */
+  const gw_rule_t multi[] = {REV(GW_LOGICAL_BUS_1, 8, 0x24A, 0), REV(GW_LOGICAL_BUS_3, 8, 0x111, 0x24A),
+                             FWD(GW_LOGICAL_BUS_1, 8, 0x24A, 0)};
+  c = rules_config(multi, 3);
+  CHECK_EQ(GwConfig_Validate(&c), GW_CFG_E_REV_MULTI_EXIT);
   const gw_rule_t loop2[] = {FWD(GW_LOGICAL_BUS_2, 1, 0x24A, 0x64A), REV(GW_LOGICAL_BUS_1, 8, 0x24A, 0x64A)};
   c = rules_config(loop2, 2);
   CHECK_EQ(GwConfig_Validate(&c), GW_CFG_E_LOOP);
@@ -625,7 +674,8 @@ static void test_router(void)
 {
   static gw_line_id_t li;
   gw_config_t c = hw4_config();
-  gw_router_stats_t st = {0, 0, 0};
+  gw_router_stats_t st;
+  memset(&st, 0, sizeof(st));
   gw_can_frame_t in, out;
   /* car wiring: CAN1 = Vehicle (bus 2), CAN2 = Party (bus 3), CAN3 = Chassis (bus 1) */
   GwLineId_Init(&li, &c, 0);
@@ -665,16 +715,30 @@ static void test_router(void)
   gw_config_t a = rules_config(any, 1);
   for (uint8_t d = 1; d <= 8; d++) { in = mkframe(GW_PORT_CAN2, 0x32B, d, 0, 0); CHECK_EQ(GwRouter_Forward(&a, li.bus_of_port, &in, &out, &st), 0); }
 
-  /* reverse matcher: C3 0x64A -> car 0x24A on Chassis (CAN3); always TX-blocked in Phase 2 */
+  /* reverse matcher: C3 0x64A -> car 0x24A on Chassis (CAN3) */
   const gw_rule_t rv[] = {FWD(GW_LOGICAL_BUS_1, 8, 0x24A, 0), REV(GW_LOGICAL_BUS_1, 8, 0x24A, 0x64A)};
   gw_config_t r = rules_config(rv, 2);
   CHECK_EQ(GwConfig_Validate(&r), GW_CFG_OK);
   in = mkframe(GW_PORT_C3, 0x64A, 8, 0, 5);
   memset(&out, 0, sizeof(out));
-  CHECK_EQ(GwRouter_MatchReverse(&r, li.port_of_bus, &in, &out, 2, GW_MODE_FORWARD_ACTIVE), 0);
-  CHECK(out.port == GW_PORT_CAN3 && out.id == 0x24A && out.dlc == 8 && memcmp(out.data, in.data, 8) == 0);
-  for (uint8_t mode = 0; mode < 4; mode++)
-    CHECK_EQ(GwRouter_MatchReverse(&r, li.port_of_bus, &in, &out, 2, mode), 0);
+  CHECK_EQ(GwRouter_MatchReverse(&r, li.port_of_bus, &in, &out, 2, GW_MODE_FORWARD_ACTIVE), GW_REV_REFUSED);
+  CHECK(out.port == GW_PORT_CAN3 && out.id == 0x24A && out.dlc == 8 && out.ts_us == 5 && memcmp(out.data, in.data, 8) == 0);
+  for (uint8_t phase = 2; phase <= 3; phase++) /* reverse TX not enabled in the config: refused in every mode */
+    for (uint8_t mode = 0; mode < 6; mode++)
+      CHECK_EQ(GwRouter_MatchReverse(&r, li.port_of_bus, &in, &out, phase, mode), GW_REV_REFUSED);
+  r.flags = GW_CFG_FLAG_ENABLE_REVERSE_TX;
+  for (uint8_t mode = 0; mode < 6; mode++)
+  {
+    CHECK_EQ(GwRouter_MatchReverse(&r, li.port_of_bus, &in, &out, 2, mode), GW_REV_REFUSED); /* Phase 2: never */
+    CHECK_EQ(GwRouter_MatchReverse(&r, li.port_of_bus, &in, &out, 3, mode), mode == GW_MODE_BIDIR_ACTIVE ? 1 : GW_REV_REFUSED);
+  }
+  r.expected_port_map[0] = GW_PORT_CAN1; /* identified map disagrees with the pinned harness */
+  CHECK_EQ(GwRouter_MatchReverse(&r, li.port_of_bus, &in, &out, 3, GW_MODE_BIDIR_ACTIVE), GW_REV_REFUSED);
+  r.expected_port_map[0] = GW_PORT_CAN3;
+  CHECK_EQ(GwRouter_MatchReverse(&r, li.port_of_bus, &in, &out, 3, GW_MODE_BIDIR_ACTIVE), 1);
+  in.flags = GW_FRAME_FLAG_EXT; CHECK_EQ(GwRouter_MatchReverse(&r, li.port_of_bus, &in, &out, 3, GW_MODE_BIDIR_ACTIVE), -1);
+  in.flags = GW_FRAME_FLAG_RTR; CHECK_EQ(GwRouter_MatchReverse(&r, li.port_of_bus, &in, &out, 3, GW_MODE_BIDIR_ACTIVE), -1);
+  in.flags = 0;
   in = mkframe(GW_PORT_C3, 0x64A, 7, 0, 5); /* reverse needs the exact DLC */
   CHECK_EQ(GwRouter_MatchReverse(&r, li.port_of_bus, &in, &out, 2, GW_MODE_FORWARD_ACTIVE), -1);
   in = mkframe(GW_PORT_C3, 0x24A, 8, 0, 5); /* forward output ID is not a reverse input */
@@ -683,6 +747,273 @@ static void test_router(void)
   CHECK_EQ(GwRouter_MatchReverse(&r, li.port_of_bus, &in, &out, 2, GW_MODE_FORWARD_ACTIVE), -1);
   in = mkframe(GW_PORT_C3, 0x64A, 8, 0, 5);
   CHECK_EQ(GwRouter_MatchReverse(&r, unknown, &in, &out, 2, GW_MODE_FORWARD_ACTIVE), -1);
+}
+
+/* ------------------------------------------------------------------ Phase 3: controlled reverse TX */
+static gw_config_t rev_config(void)
+{
+  /* Vehicle (bus 2) same-bus pair 0x2A1/7, Chassis (bus 1) remapped exit C3 0x611 -> car 0x111/8 */
+  const gw_rule_t rules[] = {FWD(GW_LOGICAL_BUS_2, 7, 0x2A1, 0), REV(GW_LOGICAL_BUS_2, 7, 0x2A1, 0),
+                             REV(GW_LOGICAL_BUS_1, 8, 0x111, 0x611)};
+  gw_config_t c = rules_config(rules, 3);
+  c.flags = GW_CFG_FLAG_ENABLE_REVERSE_TX;
+  return c;
+}
+
+static void test_reverse_gates(void)
+{
+  gw_config_t c = rev_config();
+  CHECK_EQ(GwConfig_Validate(&c), GW_CFG_OK);
+  const uint8_t map[3] = {GW_PORT_CAN3, GW_PORT_CAN1, GW_PORT_CAN2}; /* bus1->CAN3, bus2->CAN1, bus3->CAN2 */
+  const uint8_t dup[3] = {GW_PORT_CAN3, GW_PORT_CAN3, GW_PORT_CAN2}, none[3] = {0, 0, 0};
+  const uint8_t c3map[3] = {GW_PORT_CAN4, GW_PORT_CAN1, GW_PORT_CAN2};
+  gw_can_frame_t f, out;
+
+  /* port map validity */
+  CHECK_EQ(GwRouter_ValidPortMap(&c, map), 1);
+  CHECK_EQ(GwRouter_ValidPortMap(&c, dup), 0);
+  CHECK_EQ(GwRouter_ValidPortMap(&c, none), 0);
+  CHECK_EQ(GwRouter_ValidPortMap(&c, c3map), 0);
+
+  /* MCU1 match: C3 0x2A1/7 -> CAN1 0x2A1 (pair), C3 0x611/8 -> CAN3 0x111 (remapped) */
+  f = mkframe(GW_PORT_C3, 0x2A1, 7, 0, 1234);
+  CHECK_EQ(GwRouter_MatchReverse(&c, map, &f, &out, 3, GW_MODE_BIDIR_ACTIVE), 1);
+  CHECK(out.port == GW_PORT_CAN1 && out.id == 0x2A1 && out.dlc == 7 && out.ts_us == 1234 && memcmp(out.data, f.data, 8) == 0);
+  f = mkframe(GW_PORT_C3, 0x611, 8, 0, 1);
+  CHECK_EQ(GwRouter_MatchReverse(&c, map, &f, &out, 3, GW_MODE_BIDIR_ACTIVE), 2);
+  CHECK(out.port == GW_PORT_CAN3 && out.id == 0x111);
+  f = mkframe(GW_PORT_C3, 0x111, 8, 0, 1); /* the car-side ID is not a C3 input */
+  CHECK_EQ(GwRouter_MatchReverse(&c, map, &f, &out, 3, GW_MODE_BIDIR_ACTIVE), GW_REV_NO_MATCH);
+  f = mkframe(GW_PORT_C3, 0x611, 7, 0, 1); /* exact DLC */
+  CHECK_EQ(GwRouter_MatchReverse(&c, map, &f, &out, 3, GW_MODE_BIDIR_ACTIVE), GW_REV_NO_MATCH);
+  f = mkframe(GW_PORT_C3, 0x611, 8, 0, 1);
+  CHECK_EQ(GwRouter_MatchReverse(&c, dup, &f, &out, 3, GW_MODE_BIDIR_ACTIVE), GW_REV_REFUSED);
+
+  /* MCU2 zero-trust verification of the translated car frame */
+#define VERIFY(port, id, dlc, flags, phase, mode) \
+  (f = mkframe((port), (id), (dlc), (flags), 0), GwRouter_VerifyCarTx(&c, map, &f, (phase), (mode)))
+  CHECK_EQ(VERIFY(GW_PORT_CAN1, 0x2A1, 7, 0, 3, GW_MODE_BIDIR_ACTIVE), 1);
+  CHECK_EQ(VERIFY(GW_PORT_CAN3, 0x111, 8, 0, 3, GW_MODE_BIDIR_ACTIVE), 1);
+  CHECK_EQ(VERIFY(GW_PORT_CAN1, 0x2A1, 7, GW_FRAME_FLAG_TX, 3, GW_MODE_BIDIR_ACTIVE), 1);
+  CHECK_EQ(VERIFY(GW_PORT_CAN3, 0x611, 8, 0, 3, GW_MODE_BIDIR_ACTIVE), 0); /* untranslated C3 ID */
+  CHECK_EQ(VERIFY(GW_PORT_CAN1, 0x2A1, 8, 0, 3, GW_MODE_BIDIR_ACTIVE), 0); /* DLC */
+  CHECK_EQ(VERIFY(GW_PORT_CAN1, 0x2A2, 7, 0, 3, GW_MODE_BIDIR_ACTIVE), 0); /* ID */
+  CHECK_EQ(VERIFY(GW_PORT_CAN2, 0x2A1, 7, 0, 3, GW_MODE_BIDIR_ACTIVE), 0); /* wrong exit (bus 3) */
+  CHECK_EQ(VERIFY(GW_PORT_CAN3, 0x2A1, 7, 0, 3, GW_MODE_BIDIR_ACTIVE), 0); /* wrong exit (bus 1) */
+  CHECK_EQ(VERIFY(GW_PORT_CAN4, 0x2A1, 7, 0, 3, GW_MODE_BIDIR_ACTIVE), 0); /* C3 is not a car exit */
+  CHECK_EQ(VERIFY(GW_PORT_CAN1, 0x2A1, 7, GW_FRAME_FLAG_EXT, 3, GW_MODE_BIDIR_ACTIVE), 0);
+  CHECK_EQ(VERIFY(GW_PORT_CAN1, 0x2A1, 7, GW_FRAME_FLAG_RTR, 3, GW_MODE_BIDIR_ACTIVE), 0);
+  CHECK_EQ(VERIFY(GW_PORT_CAN1, 0x2A1, 7, 0, 3, GW_MODE_FORWARD_ACTIVE), 0);
+  CHECK_EQ(VERIFY(GW_PORT_CAN1, 0x2A1, 7, 0, 2, GW_MODE_BIDIR_ACTIVE), 0);
+  CHECK_EQ(VERIFY(GW_PORT_CAN1, 0x2A1, 7, 0, 1, GW_MODE_BIDIR_ACTIVE), 0);
+  f = mkframe(GW_PORT_CAN1, 0x2A1, 7, 0, 0);
+  CHECK_EQ(GwRouter_VerifyCarTx(&c, dup, &f, 3, GW_MODE_BIDIR_ACTIVE), 0);
+  CHECK_EQ(GwRouter_VerifyCarTx(&c, none, &f, 3, GW_MODE_BIDIR_ACTIVE), 0);
+  c.expected_port_map[1] = GW_PORT_CAN2; /* pinned harness disagrees with the identified map */
+  CHECK_EQ(GwRouter_VerifyCarTx(&c, map, &f, 3, GW_MODE_BIDIR_ACTIVE), 0);
+  CHECK_EQ(GwRouter_CarTxNeededMask(&c, map, GW_MODE_BIDIR_ACTIVE), 0);
+  c.expected_port_map[1] = GW_PORT_CAN1; /* agrees */
+  CHECK_EQ(GwRouter_VerifyCarTx(&c, map, &f, 3, GW_MODE_BIDIR_ACTIVE), 1);
+  c.expected_port_map[1] = GW_PORT_NONE;
+  c.flags = 0;
+  CHECK_EQ(GwRouter_VerifyCarTx(&c, map, &f, 3, GW_MODE_BIDIR_ACTIVE), 0);
+  CHECK_EQ(GwRouter_CarTxNeededMask(&c, map, GW_MODE_BIDIR_ACTIVE), 0);
+  c.flags = GW_CFG_FLAG_ENABLE_REVERSE_TX;
+#undef VERIFY
+
+  /* least privilege: only the reverse exits (CAN1 = bus 2, CAN3 = bus 1) leave bus monitoring */
+  CHECK_EQ(GwRouter_CarTxNeededMask(&c, map, GW_MODE_BIDIR_ACTIVE), (1U << GW_PORT_CAN1) | (1U << GW_PORT_CAN3));
+  const uint8_t map2[3] = {GW_PORT_CAN2, GW_PORT_CAN3, GW_PORT_CAN1};
+  CHECK_EQ(GwRouter_CarTxNeededMask(&c, map2, GW_MODE_BIDIR_ACTIVE), (1U << GW_PORT_CAN2) | (1U << GW_PORT_CAN3));
+  for (uint8_t mode = 0; mode < 6; mode++)
+    if (mode != GW_MODE_BIDIR_ACTIVE) CHECK_EQ(GwRouter_CarTxNeededMask(&c, map, mode), 0);
+  CHECK_EQ(GwRouter_CarTxNeededMask(&c, dup, GW_MODE_BIDIR_ACTIVE), 0);
+  CHECK_EQ(GwRouter_CarTxNeededMask(&c, none, GW_MODE_BIDIR_ACTIVE), 0);
+
+  /* 100 ms expiry, wrap-safe */
+  CHECK_EQ(GwRouter_IsExpired(100000U, 0U), 0);
+  CHECK_EQ(GwRouter_IsExpired(100001U, 0U), 1);
+  CHECK_EQ(GwRouter_IsExpired(0x10U, 0xFFFFFFF0UL), 0);
+  CHECK_EQ(GwRouter_IsExpired(0x20000U, 0xFFFFFFF0UL), 1);
+
+  /* <= 100 Hz per reverse rule, wrap-safe, rules independent */
+  static gw_rev_limiter_t lim;
+  GwRevLimiter_Reset(&lim);
+  CHECK_EQ(GwRevLimiter_Allow(&lim, 1, 0xFFFFF000UL), 1);
+  CHECK_EQ(GwRevLimiter_Allow(&lim, 1, 0x00001000UL), 0); /* 8,192 us later */
+  CHECK_EQ(GwRevLimiter_Allow(&lim, 2, 0x00001000UL), 1);
+  CHECK_EQ(GwRevLimiter_Allow(&lim, 1, (uint32_t)(0xFFFFF000UL + GW_REV_MIN_INTERVAL_US)), 1);
+  CHECK_EQ(GwRevLimiter_Allow(&lim, GW_CFG_MAX_RULES, 0), 0);
+  uint32_t allowed = 0;
+  for (uint32_t t = 0; t < 1000000U; t += 1000U) allowed += (uint32_t)GwRevLimiter_Allow(&lim, 5, t); /* 1 kHz in */
+  CHECK_EQ(allowed, 100); /* 100 Hz out */
+  GwRevLimiter_Reset(&lim);
+  CHECK_EQ(GwRevLimiter_Allow(&lim, 1, 0x00001000UL), 1);
+
+  /* status tail */
+  gw_status_t st;
+  uint8_t out_st[GW_STATUS_SIZE];
+  memset(&st, 0, sizeof(st));
+  st.tx_drops = 33; st.rev_forwarded = 44; st.rev_remapped = 55; st.rev_drops = 66; st.rev_rejected = 77;
+  st.car_tx_mask = 0x0A;
+  GwStatus_Encode(&st, out_st);
+  CHECK_EQ(GW_STATUS_SIZE, 88);
+  CHECK(gw_get_u32(out_st + 67) == 33 && gw_get_u32(out_st + 71) == 44 && gw_get_u32(out_st + 75) == 55 &&
+        gw_get_u32(out_st + 79) == 66 && gw_get_u32(out_st + 83) == 77 && out_st[87] == 0x0A);
+}
+
+static uint32_t rev_payload_n(const gw_can_frame_t *f) { return f->data[0] | ((uint32_t)f->data[1] << 8); }
+
+static void test_spi_rev_tx(void)
+{
+  static spi_sim_t sim;
+  static gw_can_frame_t mrev_store[GW_REV_RING_SLOTS], srev_store[64];
+  gw_ring_t mrev, srev;
+  gw_can_frame_t f;
+  uint8_t buf[GW_SPI_XFER_SIZE];
+  gw_spi_hdr_t h, d;
+  const uint8_t map[3] = {GW_PORT_CAN3, GW_PORT_CAN1, GW_PORT_CAN2};
+
+  /* map_ports packing (header byte 31, master -> slave) */
+  uint8_t back[3];
+  CHECK_EQ(GwSpi_PackMap(map), 0x27);
+  GwSpi_UnpackMap(0x27, back);
+  CHECK(memcmp(back, map, 3) == 0);
+
+  /* REV_TX is master-only and carries 1..12 frames */
+  memset(&h, 0, sizeof(h));
+  h.msg_type = GW_SPI_MSG_REV_TX; h.role = GW_ROLE_MCU1; h.count = 0;
+  GwSpi_Encode(buf, &h, NULL, 0);
+  CHECK_EQ(GwSpi_Decode(buf, &d), GW_SPI_E_FORMAT);
+  h.count = 1; h.aux = 0x5A;
+  GwSpi_Encode(buf, &h, NULL, 0);
+  CHECK_EQ(GwSpi_Decode(buf, &d), GW_SPI_OK);
+  CHECK_EQ(d.aux, 0x5A);
+  sim_init(&sim);
+  h.role = GW_ROLE_MCU2;
+  GwSpi_Encode(buf, &h, NULL, 0);
+  CHECK_EQ(GwSpiMaster_Receive(&sim.master, buf, &sim.mcu1_rx), GW_SPI_E_FORMAT);
+
+  /* stop-and-wait, at-most-once delivery under ~1/3 MOSI and ~1/5 MISO corruption */
+  sim_init(&sim);
+  GwRing_Init(&mrev, mrev_store, GW_REV_RING_SLOTS);
+  GwRing_Init(&srev, srev_store, 64);
+  sim.master.rev_ring = &mrev;
+  sim.slave.rev_ring = &srev;
+  sim.master.mode = GW_MODE_BIDIR_ACTIVE;
+  memcpy(sim.master.port_of_bus, map, 3);
+  sim.slave.slave_flags = GW_SPI_SLAVE_FLAG_TX_A;
+  sim_transfer(&sim, 0, 0, 0);
+  sim_transfer(&sim, 1000, 0, 0);
+  CHECK(memcmp(sim.slave.master_port_of_bus, map, 3) == 0 && sim.slave.master_mode == GW_MODE_BIDIR_ACTIVE);
+  CHECK_EQ(sim.master.slave_flags, GW_SPI_SLAVE_FLAG_TX_A);
+  uint32_t t = 2000, pushed = 0, got = 0, order_err = 0;
+  for (int k = 0; k < 60; k++, t += 1000U)
+  {
+    if (k < 30) /* 1 kHz C3 reverse traffic for 30 ms */
+    {
+      f = mkframe(GW_PORT_CAN1, 0x2A1, 7, 0, t);
+      f.data[0] = (uint8_t)pushed; f.data[1] = (uint8_t)(pushed >> 8);
+      CHECK_EQ(GwRing_Push(&mrev, &f), 0);
+      pushed++;
+    }
+    sim_transfer(&sim, t, (k % 3) == 1, (k % 5) == 2);
+    while (GwRing_Pop(&srev, &f) == 0)
+    {
+      if (rev_payload_n(&f) != got) order_err++;
+      CHECK(f.port == GW_PORT_CAN1 && f.id == 0x2A1 && f.dlc == 7);
+      got++;
+    }
+  }
+  printf("  spi rev_tx: pushed=%u delivered=%u batches=%u retries=%u acked=%u crc_err(s)=%u\n", pushed, got,
+         sim.master.rev_batches, sim.master.rev_retries, sim.master.rev_acked, sim.slave.rx_err);
+  CHECK_EQ(got, pushed);
+  CHECK_EQ(order_err, 0);
+  CHECK_EQ(sim.master.rev_acked, pushed);
+  CHECK(sim.master.rev_retries > 0 && sim.slave.rx_err > 0 && sim.master.rx_err > 0);
+  CHECK_EQ(sim.master.rev_seq, 0);
+  CHECK_EQ(sim.slave.rev_rejected, 0);
+
+  /* frames already older than 100 ms are never sent */
+  uint32_t delivered = sim.slave.rev_rx, expired = sim.master.rev_expired;
+  for (int k = 0; k < 5; k++) { f = mkframe(GW_PORT_CAN1, 0x2A1, 7, 0, t - 150000U); GwRing_Push(&mrev, &f); }
+  sim_transfer(&sim, t, 0, 0);
+  CHECK_EQ(sim.master.rev_expired - expired, 5);
+  CHECK_EQ(GwRing_Count(&mrev), 0);
+  /* in-flight batch that cannot be delivered within 100 ms is dropped, not delivered late */
+  for (int k = 0; k < 2; k++) { f = mkframe(GW_PORT_CAN1, 0x2A1, 7, 0, t); GwRing_Push(&mrev, &f); }
+  for (int k = 0; k < 4; k++) sim_transfer(&sim, t + (uint32_t)k * 40000U, 1, 0); /* MOSI corrupt: never arrives */
+  CHECK_EQ(sim.master.rev_expired - expired, 7);
+  CHECK_EQ(sim.master.rev_seq, 0);
+  for (int k = 0; k < 3; k++) sim_transfer(&sim, t + 200000U + (uint32_t)k * 1000U, 0, 0);
+  CHECK_EQ(sim.slave.rev_rx, delivered);
+  t += 300000U;
+
+  /* leaving BIDIR_ACTIVE flushes queue and in-flight batch */
+  for (int k = 0; k < 3; k++) { f = mkframe(GW_PORT_CAN1, 0x2A1, 7, 0, t); GwRing_Push(&mrev, &f); }
+  sim.master.mode = GW_MODE_FORWARD_ACTIVE;
+  sim_transfer(&sim, t, 0, 0);
+  sim_transfer(&sim, t + 1000U, 0, 0);
+  CHECK_EQ(sim.master.rev_flushed, 3);
+  CHECK_EQ(sim.slave.rev_rx, delivered);
+
+  /* slave: duplicate rev_seq never re-queued; REV_TX outside BIDIR_ACTIVE rejected but acked */
+  uint8_t pl[GW_SPI_REV_HDR + GW_FRAME_RECORD_SIZE];
+  f = mkframe(GW_PORT_CAN1, 0x2A1, 7, 0, t);
+  GwFrame_Encode(pl + GW_SPI_REV_HDR, &f);
+  memset(&h, 0, sizeof(h));
+  h.msg_type = GW_SPI_MSG_REV_TX; h.role = GW_ROLE_MCU1; h.count = 1; h.mode = GW_MODE_FORWARD_ACTIVE;
+  pl[0] = 77; pl[1] = 0;
+  GwSpi_Encode(buf, &h, pl, sizeof(pl));
+  GwSpiSlave_Receive(&sim.slave, buf, t);
+  CHECK(sim.slave.last_rev_seq == 77 && sim.slave.rev_rejected == 1 && sim.slave.rev_rx == delivered);
+  h.mode = GW_MODE_BIDIR_ACTIVE;
+  GwSpi_Encode(buf, &h, pl, sizeof(pl));
+  GwSpiSlave_Receive(&sim.slave, buf, t); /* same seq: duplicate */
+  CHECK_EQ(sim.slave.rev_rx, delivered);
+  pl[0] = 0; /* seq 0 is never valid */
+  GwSpi_Encode(buf, &h, pl, sizeof(pl));
+  GwSpiSlave_Receive(&sim.slave, buf, t);
+  CHECK_EQ(sim.slave.rev_rx, delivered);
+  pl[0] = 78;
+  GwSpi_Encode(buf, &h, pl, sizeof(pl));
+  GwSpiSlave_Receive(&sim.slave, buf, t);
+  CHECK_EQ(sim.slave.rev_rx, delivered + 1);
+  GwSpiSlave_Build(&sim.slave, buf, t);
+  CHECK_EQ(GwSpi_Decode(buf, &d), GW_SPI_OK);
+  CHECK(d.aux == 78 && d.flags == GW_SPI_SLAVE_FLAG_TX_A);
+  while (GwRing_Pop(&srev, &f) == 0) {}
+
+  /* rev_seq wraps 255 -> 1 (0 skipped) and skips slave_rev_ack so lagging ACKs never retire new batches */
+  sim.slave.last_rev_seq = 255;
+  sim.master.rev_next_seq = 255;
+  sim.master.mode = GW_MODE_BIDIR_ACTIVE;
+  sim_transfer(&sim, t + 2000U, 0, 0);
+  sim_transfer(&sim, t + 3000U, 0, 0);
+  CHECK_EQ(sim.master.slave_rev_ack, 255);
+  f = mkframe(GW_PORT_CAN1, 0x2A1, 7, 0, t + 3500U);
+  GwRing_Push(&mrev, &f);
+  for (int k = 0; k < 3; k++) sim_transfer(&sim, t + 4000U + (uint32_t)k * 1000U, 0, 0);
+  CHECK_EQ(sim.slave.last_rev_seq, 1);
+  CHECK_EQ(GwRing_Count(&srev), 1);
+  while (GwRing_Pop(&srev, &f) == 0) {}
+
+  /* slight negative clock skew (ts_us ahead of now_us by 50 us) is never falsely expired */
+  CHECK_EQ(GwRouter_IsExpired(1000U, 1050U), 0);
+  CHECK_EQ(GwRouter_IsExpired(0x00000010U, 0xFFFFFFF0U), 0);
+  CHECK_EQ(GwRouter_IsExpired(100001U, 0U), 1);
+
+  /* map_epoch change invalidates an in-flight REV_TX batch immediately */
+  f = mkframe(GW_PORT_CAN1, 0x2A1, 7, 0, t + 8000U);
+  GwRing_Push(&mrev, &f);
+  sim_transfer(&sim, t + 8500U, 1, 0); /* slave CRC fail -> batch stays in flight */
+  CHECK(sim.master.rev_seq != 0);
+  sim.master.map_epoch++;
+  uint32_t flushed0 = sim.master.rev_flushed;
+  sim_transfer(&sim, t + 9500U, 0, 0);
+  CHECK_EQ(sim.master.rev_seq, 0);
+  CHECK_EQ(sim.master.rev_flushed, flushed0 + 1U);
+  CHECK_EQ(GwRing_Count(&srev), 0);
 }
 
 /* ------------------------------------------------------------------ Phase 2: SPI selective filter */
@@ -1053,17 +1384,34 @@ static int run_real_config(const char *path)
   int rc = GwConfig_Parse(img, n, &cfg);
   CHECK_EQ(rc, GW_CFG_OK);
   if (rc != GW_CFG_OK) return 1;
-  unsigned fwd = 0, remap = 0;
+  unsigned fwd = 0, rev = 0, remap = 0;
   for (unsigned i = 0; i < cfg.rule_count; i++)
   {
-    CHECK_EQ(cfg.rules[i].dir, GW_RULE_FORWARD); /* zero reverse rules in the vehicle config */
     fwd += cfg.rules[i].dir == GW_RULE_FORWARD;
+    rev += cfg.rules[i].dir == GW_RULE_REVERSE;
     remap += cfg.rules[i].remap_id != 0U;
   }
-  CHECK_EQ(identify_all_perms(&cfg), 6);
+  CHECK_EQ(fwd + rev, cfg.rule_count);
+  int pinned = cfg.expected_port_map[0] && cfg.expected_port_map[1] && cfg.expected_port_map[2];
+  CHECK_EQ(identify_all_perms(&cfg), pinned ? 1 : 6); /* a pinned harness identifies exactly one wiring */
   CHECK(memcmp(cfg.fps, k_hw4_fps, sizeof(k_hw4_fps)) == 0 && cfg.fp_count == 24);
-  printf("real config: OK rules=%u forward=%u remapped=%u fps=%u hash=0x%08X\n", cfg.rule_count, fwd, remap,
-         cfg.fp_count, (unsigned)GwConfig_ImageHash(img));
+  uint8_t need = GwRouter_CarTxNeededMask(&cfg, cfg.expected_port_map, GW_MODE_BIDIR_ACTIVE);
+  /* every reverse rule exit verifies on MCU2 and is the only TX-capable car port set */
+  unsigned verified = 0;
+  for (unsigned i = 0; i < cfg.rule_count; i++)
+  {
+    const gw_rule_t *r = &cfg.rules[i];
+    if (r->dir != GW_RULE_REVERSE) continue;
+    gw_can_frame_t in = mkframe(GW_PORT_C3, GwRule_C3Id(r), r->dlc, 0, 0), out;
+    int ri = GwRouter_MatchReverse(&cfg, cfg.expected_port_map, &in, &out, GW_PHASE, GW_MODE_BIDIR_ACTIVE);
+    CHECK_EQ(ri, (int)i);
+    verified += (unsigned)GwRouter_VerifyCarTx(&cfg, cfg.expected_port_map, &out, GW_PHASE, GW_MODE_BIDIR_ACTIVE);
+    CHECK(need & (1U << out.port));
+  }
+  CHECK_EQ(verified, rev);
+  printf("real config: OK rules=%u forward=%u reverse=%u remapped=%u fps=%u reverse_tx=%u car_tx_mask=0x%02X hash=0x%08X\n",
+         cfg.rule_count, fwd, rev, remap, cfg.fp_count, (unsigned)(cfg.flags & GW_CFG_FLAG_ENABLE_REVERSE_TX),
+         (unsigned)need, (unsigned)GwConfig_ImageHash(img));
   return 0;
 }
 
@@ -1157,6 +1505,8 @@ int main(int argc, char **argv)
   test_line_id_hw4();
   test_router();
   test_spi_filter();
+  test_reverse_gates();
+  test_spi_rev_tx();
   test_telemetry_blackbox();
   test_flash_store();
   test_fault_store();
