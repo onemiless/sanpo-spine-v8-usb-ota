@@ -266,6 +266,69 @@ class JsParityTests(unittest.TestCase):
         self.assertNotIn("ENTER_OTA", self.js["cmds"])
         self.assertNotIn(0x20, self.js["cmds"].values())
 
+    def test_t2can_direct_and_ui_states(self):
+        page = HTML.read_text()
+        classes = page[page.index("class FrameLink"):page.index("async function connectSerial")]
+        render = page[page.index("async function refreshT2can"):page.index("// ============================================================ tabs + wiring")]
+        harness = r"""
+const assert = require('node:assert/strict');
+const nodes = new Map(), S = {api: null};
+function $(id) {
+  if (!nodes.has(id)) nodes.set(id, {textContent: '', disabled: false, children: [],
+    replaceChildren() {this.children = [];}, append(...v) {this.children.push(...v);} });
+  return nodes.get(id);
+}
+const document = {createElement: () => ({})}, hx = GW.hexId;
+const status = $('#t2canStatus'), values = $('#t2canValues');
+let mode = 'good';
+const link = new FrameLink(packet => {
+  const [{type, seq, payload}] = new GW.FrameParser().feed(packet);
+  let reply = [0], kind = type | GW.RSP_FLAG;
+  if (type === GW.CMD.GET_T2CAN) {
+    if (mode === 'old') {kind = GW.RSP_ERROR; reply = [3, type];}
+    else if (mode === 'mcu2') reply = [6];
+    else if (mode === 'malformed') reply = [0, 2, 1];
+    else {
+      reply = new Uint8Array(43);
+      reply.set([0, 1, mode === 'blocked' ? 0 : 1, 25, 0, 2]);
+      for (let i = 1; i < 5; ++i) reply.set([255, 255], 3 + 8*i);
+    }
+  } else if (type === GW.CMD.CFG_COMMIT) {
+    reply = mode === 'commit-error' ? [10, 0, 0, 0, 0, 0] : [0, 0, 0, 0, 0, 0];
+  } else if (type === GW.CMD.CFG_READ_CHUNK) {
+    const pos = GW.rd16(payload, 0);
+    reply = GW.concat([0], GW.u16le(pos), GW.u16le(984), new Uint8Array(Math.min(256, 984 - pos)));
+  }
+  const response = GW.encodeFrame(kind, seq, reply);
+  link.feed(response.slice(0, 4));
+  link.feed(response.slice(4));
+});
+(async () => {
+  await refreshT2can();
+  assert.equal(values.children.length, 0);
+  S.api = new DirectApi(link, 'USB');
+  await refreshT2can();
+  assert.equal(status.textContent, '已读取快照');
+  assert.match(values.children[1].textContent, /^2 · 25 ms/);
+  assert.equal(values.children[3].textContent, '无新鲜样本');
+  for (const [next, expected] of [['blocked', /模板端口/], ['old', /没有 GET_T2CAN/],
+                                 ['mcu2', /不支持/], ['malformed', /读取失败/]]) {
+    mode = next;
+    await refreshT2can();
+    assert.match(status.textContent, expected);
+    assert.equal(values.children.length, 0);
+  }
+  const image = new Uint8Array(984).fill(1);
+  mode = 'commit-error';
+  await assert.rejects(S.api.writeConfig(image), /CFG_COMMIT 失败/);
+  mode = 'readback-mismatch';
+  await assert.rejects(S.api.writeConfig(image), /回读镜像与写入镜像不一致/);
+})().catch(e => { console.error(e); process.exitCode = 1; });
+"""
+        r = subprocess.run([NODE, "-e", proto_block() + classes + render + harness],
+                           capture_output=True, text=True, timeout=20)
+        self.assertEqual(r.returncode, 0, r.stderr)
+
     def test_full_page_script_parses(self):
         scripts = re.findall(r"<script>(.*?)</script>", HTML.read_text(), re.S)
         self.assertEqual(len(scripts), 1)
@@ -409,6 +472,27 @@ class BridgeTests(unittest.TestCase):
         self.assertEqual((code, r["ok"]), (200, True))
         self.assertEqual(self.call("/api/status")[0], 409)
         self.assertFalse(self.dev.ota_requested or self.dev2.ota_requested)
+
+    def test_t2can_and_config_readback_errors(self):
+        self.assertEqual(self.call("/api/t2can")[0], 409)
+        self.assertEqual(self.call("/api/connect", {"port": f"cu.usbmodem{SN1}1"})[0], 200)
+        code, status = self.call("/api/t2can")
+        self.assertEqual(code, 200)
+        self.assertEqual(status["signals"]["behavior"], {"age_ms": 25, "raw": 2, "detail": 0})
+        self.assertIsNone(status["signals"]["visualization"])
+        self.assertEqual(self.call("/api/t2can", {"enabled": True})[0], 404)
+        self.dev.t2can = None
+        self.assertIn("UNKNOWN_CMD", self.call("/api/t2can")[1]["detail"])
+        self.dev.t2can = bytes([0, 2, 1])
+        self.assertEqual(self.call("/api/t2can")[0], 502)
+
+        doc = base_config_json()
+        previous = gp.encode_config(gp.config_from_json(doc))
+        self.dev.readback_override = previous
+        code, failure = self.call("/api/config", dict(doc, revision=doc["revision"] + 1))
+        self.assertEqual((code, failure["error"]), (502, "readback mismatch"))
+        self.assertEqual(self.call("/api/connect", {"port": f"cu.usbmodem{SN2}1"})[0], 200)
+        self.assertEqual(self.call("/api/t2can"), (200, {"supported": False, "available": False, "signals": {}}))
 
     def test_no_ota_and_request_guards(self):
         self.call("/api/connect", {"port": f"cu.usbmodem{SN1}1"})

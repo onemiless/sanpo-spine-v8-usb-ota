@@ -37,7 +37,8 @@ class MockDevice(threading.Thread):
         os.close(slave)
         self.role, self.serial, self.v83, self.state_dir = role, serial, v83, state_dir
         self.streamed = list(streamed)
-        self.image, self.session = None, None
+        self.image, self.session, self.readback_override = None, None, None
+        self.t2can = bytes([0, 1, 1]) + struct.pack("<HIH", 25, 2, 0) + struct.pack("<HIH", 0xFFFF, 0, 0) * 4
         self.capture = False
         self.ota_requested = False
         self.stop = False
@@ -79,6 +80,11 @@ class MockDevice(threading.Thread):
             if self.role != 1:
                 return self.reply(cmd, seq, bytes([6]))
             self.reply(cmd, seq, self.diag(cmd, p))
+        elif cmd == gp.CMD["GET_T2CAN"]:
+            if self.t2can is None:
+                self.send(gp.encode_frame(gp.RSP_ERROR, seq, bytes([3, cmd])))
+            else:
+                self.reply(cmd, seq, self.t2can if self.role == 1 else bytes([6]))
         elif cmd == gp.CMD["SET_CAPTURE"]:
             self.capture = bool(p[0])
             self.reply(cmd, seq, bytes([0, p[1] if p[0] else 0]))
@@ -108,7 +114,8 @@ class MockDevice(threading.Thread):
             if not self.image:
                 return self.reply(cmd, seq, bytes([11]))
             off = struct.unpack_from("<H", p)[0]
-            self.reply(cmd, seq, bytes([0]) + struct.pack("<HH", off, len(self.image)) + self.image[off:off + 256])
+            image = self.readback_override if self.readback_override is not None else self.image
+            self.reply(cmd, seq, bytes([0]) + struct.pack("<HH", off, len(image)) + image[off:off + 256])
         elif cmd == gp.CMD["ENTER_OTA"]:
             if len(p) != 3:
                 return self.reply(cmd, seq, bytes([2]))
@@ -430,6 +437,15 @@ class CliTests(unittest.TestCase):
         r = self.cli(dev2, "cfg-write", str(cfg))
         self.assertNotEqual(r.returncode, 0)
 
+    def test_t2can_cli(self):
+        dev = self.device(role=1, serial=SN1)
+        r = self.cli(dev, "t2can")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        report = json.loads(r.stdout)
+        self.assertTrue(report["available"])
+        self.assertEqual(report["signals"]["behavior"]["raw"], 2)
+        self.assertIsNone(report["signals"]["visualization"])
+
     def test_capture_jsonl_asc_and_event_slicing(self):
         frames = [{"ts_us": 1000 * i, "port": 2 + i % 3, "id": 0x100 + (i % 5), "ext": False, "rtr": False,
                    "dlc": 8, "data": "0102030405060708"} for i in range(100)]
@@ -604,8 +620,9 @@ class ConfigV4Tests(unittest.TestCase):
 class NativeCSuite(unittest.TestCase):
     @unittest.skipUnless(shutil.which("gcc"), "gcc not installed")
     def test_c_unit_and_dual_mcu_simulation(self):
-        exe = GW / "build/test_gateway"
-        exe.parent.mkdir(exist_ok=True)
+        build = tempfile.TemporaryDirectory()
+        self.addCleanup(build.cleanup)
+        exe = Path(build.name) / "test_gateway"
         cmd = ["gcc", "-std=gnu11", "-g", "-Wall", "-Wextra", "-Werror", "-fsanitize=address,undefined",
                "-fno-sanitize-recover=all", "-I", str(GW / "protocol"), str(GW / "tests/test_gateway.c"),
                *map(str, sorted((GW / "protocol").glob("*.c"))), "-o", str(exe)]
@@ -615,12 +632,29 @@ class NativeCSuite(unittest.TestCase):
         self.assertIn(" 0 failures", r.stdout)
         # the JSON vehicle config, encoded by the Python host tool, parses + identifies in C as well
         img = gp.encode_config(gp.config_from_json(json.loads(HW4.read_text())))
-        path = GW / "build/hw4_modely_2024_config.bin"
+        path = exe.with_name("hw4_modely_2024_config.bin")
         path.write_bytes(img)
         r = subprocess.run([str(exe), str(path)], capture_output=True, text=True, timeout=60)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn("real config: OK rules=41 forward=38 reverse=3 remapped=5 fps=24 reverse_tx=1 car_tx_mask=0x04 "
                       f"hash=0x{gp.decode_config(img)['hash']:08X}", r.stdout)
+
+
+    @unittest.skipUnless(shutil.which("gcc"), "gcc not installed")
+    def test_usb_backpressure_and_dfu_ack(self):
+        build = tempfile.TemporaryDirectory()
+        self.addCleanup(build.cleanup)
+        exe = Path(build.name) / "test_mgmt"
+        common = GW / "firmware/common"
+        cmd = ["gcc", "-std=gnu11", "-Wall", "-Wextra", "-Werror", "-DGW_MCU_ROLE=1",
+               "-I", str(GW / "tests/stubs"), "-I", str(common), "-I", str(GW / "protocol"),
+               str(GW / "tests/test_mgmt_backpressure.c"), str(common / "gw_mgmt.c"),
+               *map(str, sorted((GW / "protocol").glob("*.c"))), "-o", str(exe)]
+        if sys.platform == "darwin":  # Mach-O cannot compile the target ELF section marker
+            cmd.insert(1, "-D__attribute__(x)=")
+        subprocess.run(cmd, check=True)
+        for args in ([], ["binary"], ["disconnect"]):
+            subprocess.run([str(exe), *args], check=True, timeout=5)
 
 
 if __name__ == "__main__":

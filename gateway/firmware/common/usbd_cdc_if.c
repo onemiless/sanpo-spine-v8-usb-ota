@@ -42,8 +42,7 @@ static int8_t CDC_Control_FS(uint8_t cmd, uint8_t *pbuf, uint16_t length)
 static int8_t CDC_Receive_FS(uint8_t *buf, uint32_t *len)
 {
   GwUsbLink_OnRx(buf, *len);
-  USBD_CDC_SetRxBuffer(&hUsbDeviceFS, s_rx_buf);
-  return (int8_t)USBD_CDC_ReceivePacket(&hUsbDeviceFS);
+  return USBD_OK;
 }
 
 /* IN transfer complete: drives the OTA gate (reset only after the ACK has really left). */

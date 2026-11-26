@@ -24,6 +24,7 @@ enum
   GW_CMD_BLACKBOX_CTRL = 0x05,  /* MCU1: op u8 (1 freeze, 2 resume, 3 clear) -> GwBlackbox_EncodeState */
   GW_CMD_BLACKBOX_READ = 0x06,  /* MCU1: start u16 -> GwBlackbox_EncodePage */
   GW_CMD_GET_FAULTS = 0x07,     /* MCU1: no payload -> GwFaultStore_EncodeReport */
+  GW_CMD_GET_T2CAN = 0x08,      /* MCU1: no payload -> read-only GwT2can_Encode v1 */
   GW_CMD_CFG_BEGIN = 0x10, GW_CMD_CFG_WRITE_CHUNK = 0x11, GW_CMD_CFG_COMMIT = 0x12,
   GW_CMD_CFG_ABORT = 0x13, GW_CMD_CFG_READ_CHUNK = 0x14,
   GW_CMD_ENTER_OTA = 0x20,
@@ -105,6 +106,6 @@ typedef struct
 
 void GwOtaGate_Request(gw_ota_gate_t *g, uint32_t now_ms, uint32_t tx_mark);
 /* tx_completed = running count of bytes whose IN transfer completed. Returns 1 when reset is due. */
-int GwOtaGate_Poll(gw_ota_gate_t *g, uint32_t now_ms, uint32_t tx_completed);
+int GwOtaGate_Poll(gw_ota_gate_t *g, uint32_t now_ms, uint32_t tx_completed, int host_gone);
 
 #endif

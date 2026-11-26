@@ -137,6 +137,9 @@ def check_app(app, role, errors):
         check(sym in elf.symbols, f"{sym} not linked")
     check(("GwRouter_MatchReverse" if role == "MCU1" else "GwRouter_VerifyCarTx") in elf.symbols,
           "reverse path safety check not linked")
+    check("GwT2can_Wants" in elf.symbols, "passive observation filter not linked")
+    for sym in ("GwT2can_Observe", "GwT2can_Encode"):
+        check((sym in elf.symbols) == (role == "MCU1"), f"{sym} belongs on MCU1 only")
     return {"flash": len(binary), "ram": ram_end - RAM_BASE}
 
 
@@ -145,6 +148,9 @@ def check_sources(errors):
         if path.suffix not in {".c", ".h", ".s"} or "build" in path.parts:
             continue
         for lineno, line in enumerate(path.read_text(errors="replace").splitlines(), 1):
+            # Only the passive decoder's named RX ID may use this previously forbidden literal.
+            if path == GW / "protocol/gw_t2can.h" and line == "#define GW_T2CAN_DAS_CONFIG_ID 0x331U":
+                continue
             if FORBIDDEN_LITERAL.search(line):
                 errors.append(f"{path.relative_to(GW)}:{lineno}: forbidden legacy/candidate literal: {line.strip()}")
 

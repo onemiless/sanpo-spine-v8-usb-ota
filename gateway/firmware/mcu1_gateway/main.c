@@ -17,6 +17,7 @@
 #include "gw_router.h"
 #include "gw_spi_link.h"
 #include "gw_telemetry.h"
+#include "gw_t2can.h"
 #include "usb_device.h"
 #include <string.h>
 
@@ -43,6 +44,7 @@ static uint8_t s_id_filter[GW_ID_FILTER_BYTES];
 static gw_line_id_t s_line;
 static gw_router_stats_t s_router;
 static gw_telemetry_t s_telem;
+static gw_t2can_t s_t2can;
 static gw_blackbox_t s_bb;
 static gw_fault_store_t s_faults;
 static uint32_t s_map_epoch;
@@ -64,6 +66,14 @@ static uint8_t mode(void)
   return GW_MODE_FORWARD_ACTIVE;
 }
 
+static int t2can_available(void)
+{
+  static const uint8_t hw4_ports[] = {GW_PORT_CAN1, GW_PORT_CAN2, GW_PORT_CAN3};
+  return s_line.state == GW_LINE_IDENTIFIED && !car_bus_off_mask() && GwSpiMaster_CfgSynced(&s_spi) &&
+         memcmp(s_cfg.expected_port_map, hw4_ports, sizeof(hw4_ports)) == 0 &&
+         memcmp(s_line.port_of_bus, hw4_ports, sizeof(hw4_ports)) == 0;
+}
+
 static uint8_t car_tx_mask(void)
 {
   return (uint8_t)(((s_spi.slave_flags & GW_SPI_SLAVE_FLAG_TX_A) ? 0x02U : 0U) |
@@ -83,6 +93,7 @@ static const uint8_t *cfg_image(void) { return s_have_cfg ? s_image : NULL; }
 static void apply_config(void)
 {
   GwLineId_Init(&s_line, s_have_cfg ? &s_cfg : NULL, HAL_GetTick());
+  GwT2can_Tick(&s_t2can, 0U, 0);
   GwTelemetry_Init(&s_telem, s_have_cfg ? &s_cfg : NULL);
   if (s_have_cfg) GwConfig_BuildIdFilter(&s_cfg, s_id_filter);
   else memset(s_id_filter, 0, sizeof(s_id_filter));
@@ -158,6 +169,10 @@ static uint16_t diag(uint8_t type, const uint8_t *p, uint16_t len, uint8_t *out)
     case GW_CMD_BLACKBOX_READ:
       if (len != 2U) break;
       return GwBlackbox_EncodePage(&s_bb, gw_get_u16(p), out);
+    case GW_CMD_GET_T2CAN:
+      if (len) break;
+      GwT2can_Encode(&s_t2can, HAL_GetTick(), t2can_available(), out);
+      return GW_T2CAN_STATUS_SIZE;
     case GW_CMD_GET_FAULTS:
       return GwFaultStore_EncodeReport(&s_faults, out);
     default:
@@ -174,7 +189,14 @@ static void process_car(const gw_can_frame_t *f, uint32_t now_ms)
 {
   if (f->port == GW_PORT_CAN1) s_rx_remote[0]++;
   if (f->port == GW_PORT_CAN2) s_rx_remote[1]++;
-  GwLineId_Observe(&s_line, f);
+  uint8_t was_identified = s_line.state == GW_LINE_IDENTIFIED;
+  GwLineId_Observe(&s_line, f, now_ms);
+  if (was_identified && s_line.state != GW_LINE_IDENTIFIED)
+  {
+    s_map_epoch++;
+    GwT2can_Tick(&s_t2can, now_ms, 0);
+  }
+  if (GwT2can_Wants(f) && t2can_available()) GwT2can_Observe(&s_t2can, f, now_ms, GwBoard_Micros());
   if (!s_have_cfg || !GwIdFilter_Has(s_id_filter, f)) return;
   GwBlackbox_Record(&s_bb, f);
   if (s_line.state != GW_LINE_IDENTIFIED) return;
@@ -295,21 +317,22 @@ int main(void)
   for (;;)
   {
     uint32_t now_ms = HAL_GetTick(), now_us = GwBoard_Micros();
-    check_car_bus_off(now_ms); /* invalidate mapping before draining or queuing any CAN4 TX */
-    drain(&s_can3_ring, now_ms);
-    drain(&s_spi_ring, now_ms);
-    drain(&s_c3rx_ring, now_ms); /* C3 side: reverse path in BIDIR_ACTIVE + capture */
-    now_us = GwBoard_Micros();
-    service_tx(now_ms, now_us);
-
     int done = xfer_active ? GwSpiLink_MasterDone(now_ms) : 0;
     if (done)
     {
       xfer_active = 0U;
       if (done > 0) (void)GwSpiMaster_Receive(&s_spi, g_spi_rx, &s_spi_ring);
-      check_car_bus_off(now_ms);
+      else GwSpiMaster_TransportError(&s_spi);
       interval_us = (s_spi.slave_health & GW_HEALTH_BACKLOG) ? 500U : 1000U;
     }
+    check_car_bus_off(now_ms); /* invalidate mapping before draining or queuing any CAN4 TX */
+    drain(&s_can3_ring, now_ms);
+    drain(&s_spi_ring, now_ms);
+    drain(&s_c3rx_ring, now_ms); /* C3 side: reverse path in BIDIR_ACTIVE + capture */
+    now_us = GwBoard_Micros();
+
+    uint8_t prev = s_line.state;
+    if (GwLineId_Tick(&s_line, now_ms) == GW_LINE_IDENTIFIED && prev != GW_LINE_IDENTIFIED) s_map_epoch++;
     if (!xfer_active && (uint32_t)(now_us - last_xfer_us) >= interval_us)
     {
       s_spi.mode = mode();
@@ -322,13 +345,12 @@ int main(void)
                                (s_have_cfg ? GW_HEALTH_CFG_VALID : 0U));
       GwSpiMaster_Build(&s_spi, g_spi_tx, now_us);
       if (GwSpiLink_MasterStart() == 0) xfer_active = 1U;
+      else GwSpiMaster_TransportError(&s_spi);
       last_xfer_us = now_us;
     }
 
-    uint8_t prev = s_line.state;
-    uint8_t st = GwLineId_Tick(&s_line, now_ms);
-    if (st == GW_LINE_IDENTIFIED && prev != GW_LINE_IDENTIFIED) s_map_epoch++;
-    if (st == GW_LINE_INCOMPLETE) GwLineId_Restart(&s_line, now_ms); /* bus asleep: keep listening */
+    service_tx(now_ms, GwBoard_Micros());
+    GwT2can_Tick(&s_t2can, now_ms, t2can_available());
 
     uint8_t fault = fault_reason();
     if (fault != GW_FAULT_NONE && prev_fault == GW_FAULT_NONE) on_fault(fault, now_ms);

@@ -3,7 +3,7 @@
 
 Serves the single-file UI and exposes the gateway's USB CDC binary protocol (gw_proto.py) as JSON APIs, so
 browsers without Web Serial / WebUSB (macOS Safari, iPhone Safari over LAN) can configure and diagnose the gateway.
-Only identity / status / config / capture / telemetry / blackbox / faults are exposed: never OTA, DFU or a shell.
+Only identity / status / config / capture / telemetry / blackbox / faults / T2CAN observations are exposed: never OTA, DFU or a shell.
 
   python3 gateway/host/sanpo_gw_studio.py            # http://127.0.0.1:8765 (this computer only)
   python3 gateway/host/sanpo_gw_studio.py --lan      # 0.0.0.0: phones on the same Wi-Fi (no authentication!)
@@ -275,6 +275,7 @@ class Handler(BaseHTTPRequestHandler):
             "/api/status": lambda: s.run(lambda d: gp.decode_status(d.request("GET_STATUS"))),
             "/api/config": lambda: s.run(op_read_config),
             "/api/telemetry": lambda: s.run(op_telemetry),
+            "/api/t2can": lambda: s.run(lambda d: gp.decode_t2can(d.request("GET_T2CAN"))),
             "/api/faults": lambda: s.run(lambda d: gp.decode_faults(d.request("GET_FAULTS"))),
         })
 

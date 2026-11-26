@@ -13,7 +13,7 @@ import tty
 
 SOF = b"\xAA\x55"
 CMD = {"GET_IDENTITY": 0x01, "GET_STATUS": 0x02, "SET_CAPTURE": 0x03, "GET_TELEMETRY": 0x04, "BLACKBOX_CTRL": 0x05,
-       "BLACKBOX_READ": 0x06, "GET_FAULTS": 0x07, "CFG_BEGIN": 0x10, "CFG_WRITE_CHUNK": 0x11,
+       "BLACKBOX_READ": 0x06, "GET_FAULTS": 0x07, "GET_T2CAN": 0x08, "CFG_BEGIN": 0x10, "CFG_WRITE_CHUNK": 0x11,
        "CFG_COMMIT": 0x12, "CFG_ABORT": 0x13, "CFG_READ_CHUNK": 0x14, "ENTER_OTA": 0x20}
 EVT_CAN_FRAME, RSP_ERROR, RSP_FLAG = 0x40, 0x7F, 0x80
 STATUS_NAMES = ["OK", "BAD_LEN", "BAD_CRC", "UNKNOWN_CMD", "BAD_MAGIC", "WRONG_ROLE", "NOT_SUPPORTED", "BUSY",
@@ -289,6 +289,19 @@ def decode_status(p):
             **(dict(zip(("forwarded", "remapped", "tx_drops"), struct.unpack_from("<3I", p, 59))) if len(p) >= 71 else {}),
             **(dict(zip(("rev_forwarded", "rev_remapped", "rev_drops", "rev_rejected"), struct.unpack_from("<4I", p, 71)),
                     car_tx_ports=[f"CAN{i}" for i in range(1, 4) if p[87] & (1 << i)]) if len(p) >= STATUS_SIZE else {})}
+
+
+def decode_t2can(p):
+    if p == b"\x06":
+        return {"supported": False, "available": False, "signals": {}}
+    names = ("behavior", "visualization", "das_config", "gps_motion", "pack_average")
+    if len(p) != 3 + 8 * len(names) or p[:2] != b"\x00\x01" or p[2] > 1:
+        raise ValueError("invalid GET_T2CAN response")
+    signals = {}
+    for i, name in enumerate(names):
+        age, raw, detail = struct.unpack_from("<HIH", p, 3 + i * 8)
+        signals[name] = None if age == 0xFFFF or not p[2] else dict(age_ms=age, raw=raw, detail=detail)
+    return {"supported": True, "available": bool(p[2]), "signals": signals}
 
 
 def decode_telemetry(pages):

@@ -80,12 +80,12 @@ void GwOtaGate_Request(gw_ota_gate_t *g, uint32_t now_ms, uint32_t tx_mark)
   g->tx_mark = tx_mark;
 }
 
-int GwOtaGate_Poll(gw_ota_gate_t *g, uint32_t now_ms, uint32_t tx_completed)
+int GwOtaGate_Poll(gw_ota_gate_t *g, uint32_t now_ms, uint32_t tx_completed, int host_gone)
 {
   if (g->state == GW_OTA_WAIT_TX)
   {
+    if (host_gone) return (uint32_t)(now_ms - g->request_ms) >= GW_OTA_FALLBACK_MS;
     if ((int32_t)(tx_completed - g->tx_mark) >= 0) { g->state = GW_OTA_COUNTDOWN; g->tx_done_ms = now_ms; }
-    else if ((uint32_t)(now_ms - g->request_ms) >= GW_OTA_FALLBACK_MS) return 1; /* host gone: enter DFU anyway */
   }
   return g->state == GW_OTA_COUNTDOWN && (uint32_t)(now_ms - g->tx_done_ms) >= GW_OTA_RESET_DELAY_MS;
 }

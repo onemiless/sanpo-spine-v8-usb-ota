@@ -1,8 +1,8 @@
 # SANPO SPINE V8 双 STM32G0B1 网关（Phase 3：受控单出口反向发送 + 同总线双向 + 反向 remap_id）
 
-`SANPO_USB_OTA/` 是已验证的 V83 恢复基线，本目录不修改其中任何文件，只在构建时只读引用其 ST HAL、CMSIS 和 USB Device Library 源码。网关固件为裸机超级循环 + HAL 中断 + DMA，不链接 `libloop_function_v8_g0.a`，不使用 FreeRTOS。固件版本 `V1.2.0 PHASE3`。
+`SANPO_USB_OTA/` 是已验证的 V83 恢复基线，本目录不修改其中任何文件，只在构建时只读引用其 ST HAL、CMSIS 和 USB Device Library 源码。网关固件为裸机超级循环 + HAL 中断 + DMA，不链接 `libloop_function_v8_g0.a`，不使用 FreeRTOS。固件版本 `V1.2.1 PHASE3`。
 
-## 架构（按外壳丝印与实测序列号，车上无需改线）
+## 架构（仓库配置与预期端口）
 
 | 端口 | MCU（序列号） | 外设 | Phase 3 行为 |
 | --- | --- | --- | --- |
@@ -34,7 +34,7 @@
     5. 帧龄 ≤ 100 ms（`now_us + time_offset_us` 换算到 MCU1 时基）；
     6. 目标端口非 Bus-Off 且已不在监听模式。
     通过后进入每端口 32 帧队列，硬件 20 ms 无进展即中止。
-- 无任何驾驶员监控 / NAG / DMS / ISA / R79 / 限速 / ULC / 连续 AP 绕过或伪造逻辑，无 GW331，无 Wi-Fi/BLE/Web/S3XY。车辆 CAN ID 只存在于 JSON 配置中。
+- 无任何驾驶员监控 / NAG / DMS / ISA / R79 / 限速 / ULC / 连续 AP 绕过或伪造逻辑，无 GW331，无 Wi-Fi/BLE/Web/S3XY。车侧发送 ID 由现有 Config v4 规则提供。
 
 ### Config v4（984 字节，`GWC4`，version 4，布局不变）
 
@@ -49,10 +49,10 @@
 
 `LOGICAL_BUS_1..3` 通过排他指纹 `(logical_bus, can_id, exact_dlc)` 映射到 `CAN1..CAN3`。每个端口按指纹计数（饱和 255）：
 
-- 任一端口出现两个逻辑总线的任何命中 → `AMBIGUOUS`（失败即关闭，锁存）。
+- 任一端口出现两个逻辑总线的任何命中 → `AMBIGUOUS`（失败即关闭，完整新窗口通过后恢复）。
 - 两个端口命中同一逻辑总线 → `AMBIGUOUS`，且先于“缺失”判定，静默端口不会掩盖冲突。
 - 资格：逻辑总线 b 配置了 `n` 个指纹时，端口须看到至少 `min(3, n)` 个不同指纹、每个至少 `n >= 2 ? 2 : 1` 帧，否则视为未就绪 → `INCOMPLETE`（2 s 后重新监听）。单帧误命中不能让总线通过识别。
-- 三端口严格双射且与 `expected_port_map` 一致 → `IDENTIFIED`（`map_epoch` 加 1）；不一致 → `MISMATCH`。任一车侧端口 Bus-Off 时 `map_epoch` 加 1 并从头重新识别。
+- 三端口严格双射且与 `expected_port_map` 一致 → `IDENTIFIED`（`map_epoch` 加 1）；不一致 → `MISMATCH`。车侧 Bus-Off 或已识别端口收到其他总线的排他指纹时撤销映射并重新识别。静默期间不撤销已经确认的映射。
 
 ### SPI1 链路与选择性过滤
 
@@ -63,12 +63,12 @@ Phase 3 头部扩展（不增加任何额外传输）：主机头部字节 31 = 
 实车 CAN1（1,038 fps）+ CAN2（2,255 fps）= 3,293 fps：
 
 - MCU1 的 USB 抓包包含 CAN1 或 CAN2 时，主机在 SPI 头置 `GW_SPI_FLAG_CAPTURE_ALL (0x02)`，MCU2 转发全部帧。
-- 否则（且 MCU2 已有有效配置镜像）MCU2 只转发 ID 在指纹表或正向规则中的帧（2048 位位图，O(1)），稳态 SPI 负载降到约 500 fps；此时 MCU1 状态中的 `rx_frames.CAN1/CAN2` 只统计经 SPI 到达的帧。
+- 否则（且 MCU2 已有有效配置镜像）MCU2 转送指纹表或正向规则中的 ID（2048 位位图，O(1)），以及 T2CAN 只读观测所需的内部帧，稳态 SPI 负载降到约 500 fps；此时 MCU1 状态中的 `rx_frames.CAN1/CAN2` 只统计经 SPI 到达的帧。
 - MCU2 主循环每次最多处理 16 帧，每批之后以及 `GwMgmt_Process()` 前后都调用 `GwSpiLink_SlaveService()`，及时重装 DMA，消除晚重装引起的重传。
 
 ### 诊断（MCU1）
 
-- R1–R4 遥测（`GET_TELEMETRY 0x04`）：缓存配置中前 24 条正向规则（按配置顺序）对应帧的最新原始数据、时间与计数。车辆 ID 只存在于 JSON 配置中，固件 `.c/.h` 不硬编码车辆 ID。
+- R1–R4 遥测（`GET_TELEMETRY 0x04`）：缓存配置中前 24 条正向规则（按配置顺序）对应帧的最新原始数据、时间与计数。R1–R4 的 ID 来自 JSON 配置，T2CAN 只读观测使用独立的内部过滤。
 - R5 黑匣子（`BLACKBOX_CTRL 0x05` / `BLACKBOX_READ 0x06`）：512 帧 RAM 环，记录指纹/正向规则 ID 的车侧帧（无论 C3 是否在线）；Bus-Off 或线路 `AMBIGUOUS`/`MISMATCH` 时自动冻结，也可手动冻结/恢复/清空，分块读出。
 - R6 故障快照（`GET_FAULTS 0x07`）：`0x0801A000`（A）/ `0x0801A800`（B）双槽，魔数 + 单调代数 + CRC-32，读取经 AN4894 ECCD NMI 恢复；故障上升沿保存原因、运行时间、`map_epoch`、线路状态、Bus-Off/Error-Passive 掩码、SPI 错误、丢帧、FIFO 溢出与最后 8 帧黑匣子记录。至多每 60 s 写一次 Flash（写失败同样计入限速，不会紧循环重试）。
 - 双 LED（仅故障闪烁）：正常健康状态（含 C3 offroad / 未连接）两颗 LED 均切为模拟高阻（Analog Hi-Z）完全熄灭；开机 3 s 后仍无 SPI 对端或处于未配置态时 LED2（PC5）1.5 Hz 慢闪；Bus-Off 或线路识别 `AMBIGUOUS`/`MISMATCH` 时 LED1（PA3）与 LED2（PC5）同步 5 Hz 快闪。
@@ -133,7 +133,7 @@ python3 -m unittest discover -s gateway/tests -v
 
    回读不一致时设备会停在 DFU，备份文件保留在 `gateway/host/backups/` 下。禁止全片擦除。
 
-固件收到 OTA 请求（文本 `AT+OTA\r\n`，或带 `0xA5 0x5A` 魔数且角色匹配的二进制 `ENTER_OTA`）后，会等 ACK 的 USB IN 传输真正完成，再开始 100 ms 复位倒计时。主机断开时，1.5 s 后仍会进入 DFU。复位入口先把 D+（PA12）拉低：OTA 路径与 V83 相同，保持约 100 万个 NOP 后跳转 ROM；正常启动（含 ROM DFU `leave` 返回）先初始化 CAN，再保持 200 ms D+ 拉低后释放并初始化 USB，CAN 在复位后数毫秒内即开始监听。
+固件收到 OTA 请求（文本 `AT+OTA\r\n`，或带 `0xA5 0x5A` 魔数且角色匹配的二进制 `ENTER_OTA`）后，会等 ACK 的 USB IN 传输真正完成，再开始 100 ms 复位倒计时。ACK 尚未完成且 USB 断开或重新枚举时，允许从请求起 1.5 s 后进入 DFU。复位入口先把 D+（PA12）拉低：OTA 路径与 V83 相同，保持约 100 万个 NOP 后跳转 ROM；正常启动（含 ROM DFU `leave` 返回）先初始化 CAN，再保持 200 ms D+ 拉低后释放并初始化 USB，CAN 在复位后数毫秒内即开始监听。
 
 ## 抓包、配置与诊断（Mac）
 
@@ -165,6 +165,8 @@ python3 gateway/host/sanpo_gw_studio.py --lan    # 监听 0.0.0.0 并打印局�
 ```
 
 桥接只用 Python 3 标准库（复用 `gw_proto.py` / `sanpo_gw_cli.py`），只提供身份、状态、配置读写（先本地校验，写后回读核验）、抓包、遥测、黑匣子、故障接口，**永不提供 OTA / DFU / shell**。`--lan` 模式没有登录认证，同一网络内任何人都能访问，仅在可信网络中使用。iOS 浏览器无法直连 USB，没有桥接时仍可离线编辑并导出配置 JSON。
+
+**T2CAN 页签**提供五项只读观测和功能可用性。直接访问网页或本机桥接，在 MCU1 上点击「读取状态」。CLI 使用 `sanpo_gw_cli.py --port <MCU1-CDC> t2can`。功能对照、回退说明和验证记录见 [T2CAN 集成报告](T2CAN_INTEGRATION_CN.md)。
 
 ### 2024 HW4 Model Y 配置
 

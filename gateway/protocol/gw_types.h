@@ -7,7 +7,7 @@
 
 #define GW_FW_VERSION_MAJOR 1U
 #define GW_FW_VERSION_MINOR 2U
-#define GW_FW_VERSION_PATCH 0U
+#define GW_FW_VERSION_PATCH 1U
 
 #ifndef GW_PHASE
 #define GW_PHASE 3U

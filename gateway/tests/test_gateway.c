@@ -11,6 +11,7 @@
 #include "gw_router.h"
 #include "gw_spi_proto.h"
 #include "gw_telemetry.h"
+#include "gw_t2can.h"
 #include "gw_types.h"
 #include "gw_usb_proto.h"
 
@@ -220,7 +221,7 @@ static void feed_fp(gw_line_id_t *li, uint8_t port, const gw_fingerprint_t *fp, 
   for (int i = 0; i < times; i++)
   {
     gw_can_frame_t f = mkframe(port, fp->can_id, fp->dlc, 0, (uint32_t)i);
-    GwLineId_Observe(li, &f);
+    GwLineId_Observe(li, &f, li->started_ms);
   }
 }
 
@@ -251,12 +252,12 @@ static void test_line_id(void)
 
   /* ext / rtr / dlc 0 / dlc > 8 / wrong dlc / CAN4 (C3) never count */
   GwLineId_Init(&li, &c, 0);
-  gw_can_frame_t f = mkframe(GW_PORT_CAN1, 0x101, 8, GW_FRAME_FLAG_EXT, 0); GwLineId_Observe(&li, &f);
-  f = mkframe(GW_PORT_CAN1, 0x101, 8, GW_FRAME_FLAG_RTR, 0); GwLineId_Observe(&li, &f);
-  f = mkframe(GW_PORT_CAN1, 0x101, 0, 0, 0); GwLineId_Observe(&li, &f);
-  f = mkframe(GW_PORT_CAN1, 0x101, 9, 0, 0); GwLineId_Observe(&li, &f);
-  f = mkframe(GW_PORT_CAN1, 0x101, 7, 0, 0); GwLineId_Observe(&li, &f);
-  f = mkframe(GW_PORT_C3, 0x101, 8, 0, 0); GwLineId_Observe(&li, &f);
+  gw_can_frame_t f = mkframe(GW_PORT_CAN1, 0x101, 8, GW_FRAME_FLAG_EXT, 0); GwLineId_Observe(&li, &f, li.started_ms);
+  f = mkframe(GW_PORT_CAN1, 0x101, 8, GW_FRAME_FLAG_RTR, 0); GwLineId_Observe(&li, &f, li.started_ms);
+  f = mkframe(GW_PORT_CAN1, 0x101, 0, 0, 0); GwLineId_Observe(&li, &f, li.started_ms);
+  f = mkframe(GW_PORT_CAN1, 0x101, 9, 0, 0); GwLineId_Observe(&li, &f, li.started_ms);
+  f = mkframe(GW_PORT_CAN1, 0x101, 7, 0, 0); GwLineId_Observe(&li, &f, li.started_ms);
+  f = mkframe(GW_PORT_C3, 0x101, 8, 0, 0); GwLineId_Observe(&li, &f, li.started_ms);
   CHECK_EQ(li.ignored, 5);
   feed_fp(&li, GW_PORT_CAN2, &c.fps[1], 1);
   feed_fp(&li, GW_PORT_CAN3, &c.fps[2], 1);
@@ -290,6 +291,23 @@ static void test_line_id(void)
   GwLineId_Init(&li, &c, 0);
   for (unsigned port = 0; port < 3; port++) feed_fp(&li, (uint8_t)(GW_PORT_CAN1 + port), &c.fps[port], 1);
   CHECK_EQ(GwLineId_Tick(&li, 2000), GW_LINE_IDENTIFIED);
+
+  /* Swapped live wires can expose contradictory fingerprints without Bus-Off. */
+  CHECK_EQ(GwLineId_Tick(&li, 100000), GW_LINE_IDENTIFIED); /* a sleeping car is silent */
+  f = mkframe(GW_PORT_CAN1, c.fps[1].can_id, c.fps[1].dlc, GW_FRAME_FLAG_TX, 0);
+  GwLineId_Observe(&li, &f, 100100);
+  CHECK_EQ(li.state, GW_LINE_IDENTIFIED);
+  f.flags = 0;
+  GwLineId_Observe(&li, &f, 100100);
+  CHECK_EQ(li.state, GW_LINE_PENDING);
+  CHECK_EQ(li.port_of_bus[0], 0);
+
+  feed_fp(&li, GW_PORT_CAN2, &c.fps[0], 1);
+  feed_fp(&li, GW_PORT_CAN3, &c.fps[2], 1);
+  CHECK_EQ(GwLineId_Tick(&li, 102100), GW_LINE_MISMATCH);
+  CHECK_EQ(GwLineId_Tick(&li, 104100), GW_LINE_MISMATCH); /* remains closed during sleep */
+  for (unsigned port = 0; port < 3; port++) feed_fp(&li, (uint8_t)(GW_PORT_CAN1 + port), &c.fps[port], 1);
+  CHECK_EQ(GwLineId_Tick(&li, 106100), GW_LINE_IDENTIFIED);
 
   /* empty (default) table never identifies */
   GwLineId_Init(&li, NULL, 0);
@@ -437,6 +455,11 @@ static void test_spi(void)
   CHECK(saw_ack);
   CHECK(sim.slave.mirror_valid && sim.slave.mirror_hash == hash);
   CHECK(memcmp(sim.slave.mirror_image, img, sizeof(img)) == 0);
+  GwSpiMaster_TransportError(&sim.master); /* DMA start error / timeout, no RX bytes to decode */
+  CHECK(!sim.master.slave_seen && !GwSpiMaster_CfgSynced(&sim.master));
+  CHECK(sim.master.synced && sim.master.slave_flags == 0); /* preserve RX sequence/ACK */
+  sim_transfer(&sim, 42000U, 0, 0);
+  CHECK(GwSpiMaster_CfgSynced(&sim.master));
   /* config change: MCU2 re-syncs to the new hash */
   c.revision = 99;
   hash = GwConfig_Serialize(&c, img);
@@ -1372,6 +1395,97 @@ static void test_fault_store(void)
   for (uint32_t i = 0; i < 0x1A000; i++) if (g_flash[i] != 0xFF) { CHECK(!"application area written"); break; }
 }
 
+static void test_t2can(const gw_config_t *cfg, const uint8_t *img)
+{
+  static spi_sim_t sim;
+  gw_t2can_t ctx = {0};
+  uint8_t reply[GW_T2CAN_STATUS_SIZE], filter[GW_ID_FILTER_BYTES];
+  const uint8_t buses[] = {GW_LOGICAL_BUS_1, GW_LOGICAL_BUS_2, GW_LOGICAL_BUS_3};
+  const gw_can_frame_t inputs[] = {
+    {.port = GW_PORT_CAN1, .id = 0x24AU, .dlc = 8, .data = {[7] = 0xBE}},
+    {.port = GW_PORT_CAN1, .id = 0x3FDU, .dlc = 8, .data = {[5] = 0x40}},
+    {.port = GW_PORT_CAN1, .id = GW_T2CAN_DAS_CONFIG_ID, .dlc = 6, .data = {0xD7}},
+    {.port = GW_PORT_CAN1, .id = 0x2F8U, .dlc = 8, .data = {15, 0, 0x20, 0, 0x32, 0, 0x40}},
+    {.port = GW_PORT_CAN2, .id = 0x332U, .dlc = 6, .data = {[4] = 128}},
+  };
+  const uint32_t raw[] = {2, 1, 0x17, 0x32002000, 128};
+  sim_init(&sim);
+  sim.master.cfg_image = img;
+  sim.master.cfg_hash = GwConfig_ImageHash(img);
+  for (uint32_t t = 0; t < 40 && !GwSpiMaster_CfgSynced(&sim.master); t++) sim_transfer(&sim, t * 1000U, 0, 0);
+  CHECK(GwSpiMaster_CfgSynced(&sim.master));
+  GwConfig_BuildIdFilter(cfg, filter);
+  for (unsigned i = 0; i < GW_T2CAN_SIGNALS; i++)
+  {
+    gw_can_frame_t f = inputs[i];
+    f.ts_us = 99000U;
+    CHECK(GwT2can_Wants(&f));
+    CHECK_EQ(GwSpiSlave_Offer(&sim.slave, &f), 1);
+    f.port = f.port == GW_PORT_CAN1 ? GW_PORT_CAN2 : GW_PORT_CAN1;
+    CHECK(!GwT2can_Wants(&f));
+    f = inputs[i]; f.dlc--;
+    CHECK(!GwT2can_Wants(&f));
+    f = inputs[i]; f.flags = GW_FRAME_FLAG_EXT;
+    CHECK(!GwT2can_Wants(&f));
+    f.flags = GW_FRAME_FLAG_RTR;
+    CHECK(!GwT2can_Wants(&f));
+    f.flags = GW_FRAME_FLAG_TX;
+    CHECK(!GwT2can_Wants(&f));
+  }
+  gw_can_frame_t f = inputs[1], out;
+  f.data[0] = 1;
+  CHECK_EQ(GwSpiSlave_Offer(&sim.slave, &f), 0); /* wrong visualization mux */
+  f = inputs[4]; f.data[0] = 1;
+  CHECK(!GwT2can_Wants(&f)); /* still eligible for the independent Config v4 route */
+  f = inputs[2]; f.port = GW_PORT_CAN2;
+  CHECK_EQ(GwSpiSlave_Offer(&sim.slave, &f), 0); /* wrong bus, internal-only ID */
+  for (uint32_t t = 100000; t < 110000; t += 1000) sim_transfer(&sim, t, 0, 0);
+  unsigned n = 0;
+  while (GwRing_Pop(&sim.mcu1_rx, &f) == 0)
+  {
+    int routed = GwRouter_Forward(cfg, buses, &f, &out, NULL);
+    if (f.id == inputs[0].id || f.id == inputs[4].id)
+    {
+      CHECK(routed >= 0 && out.port == GW_PORT_CAN4 && out.id == f.id && out.dlc == f.dlc);
+    }
+    else
+    {
+      CHECK(!GwIdFilter_Has(filter, &f));
+      CHECK_EQ(routed, -1); /* internal-only frames stay off CAN4 */
+    }
+    GwT2can_Observe(&ctx, &f, 110U, 110000U);
+    n++;
+  }
+  CHECK_EQ(n, GW_T2CAN_SIGNALS);
+  GwT2can_Encode(&ctx, 110U, 1, reply);
+  CHECK(reply[0] == GW_ST_OK && reply[1] == 1 && reply[2] == 1);
+  for (unsigned i = 0; i < GW_T2CAN_SIGNALS; i++)
+  {
+    const uint8_t *p = reply + 3 + i * 8;
+    CHECK(gw_get_u16(p) <= 20U);
+    CHECK_EQ(gw_get_u32(p + 2), raw[i]);
+  }
+  CHECK_EQ(gw_get_u16(reply + 3 + 3 * 8 + 6), 0x400F);
+  f = inputs[0]; f.ts_us = 98000; f.data[7] = 0;
+  GwT2can_Observe(&ctx, &f, 110U, 110000U);
+  CHECK_EQ(ctx.samples[0].raw, 2); /* older frame cannot replace newer observation */
+  GwT2can_Tick(&ctx, 2110U, 1);
+  CHECK(!ctx.samples[0].valid);
+  GwT2can_Observe(&ctx, &f, 2110U, 2110000U);
+  CHECK(!ctx.samples[0].valid); /* stale input */
+  f.ts_us = 2110000U;
+  GwT2can_Observe(&ctx, &f, 2110U, 2110000U);
+  CHECK(ctx.samples[0].valid);
+  GwSpiMaster_TransportError(&sim.master);
+  GwT2can_Tick(&ctx, 2110U, GwSpiMaster_CfgSynced(&sim.master));
+  GwT2can_Encode(&ctx, 2110U, 0, reply);
+  CHECK(!reply[2] && gw_get_u16(reply + 3) == UINT16_MAX);
+  for (uint32_t t = 2111000; t < 2116000; t += 1000) sim_transfer(&sim, t, 0, 0);
+  CHECK(GwSpiMaster_CfgSynced(&sim.master));
+  GwT2can_Encode(&ctx, 2116U, 1, reply);
+  CHECK(reply[2] && gw_get_u16(reply + 3) == UINT16_MAX);
+}
+
 /* Image produced by the Python host encoder from hw4_modely_2024_config.json (test_host_tools.py). */
 static int run_real_config(const char *path)
 {
@@ -1409,6 +1523,7 @@ static int run_real_config(const char *path)
     CHECK(need & (1U << out.port));
   }
   CHECK_EQ(verified, rev);
+  test_t2can(&cfg, img);
   printf("real config: OK rules=%u forward=%u reverse=%u remapped=%u fps=%u reverse_tx=%u car_tx_mask=0x%02X hash=0x%08X\n",
          cfg.rule_count, fwd, rev, remap, cfg.fp_count, (unsigned)(cfg.flags & GW_CFG_FLAG_ENABLE_REVERSE_TX),
          (unsigned)need, (unsigned)GwConfig_ImageHash(img));
@@ -1473,18 +1588,18 @@ static void test_usb(void)
 
   /* OTA gate: reset only 100 ms after the ACK IN transfer completed */
   gw_ota_gate_t g = {0};
-  CHECK_EQ(GwOtaGate_Poll(&g, 0, 0), 0);
+  CHECK_EQ(GwOtaGate_Poll(&g, 0, 0, 0), 0);
   GwOtaGate_Request(&g, 1000, 5000);
-  CHECK_EQ(GwOtaGate_Poll(&g, 1050, 4990), 0);
-  CHECK_EQ(GwOtaGate_Poll(&g, 1400, 4999), 0); /* 400 ms later, ACK still not sent: no reset */
-  CHECK_EQ(GwOtaGate_Poll(&g, 1410, 5000), 0); /* ACK completed: countdown starts now */
-  CHECK_EQ(GwOtaGate_Poll(&g, 1509, 5000), 0);
-  CHECK_EQ(GwOtaGate_Poll(&g, 1510, 5000), 1);
+  CHECK_EQ(GwOtaGate_Poll(&g, 1050, 4990, 0), 0);
+  CHECK_EQ(GwOtaGate_Poll(&g, 1400, 4999, 0), 0); /* 400 ms later, ACK still not sent: no reset */
+  CHECK_EQ(GwOtaGate_Poll(&g, 1410, 5000, 0), 0); /* ACK completed: countdown starts now */
+  CHECK_EQ(GwOtaGate_Poll(&g, 1509, 5000, 0), 0);
+  CHECK_EQ(GwOtaGate_Poll(&g, 1510, 5000, 0), 1);
   /* fallback when host disconnects and the IN transfer never completes */
   gw_ota_gate_t g2 = {0};
   GwOtaGate_Request(&g2, 0xFFFFFF00UL, 10);
-  CHECK_EQ(GwOtaGate_Poll(&g2, (uint32_t)(0xFFFFFF00UL + GW_OTA_FALLBACK_MS - 1U), 0), 0);
-  CHECK_EQ(GwOtaGate_Poll(&g2, (uint32_t)(0xFFFFFF00UL + GW_OTA_FALLBACK_MS), 0), 1);
+  CHECK_EQ(GwOtaGate_Poll(&g2, (uint32_t)(0xFFFFFF00UL + GW_OTA_FALLBACK_MS - 1U), 0, 1), 0);
+  CHECK_EQ(GwOtaGate_Poll(&g2, (uint32_t)(0xFFFFFF00UL + GW_OTA_FALLBACK_MS), 0, 1), 1);
 }
 
 int main(int argc, char **argv)

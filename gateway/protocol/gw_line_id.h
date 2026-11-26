@@ -39,7 +39,7 @@ typedef struct
 
 void GwLineId_Init(gw_line_id_t *ctx, const gw_config_t *cfg, uint32_t now_ms); /* cfg may be NULL */
 void GwLineId_Restart(gw_line_id_t *ctx, uint32_t now_ms);
-void GwLineId_Observe(gw_line_id_t *ctx, const gw_can_frame_t *f);
+void GwLineId_Observe(gw_line_id_t *ctx, const gw_can_frame_t *f, uint32_t now_ms);
 uint8_t GwLineId_Tick(gw_line_id_t *ctx, uint32_t now_ms);
 
 #endif

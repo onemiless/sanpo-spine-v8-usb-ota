@@ -155,6 +155,11 @@ def cmd_faults(dev, args):
     return rep
 
 
+def cmd_t2can(dev, args):
+    status = gp.decode_t2can(dev.request("GET_T2CAN"))
+    print(json.dumps(status, indent=2))
+
+
 def unwrap(frames):
     """Unwrap the 32-bit µs device clock into a continuous timeline (handles out-of-order late frames across wrap)."""
     ref, out = None, []
@@ -265,12 +270,13 @@ def main(argv=None):
     g.add_argument("--clear", action="store_true")
     b.add_argument("--out", help="output prefix for .jsonl and .asc readout")
     sub.add_parser("faults", help="R6 fault / bus-off snapshots from Flash A/B (MCU1)")
+    sub.add_parser("t2can", help="read-only T2CAN observations (MCU1)")
     args = ap.parse_args(argv)
     dev = gp.Device(resolve_port(args), timeout=args.timeout)
     try:
         {"identity": cmd_identity, "status": cmd_status, "cfg-write": cmd_cfg_write, "cfg-read": cmd_cfg_read,
          "capture": cmd_capture, "telemetry": cmd_telemetry, "blackbox": cmd_blackbox,
-         "faults": cmd_faults}[args.cmd](dev, args)
+         "faults": cmd_faults, "t2can": cmd_t2can}[args.cmd](dev, args)
     finally:
         dev.close()
     return 0

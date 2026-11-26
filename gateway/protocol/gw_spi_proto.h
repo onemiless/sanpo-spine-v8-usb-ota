@@ -131,6 +131,7 @@ typedef struct
 
 void GwSpiMaster_Init(gw_spi_master_t *m);
 void GwSpiMaster_FlushRev(gw_spi_master_t *m);
+void GwSpiMaster_TransportError(gw_spi_master_t *m);
 void GwSpiMaster_Build(gw_spi_master_t *m, uint8_t out[GW_SPI_XFER_SIZE], uint32_t now_us);
 /* Returns accepted frame count (>= 0) or a GW_SPI_E_* error. Frames land in rx_ring. */
 int GwSpiMaster_Receive(gw_spi_master_t *m, const uint8_t in[GW_SPI_XFER_SIZE], gw_ring_t *rx_ring);

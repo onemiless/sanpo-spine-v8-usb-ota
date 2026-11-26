@@ -1,4 +1,5 @@
 #include "gw_spi_proto.h"
+#include "gw_t2can.h"
 
 #include "gw_crc.h"
 #include <string.h>
@@ -181,7 +182,7 @@ int GwSpiSlave_Offer(gw_spi_slave_t *s, const gw_can_frame_t *f)
       GwConfig_BuildIdFilter(&s->mirror, s->id_filter);
       s->filter_hash = s->mirror_hash;
     }
-    if (!GwIdFilter_Has(s->id_filter, f)) { s->filtered++; return 0; }
+    if (!GwIdFilter_Has(s->id_filter, f) && !GwT2can_Wants(f)) { s->filtered++; return 0; }
   }
   return GwRing_Push(s->tx_ring, f) == 0 ? 1 : -1;
 }
@@ -196,6 +197,23 @@ void GwSpiMaster_FlushRev(gw_spi_master_t *m)
   if (m->rev_seq) m->rev_flushed += m->rev_count;
   m->rev_seq = 0U;
   while (m->rev_ring && GwRing_Pop(m->rev_ring, &f) == 0) m->rev_flushed++;
+}
+
+static void master_forget_peer(gw_spi_master_t *m)
+{
+  m->slave_seen = 0U;
+  m->slave_health = 0U;
+  m->slave_mode = 0U;
+  m->slave_hash = 0U;
+  m->slave_flags = 0U;
+  m->slave_cfg_progress = 0U;
+  GwSpiMaster_FlushRev(m);
+}
+
+void GwSpiMaster_TransportError(gw_spi_master_t *m)
+{
+  m->rx_err++;
+  master_forget_peer(m);
 }
 
 /* Keeps / refills the single in-flight REV_TX batch. Returns 1 when a batch must be (re)sent. */
@@ -297,12 +315,9 @@ int GwSpiMaster_Receive(gw_spi_master_t *m, const uint8_t in[GW_SPI_XFER_SIZE], 
     if (m->err_streak < 100U) m->err_streak++;
     if (m->err_streak >= 100U)
     {
-      m->slave_seen = 0U;
-      m->slave_health = 0U;
-      m->slave_mode = 0U;
-      m->slave_hash = 0U;
-      m->slave_flags = 0U;
       m->synced = 0U;
+      m->ooo_run = 0U;
+      master_forget_peer(m);
     }
     return rc;
   }

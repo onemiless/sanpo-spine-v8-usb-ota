@@ -191,6 +191,7 @@ tr.conflict td { background: rgba(255, 92, 92, .08); }
     <button data-tab="scan">总线扫描</button>
     <button data-tab="fps">指纹表</button>
     <button data-tab="diag">实时诊断</button>
+    <button data-tab="t2can">T2CAN</button>
   </nav>
 </header>
 
@@ -334,6 +335,27 @@ tr.conflict td { background: rgba(255, 92, 92, .08); }
     </div>
   </div>
 </section>
+<section id="tab-t2can" hidden>
+  <div class="card">
+    <h3>车侧信号观测 <span class="sp"><button id="btnT2can" disabled>读取状态</button></span></h3>
+    <p class="muted small">按 HW4 模板解释 CAN1 Chassis 和 CAN2 Vehicle 的原车帧。读取时，年龄达到 2 秒的信号显示为无新鲜样本。</p>
+    <div id="t2canStatus" class="muted" role="status">未连接网关</div>
+    <dl id="t2canValues" class="kv"></dl>
+  </div>
+  <div class="card" style="margin-top:12px">
+    <h3>不可用功能</h3>
+    <dl class="kv">
+      <dt>自动转向灯</dt><dd>缺少 NOA、驾驶员优先和同 ID 控制冲突的验证。</dd>
+      <dt>电池预热</dt><dd>可读电池包平均温度。缺少当前车型的热管理请求和 BMS 命令响应验证。</dd>
+      <dt>0x331 / TLSSC</dt><dd>可读原车字段。缺少当前车的配置和控制帧共存验证。</dd>
+      <dt>FSD 可视化</dt><dd>可读原车状态位。缺少 AP 状态和原帧共存验证。</dd>
+      <dt>Service Mode</dt><dd>缺少授权状态、车辆响应和车侧命令共存验证。</dd>
+      <dt>GPS 定位</dt><dd>可读 GPS 运动数据。当前档案缺少 0x04F 位置帧，C3 没有经此接口接收定位数据。</dd>
+      <dt>BLE / S3XY / CH 转发</dt><dd>STM32 网关源码无 BLE 控制器或协议栈，C3 蓝牙接收路径独立。</dd>
+      <dt>其余 LAB 与驾驶辅助修改</dt><dd>缺少车型、输入、发送时序和安全条件证据。Config v4 无扩展设置。</dd>
+    </dl>
+  </div>
+</section>
 </main>
 
 <div id="toast"></div>
@@ -353,7 +375,7 @@ tr.conflict td { background: rgba(255, 92, 92, .08); }
 var GW = (function () {
   'use strict';
   const CMD = { GET_IDENTITY: 0x01, GET_STATUS: 0x02, SET_CAPTURE: 0x03, GET_TELEMETRY: 0x04, BLACKBOX_CTRL: 0x05,
-    BLACKBOX_READ: 0x06, GET_FAULTS: 0x07, CFG_BEGIN: 0x10, CFG_WRITE_CHUNK: 0x11, CFG_COMMIT: 0x12,
+    BLACKBOX_READ: 0x06, GET_FAULTS: 0x07, GET_T2CAN: 0x08, CFG_BEGIN: 0x10, CFG_WRITE_CHUNK: 0x11, CFG_COMMIT: 0x12,
     CFG_ABORT: 0x13, CFG_READ_CHUNK: 0x14 };
   const EVT_CAN_FRAME = 0x40, RSP_ERROR = 0x7F, RSP_FLAG = 0x80, MAX_PAYLOAD = 480;
   const STATUS_NAMES = ['OK', 'BAD_LEN', 'BAD_CRC', 'UNKNOWN_CMD', 'BAD_MAGIC', 'WRONG_ROLE', 'NOT_SUPPORTED', 'BUSY',
@@ -680,6 +702,19 @@ var GW = (function () {
       rev_rejected: rd32(p, 83), car_tx_ports: portList(p[87], 3) });
     return st;
   }
+  function decodeT2can(p) {
+    if (p.length === 1 && p[0] === 6) return { supported: false, available: false, signals: {} };
+    const names = ['behavior', 'visualization', 'das_config', 'gps_motion', 'pack_average'];
+    if (p.length !== 3 + 8 * names.length || p[0] !== 0 || p[1] !== 1 || p[2] > 1) {
+      throw new Error('GET_T2CAN 回包格式错误');
+    }
+    const signals = {};
+    names.forEach((name, i) => {
+      const off = 3 + 8 * i, age = rd16(p, off);
+      signals[name] = age === 0xFFFF || !p[2] ? null : { age_ms: age, raw: rd32(p, off + 2), detail: rd16(p, off + 6) };
+    });
+    return { supported: true, available: !!p[2], signals };
+  }
   function decodeTelemetry(pages) {
     const out = [];
     for (let p of pages) {
@@ -774,7 +809,7 @@ var GW = (function () {
     LINE_STATES, BUSES, BUS_NAMES, CAR_PORTS, C3_PORT, LOGICAL_BUSES, CFG_MAGIC, CFG_VERSION, CFG_IMAGE_SIZE, MAX_RULES,
     MAX_FPS, CFG_FLAG_ENABLE_REVERSE_TX, STATUS_SIZE, CFG_CHUNK, RECORD_SIZE, TELEM_MAX,
     crc16, crc32, encodeFrame, FrameParser, decodeRecord, encodeRecord, configFromJson, configToJson, validateConfig,
-    encodeConfig, decodeConfig, c3Id, suggestRemapId, decodeIdentity, decodeStatus, decodeTelemetry, decodeBlackboxState,
+    encodeConfig, decodeConfig, c3Id, suggestRemapId, decodeIdentity, decodeStatus, decodeT2can, decodeTelemetry, decodeBlackboxState,
     decodeBlackboxPage, decodeFaultRecord, decodeFaults, statusName, unwrap, summarizeFrames, crossBusConflicts, parseJsonl,
     toBytes, toHex, fromHex, hexId, hex8, u16le, concat, rd16, rd32, busName };
 })();
@@ -864,6 +899,7 @@ class DirectApi {
   close() { return this.link.close(); }
   async identity() { return GW.decodeIdentity(await this.req('GET_IDENTITY')); }
   async status() { return GW.decodeStatus(await this.req('GET_STATUS')); }
+  async t2can() { return GW.decodeT2can(await this.req('GET_T2CAN')); }
   async readConfig() {
     let img = new Uint8Array(0), total = GW.CFG_IMAGE_SIZE;
     while (img.length < total) {
@@ -952,6 +988,7 @@ class BridgeApi { // sanpo_gw_studio.py over HTTP (desktop / iPhone / any LAN br
   close() { return this.j('/api/disconnect', {}); }
   identity() { return this.j('/api/identity'); }
   status() { return this.j('/api/status'); }
+  t2can() { return this.j('/api/t2can'); }
   async readConfig() { return GW.fromHex((await this.j('/api/config')).image); }
   async writeConfig(img, step = () => {}) {
     step('桥接：CFG_BEGIN → CFG_WRITE_CHUNK × 4 → CFG_COMMIT → CFG_READ_CHUNK 逐字节核验');
@@ -1107,6 +1144,11 @@ function updateConn() {
   else if (CAPS.usb) note = '浏览器支持 WebUSB：点「WebUSB 直连」。';
   else note = '当前浏览器不支持 Web Serial / WebUSB：可离线编辑/导出配置，或运行 <code>python3 gateway/host/sanpo_gw_studio.py</code> 使用桥接模式。';
   $('#capNote').innerHTML = note;
+  $('#btnT2can').disabled = !c;
+  if (!c) {
+    $('#t2canStatus').textContent = '未连接网关';
+    $('#t2canValues').replaceChildren();
+  }
   $('#btnCfgWrite').title = c ? '' : '未连接网关';
   $('#btnCfgWrite').disabled = !c || !(S.verdict && S.verdict.ok);
 }
@@ -1492,6 +1534,43 @@ async function refreshFaults() {
   $('#faults').innerHTML = `<div class="row"><span class="pill ${rep.valid_slots ? 'warn' : 'ok'}">有效槽 ${rep.valid_slots}/2</span><span class="pill">限速抑制写入 ${rep.suppressed_writes}</span></div>${snaps || '<div class="empty">无故障快照</div>'}`;
 }
 
+async function refreshT2can() {
+  const api = S.api, status = $('#t2canStatus'), values = $('#t2canValues');
+  if (!api || $('#btnT2can').disabled) return;
+  $('#btnT2can').disabled = true;
+  status.textContent = '正在读取…';
+  values.replaceChildren();
+  try {
+    const data = await api.t2can();
+    if (S.api !== api) return;
+    if (!data.supported) { status.textContent = '不可用：当前 MCU 不支持此接口'; return; }
+    if (!data.available) { status.textContent = '不可用：需要已识别的 HW4 模板端口、配置镜像同步且无车侧 Bus-Off'; return; }
+    status.textContent = '已读取快照';
+    const rows = [
+      ['behavior', '自动转向灯输入 · 原车行为码', s => String(s.raw)],
+      ['visualization', 'FSD 可视化 · 原车状态位', s => s.raw ? '置位' : '未置位'],
+      ['das_config', '0x331 · 原车配置字段', s => hx(s.raw)],
+      ['gps_motion', 'GPS 车速与航向', s => {
+        if (s.detail & 0x6000) return 'NMEA 缺失或天线断开';
+        return `${((s.raw >>> 16) / 256).toFixed(2)} km/h · ${((s.raw & 0xFFFF) / 128).toFixed(2)}° · HDOP ${((s.detail & 0xFF) / 10).toFixed(1)}`;
+      }],
+      ['pack_average', '电池包平均温度', s => `${(s.raw / 2 - 40).toFixed(1)} °C`],
+    ];
+    for (const [key, label, format] of rows) {
+      const sample = data.signals[key], dt = document.createElement('dt'), dd = document.createElement('dd');
+      dt.textContent = label;
+      dd.textContent = sample ? `${format(sample)} · ${sample.age_ms} ms 前` : '无新鲜样本';
+      values.append(dt, dd);
+    }
+  } catch (e) {
+    if (S.api === api) status.textContent = e.message.includes('UNKNOWN_CMD')
+      ? '不可用：当前固件没有 GET_T2CAN 接口'
+      : '读取失败：' + e.message;
+  } finally {
+    if (S.api === api) $('#btnT2can').disabled = false;
+  }
+}
+
 // ============================================================ tabs + wiring
 function showTab(t) {
   $$('#tabs button').forEach(b => b.classList.toggle('on', b.dataset.tab === t));
@@ -1506,6 +1585,7 @@ act('#btnSerial', '连接', connectSerial);
 act('#btnUsb', '连接', connectWebUsb);
 act('#btnBridge', '连接', connectBridge);
 act('#btnDisconnect', '断开', disconnect);
+act('#btnT2can', '读取 T2CAN', refreshT2can);
 act('#btnRefresh', '刷新', () => refreshStatus(true));
 act('#btnCfgRead', '读取配置', cfgRead);
 act('#btnCfgWrite', '写入配置', cfgWrite);

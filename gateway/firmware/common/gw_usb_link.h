@@ -15,6 +15,7 @@ uint32_t GwUsbLink_TxSpace(void);
 void GwUsbLink_Poll(void);                               /* start next IN transfer if idle */
 uint32_t GwUsbLink_TxQueued(void);                       /* bytes accepted by Send() so far */
 uint32_t GwUsbLink_TxCompleted(void);                    /* bytes whose IN transfer completed */
+uint32_t GwUsbLink_Session(void);                        /* CDC reinitialisation counter */
 int GwUsbLink_Configured(void);
 
 #endif
