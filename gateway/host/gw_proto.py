@@ -1,4 +1,4 @@
-"""Host-side mirror of gateway/protocol (USB frames, Config v3 image, status, CAN records).
+"""Host-side mirror of gateway/protocol (USB frames, Config v4 image, status, diagnostics, CAN records).
 
 Pure standard library so it runs on a stock macOS python3.
 """
@@ -12,19 +12,25 @@ import time
 import tty
 
 SOF = b"\xAA\x55"
-CMD = {"GET_IDENTITY": 0x01, "GET_STATUS": 0x02, "SET_CAPTURE": 0x03, "CFG_BEGIN": 0x10, "CFG_WRITE_CHUNK": 0x11,
+CMD = {"GET_IDENTITY": 0x01, "GET_STATUS": 0x02, "SET_CAPTURE": 0x03, "GET_TELEMETRY": 0x04, "BLACKBOX_CTRL": 0x05,
+       "BLACKBOX_READ": 0x06, "GET_FAULTS": 0x07, "CFG_BEGIN": 0x10, "CFG_WRITE_CHUNK": 0x11,
        "CFG_COMMIT": 0x12, "CFG_ABORT": 0x13, "CFG_READ_CHUNK": 0x14, "ENTER_OTA": 0x20}
 EVT_CAN_FRAME, RSP_ERROR, RSP_FLAG = 0x40, 0x7F, 0x80
 STATUS_NAMES = ["OK", "BAD_LEN", "BAD_CRC", "UNKNOWN_CMD", "BAD_MAGIC", "WRONG_ROLE", "NOT_SUPPORTED", "BUSY",
                 "NO_SESSION", "CFG_INVALID", "FLASH_ERROR", "NO_CONFIG", "BAD_OFFSET", "BOOTLOADER_INVALID"]
 CFG_ERRORS = ["OK", "LEN", "MAGIC", "VERSION", "COUNT", "CRC", "RESERVED", "RULE_DIR", "RULE_BUS", "RULE_ID",
               "RULE_DLC", "FWD_CONFLICT", "REV_MULTI_EXIT", "LOOP", "FP_BUS", "FP_ID", "FP_DLC", "FP_CONFLICT",
-              "PORT_MAP"]
-MODES = {0: "SAFE_UNCONFIGURED", 1: "SAFE_LISTEN", 2: "ACTIVE"}
+              "PORT_MAP", "REMAP_ID", "FWD_OUT_COLLISION"]
+MODES = {0: "SAFE_UNCONFIGURED", 1: "SAFE_LISTEN", 2: "FORWARD_ACTIVE"}
+FAULT_REASONS = {0: "NONE", 1: "BUS_OFF", 2: "LINE_AMBIGUOUS", 3: "LINE_MISMATCH", 0x10: "MANUAL"}
+BB_OPS = {"freeze": 1, "resume": 2, "clear": 3}
 LINE_STATES = {0: "UNCONFIGURED", 1: "PENDING", 2: "IDENTIFIED", 3: "AMBIGUOUS", 4: "INCOMPLETE", 5: "MISMATCH"}
+# CAN1..CAN3 = car-side ports (0-TX), CAN4 = fixed C3 bus1 (alias "C3").
 BUSES = {"CAN1": 1, "CAN2": 2, "CAN3": 3, "CAN4": 4, "LOGICAL_BUS_1": 0x11, "LOGICAL_BUS_2": 0x12, "LOGICAL_BUS_3": 0x13}
 BUS_NAMES = {v: k for k, v in BUSES.items()}
-CFG_MAGIC, CFG_VERSION, CFG_IMAGE_SIZE, MAX_RULES, MAX_FPS = 0x33435747, 3, 984, 96, 48
+BUSES.update({"C3": 4, "NONE": 0})
+CAR_PORTS, C3_PORT, LOGICAL_BUSES = (1, 2, 3), 4, (0x11, 0x12, 0x13)
+CFG_MAGIC, CFG_VERSION, CFG_IMAGE_SIZE, MAX_RULES, MAX_FPS = 0x34435747, 4, 984, 96, 48
 OFF_MAP, OFF_RULES, OFF_FPS, OFF_CRC = 16, 20, 20 + 96 * 8, 20 + 96 * 8 + 48 * 4
 OTA_MAGIC = b"\xA5\x5A"
 ROLES = {"mcu1": 1, "mcu2": 2}
@@ -105,16 +111,77 @@ def _int(value):
 
 
 def config_from_json(doc):
-    """Convert the human JSON config into the canonical Config v3 dict."""
+    """Convert the human JSON config into the canonical Config v4 dict."""
     rules = [{"dir": {"forward": 1, "reverse": 2}[r["dir"]], "src": _bus(r["src"]), "dst": _bus(r["dst"]),
-              "dlc": _int(r.get("dlc", 0)), "can_id": _int(r["can_id"])} for r in doc.get("rules", [])]
+              "dlc": _int(r.get("dlc", 0)), "can_id": _int(r["can_id"]), "remap_id": _int(r.get("remap_id", 0))}
+             for r in doc.get("rules", [])]
     fps = [{"logical_bus": _bus(f["logical_bus"]), "dlc": _int(f["dlc"]), "can_id": _int(f["can_id"])}
            for f in doc.get("fingerprints", [])]
-    port_map = [0, 0, 0]
-    for bus, port in doc.get("expected_port_map", {}).items():
-        port_map[_bus(bus) - 0x11] = _bus(port)
+    epm = doc.get("expected_port_map", {})
+    if isinstance(epm, list):  # ["NONE", "CAN2", "NONE"]: index = logical bus 1..3
+        if len(epm) != 3:
+            raise ValueError("expected_port_map list must have 3 entries")
+        port_map = [_bus(p) for p in epm]
+    else:  # {"LOGICAL_BUS_1": "CAN2"}
+        port_map = [0, 0, 0]
+        for bus, port in epm.items():
+            port_map[_bus(bus) - 0x11] = _bus(port)
     return {"revision": _int(doc.get("revision", 0)), "rules": rules, "fingerprints": fps,
             "expected_port_map": port_map}
+
+
+def c3_id(rule):
+    return rule.get("remap_id", 0) or rule["can_id"]
+
+
+def validate_config(cfg):
+    """Mirror of GwConfig_Validate(): returns the CFG_ERRORS name ("OK" when valid)."""
+    rules, fps = cfg["rules"], cfg["fingerprints"]
+    if len(rules) > MAX_RULES or len(fps) > MAX_FPS:
+        return "COUNT"
+    for i, r in enumerate(rules):
+        if r["dir"] == 1:
+            if r["src"] not in LOGICAL_BUSES or r["dst"] != C3_PORT:
+                return "RULE_BUS"
+            if not 0 <= r["dlc"] <= 8:
+                return "RULE_DLC"
+        elif r["dir"] == 2:
+            if r["src"] != C3_PORT or r["dst"] not in LOGICAL_BUSES:
+                return "RULE_BUS"
+            if not 1 <= r["dlc"] <= 8:
+                return "RULE_DLC"
+        else:
+            return "RULE_DIR"
+        if not 0 <= r["can_id"] <= 0x7FF:
+            return "RULE_ID"
+        if not 0 <= r.get("remap_id", 0) <= 0x7FF:
+            return "REMAP_ID"
+        for o in rules[:i]:
+            same_c3 = c3_id(o) == c3_id(r)
+            if r["dir"] == 1 and o["dir"] == 1:
+                if o["src"] == r["src"] and o["can_id"] == r["can_id"] and (0 in (o["dlc"], r["dlc"]) or o["dlc"] == r["dlc"]):
+                    return "FWD_CONFLICT"
+                if same_c3:
+                    return "FWD_OUT_COLLISION"
+            elif r["dir"] == 2 and o["dir"] == 2:
+                if same_c3:
+                    return "REV_MULTI_EXIT"
+            elif same_c3:
+                return "LOOP"
+    for i, f in enumerate(fps):
+        if f["logical_bus"] not in LOGICAL_BUSES:
+            return "FP_BUS"
+        if not 0 <= f["can_id"] <= 0x7FF:
+            return "FP_ID"
+        if not 1 <= f["dlc"] <= 8:
+            return "FP_DLC"
+        if any(o["can_id"] == f["can_id"] for o in fps[:i]):
+            return "FP_CONFLICT"
+    pm = cfg["expected_port_map"]
+    for i, p in enumerate(pm):
+        if p and (p not in CAR_PORTS or p in pm[:i]):
+            return "PORT_MAP"
+    return "OK"
 
 
 def encode_config(cfg):
@@ -125,7 +192,8 @@ def encode_config(cfg):
                      cfg["revision"], 0, 0)
     img[OFF_MAP:OFF_MAP + 3] = bytes(cfg["expected_port_map"])
     for i, r in enumerate(cfg["rules"]):
-        struct.pack_into("<BBBBHH", img, OFF_RULES + 8 * i, r["dir"], r["src"], r["dst"], r["dlc"], r["can_id"], 0)
+        struct.pack_into("<BBBBHH", img, OFF_RULES + 8 * i, r["dir"], r["src"], r["dst"], r["dlc"], r["can_id"],
+                         r.get("remap_id", 0))
     for i, f in enumerate(cfg["fingerprints"]):
         struct.pack_into("<BBH", img, OFF_FPS + 4 * i, f["logical_bus"], f["dlc"], f["can_id"])
     struct.pack_into("<I", img, OFF_CRC, crc32(img[:OFF_CRC]))
@@ -137,11 +205,11 @@ def decode_config(img):
         raise ValueError(f"config image must be {CFG_IMAGE_SIZE} bytes")
     magic, version, nrules, nfps, revision = struct.unpack_from("<IHBBI", img)
     if magic != CFG_MAGIC or version != CFG_VERSION or crc32(img[:OFF_CRC]) != struct.unpack_from("<I", img, OFF_CRC)[0]:
-        raise ValueError("not a valid Config v3 image (magic/version/CRC)")
+        raise ValueError("not a valid Config v4 image (magic/version/CRC)")
     rules = []
     for i in range(nrules):
-        d, s, t, dlc, cid, _ = struct.unpack_from("<BBBBHH", img, OFF_RULES + 8 * i)
-        rules.append({"dir": d, "src": s, "dst": t, "dlc": dlc, "can_id": cid})
+        d, s, t, dlc, cid, remap = struct.unpack_from("<BBBBHH", img, OFF_RULES + 8 * i)
+        rules.append({"dir": d, "src": s, "dst": t, "dlc": dlc, "can_id": cid, "remap_id": remap})
     fps = []
     for i in range(nfps):
         b, dlc, cid = struct.unpack_from("<BBH", img, OFF_FPS + 4 * i)
@@ -150,20 +218,27 @@ def decode_config(img):
             "expected_port_map": list(img[OFF_MAP:OFF_MAP + 3]), "hash": struct.unpack_from("<I", img, OFF_CRC)[0]}
 
 
+def _port_name(p):
+    return "C3" if p == C3_PORT else BUS_NAMES.get(p, hex(p))
+
+
 def format_config(cfg):
-    lines = [f"Config v3 revision {cfg['revision']}  hash 0x{cfg.get('hash', crc32(encode_config(cfg)[:OFF_CRC])):08X}",
+    lines = [f"Config v4 revision {cfg['revision']}  hash 0x{cfg.get('hash', crc32(encode_config(cfg)[:OFF_CRC])):08X}",
              "Expected port map: " + ", ".join(
                  f"LOGICAL_BUS_{i + 1}->{BUS_NAMES.get(p, 'unset') if p else 'unset'}"
                  for i, p in enumerate(cfg["expected_port_map"])),
              f"Fingerprints ({len(cfg['fingerprints'])}):"]
     lines += [f"  {BUS_NAMES.get(f['logical_bus'], hex(f['logical_bus'])):<14} id 0x{f['can_id']:03X}  dlc {f['dlc']}"
               for f in cfg["fingerprints"]]
-    lines.append(f"Routing table ({len(cfg['rules'])} rules; Phase 1 = listen-only, nothing is transmitted):")
-    lines.append("  #   dir      src            -> dst            id     dlc")
+    lines.append(f"Routing table ({len(cfg['rules'])} rules; Phase 2: forward car -> C3 (CAN4) only, "
+                 "reverse rules validated but never transmitted):")
+    lines.append("  #   dir      src            -> dst            car id -> C3 id      dlc")
     for i, r in enumerate(cfg["rules"]):
+        car, c3 = f"0x{r['can_id']:03X}", f"C3:0x{c3_id(r):03X}"
+        route = f"{car} -> {c3}" if r["dir"] == 1 else f"{c3} -> {car}"
         lines.append(f"  {i:<3} {'forward' if r['dir'] == 1 else 'reverse':<8} "
-                     f"{BUS_NAMES.get(r['src'], hex(r['src'])):<14} -> {BUS_NAMES.get(r['dst'], hex(r['dst'])):<14} "
-                     f"0x{r['can_id']:03X}  {r['dlc'] if r['dlc'] else 'any'}")
+                     f"{_port_name(r['src']):<14} -> {_port_name(r['dst']):<14} {route:<20} "
+                     f"{r['dlc'] if r['dlc'] else 'any'}")
     return "\n".join(lines)
 
 
@@ -179,8 +254,8 @@ def decode_identity(p):
 
 
 def decode_status(p):
-    if len(p) != 59:
-        raise ValueError(f"status payload is {len(p)} bytes, expected 59")
+    if len(p) < 59:
+        raise ValueError(f"status payload is {len(p)} bytes, expected 71 (59 from Phase 1 firmware)")
     (cfg_hash, epoch, uptime) = struct.unpack_from("<III", p, 6)
     rx = struct.unpack_from("<4I", p, 18)
     drops, = struct.unpack_from("<I", p, 34)
@@ -193,7 +268,59 @@ def decode_status(p):
             "bus_off": [f"CAN{i}" for i in range(1, 5) if p[38] & (1 << i)],
             "error_passive": [f"CAN{i}" for i in range(1, 5) if p[39] & (1 << i)],
             "spi_ok": spi_ok, "spi_err": spi_err, "peer_seen": bool(p[48]), "peer_cfg_synced": bool(p[49]),
-            "capture_ports": [f"CAN{i}" for i in range(1, 5) if p[50] & (1 << i)], "tx_frames": tx, "hw_lost": lost}
+            "capture_ports": [f"CAN{i}" for i in range(1, 5) if p[50] & (1 << i)], "tx_frames": tx, "hw_lost": lost,
+            **(dict(zip(("forwarded", "remapped", "tx_drops"), struct.unpack_from("<3I", p, 59))) if len(p) >= 71 else {})}
+
+
+def decode_telemetry(pages):
+    """GET_TELEMETRY response bodies -> list of entries (age_ms relative to the device clock)."""
+    out = []
+    for p in pages:
+        if p[0] != 0:
+            raise ValueError(f"telemetry: {status_name(p[0])}")
+        now, = struct.unpack_from("<I", p, 4)
+        for i in range(p[3]):
+            bus, dlc, cid = struct.unpack_from("<BBH", p, 8 + 20 * i)
+            data = p[12 + 20 * i:20 + 20 * i]
+            seen, count = struct.unpack_from("<II", p, 20 + 20 * i)
+            out.append({"logical_bus": BUS_NAMES.get(bus, hex(bus)), "can_id": f"0x{cid:03X}", "dlc": dlc,
+                        "data": bytes(data[:dlc]).hex(), "rx_count": count,
+                        "age_ms": (now - seen) & 0xFFFFFFFF if count else None})
+    return out
+
+
+def decode_blackbox_state(p):
+    if p[0] != 0:
+        raise ValueError(f"blackbox: {status_name(p[0])}")
+    return {"frozen": bool(p[1]), "reason": FAULT_REASONS.get(p[2], p[2]), "count": struct.unpack_from("<H", p, 3)[0]}
+
+
+def decode_blackbox_page(p):
+    st = decode_blackbox_state(p)
+    start, n = struct.unpack_from("<HB", p, 5)
+    return st, start, [decode_record(p[8 + i * RECORD_SIZE:8 + (i + 1) * RECORD_SIZE]) for i in range(n)]
+
+
+FAULT_RECORD_SIZE = 184
+
+
+def decode_fault_record(r):
+    magic, gen, reason, line, bo, ep, up, epoch, spi_err, drops, lost, n = struct.unpack_from("<IIBBBBIIIIIB", r)
+    if magic != 0x31465747 or crc32(r[:FAULT_RECORD_SIZE - 4]) != struct.unpack_from("<I", r, FAULT_RECORD_SIZE - 4)[0]:
+        return None
+    return {"generation": gen, "reason": FAULT_REASONS.get(reason, reason), "line_state": LINE_STATES.get(line, line),
+            "bus_off": [f"CAN{i}" for i in range(1, 5) if bo & (1 << i)],
+            "error_passive": [f"CAN{i}" for i in range(1, 5) if ep & (1 << i)], "uptime_ms": up, "map_epoch": epoch,
+            "spi_err": spi_err, "drops": drops, "hw_lost": lost,
+            "frames": [decode_record(r[36 + i * RECORD_SIZE:36 + (i + 1) * RECORD_SIZE]) for i in range(min(n, 8))]}
+
+
+def decode_faults(p):
+    if p[0] != 0:
+        raise ValueError(f"faults: {status_name(p[0])}")
+    recs = [decode_fault_record(p[4 + i * FAULT_RECORD_SIZE:4 + (i + 1) * FAULT_RECORD_SIZE]) for i in range(p[1])]
+    return {"valid_slots": p[1], "suppressed_writes": struct.unpack_from("<H", p, 2)[0],
+            "snapshots": [r for r in recs if r]}
 
 
 # ------------------------------------------------------------------------------------------- serial

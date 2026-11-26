@@ -19,6 +19,7 @@ sys.path.insert(0, str(GW / "host"))
 import gw_proto as gp  # noqa: E402
 
 OTA = GW / "host/sanpo_gw_ota.py"
+HW4 = GW / "host/hw4_modely_2024_config.json"
 CLI = GW / "host/sanpo_gw_cli.py"
 SN1, SN2 = "206C387F4B4B", "2077308F4D4D"
 FLASH = 256 * 1024
@@ -27,8 +28,9 @@ FLASH = 256 * 1024
 class MockDevice(threading.Thread):
     """Gateway (or V83) firmware stand-in on a PTY master."""
 
-    def __init__(self, role=1, serial=SN1, v83=False, state_dir=None, streamed=()):
+    def __init__(self, role=1, serial=SN1, v83=False, state_dir=None, streamed=(), role_after_flash=None):
         super().__init__(daemon=True)
+        self.role_after_flash = role_after_flash
         self.master, slave = pty.openpty()
         tty.setraw(slave)
         self.path = os.ttyname(slave)
@@ -41,9 +43,15 @@ class MockDevice(threading.Thread):
         self.stop = False
         self.start()
 
+    def flashed(self):
+        return bool(self.state_dir and (Path(self.state_dir) / "left").exists())
+
     def fw_is_v83(self):
         # After a mock DFU "leave", the board runs the newly flashed gateway image.
-        return self.v83 and not (self.state_dir and (Path(self.state_dir) / "left").exists())
+        return self.v83 and not self.flashed()
+
+    def fw_role(self):
+        return self.role_after_flash if self.role_after_flash and self.flashed() else self.role
 
     def send(self, data):
         os.write(self.master, data)
@@ -54,15 +62,21 @@ class MockDevice(threading.Thread):
     def handle(self, cmd, seq, p):
         if cmd == gp.CMD["GET_IDENTITY"]:
             prod = f"SANPO SPINE GW MCU{self.role}".encode()
-            body = bytes([self.role, 1, 0, 0, 1, 1 if self.image else 0]) + self.serial.encode() + \
+            body = bytes([self.role, 1, 1, 0, 2, 1 if self.image else 0]) + self.serial.encode() + \
                 struct.pack("<I", gp.decode_config(self.image)["hash"] if self.image else 0) + bytes([0, len(prod)]) + prod
             self.reply(cmd, seq, body)
         elif cmd == gp.CMD["GET_STATUS"]:
-            st = bytearray(59)
-            st[0], st[1], st[2] = self.role, 1 if self.image else 0, 2 if self.image else 0
-            st[3:6] = bytes([2, 3, 4])
+            st = bytearray(71)
+            st[0], st[1], st[2] = self.role, 2 if self.image else 0, 2 if self.image else 0
+            st[3:6] = bytes([3, 1, 2])
             struct.pack_into("<4I", st, 18, 10, 20, 30, 40)
+            struct.pack_into("<I", st, 51, 7)
+            struct.pack_into("<3I", st, 59, 9, 4, 1)
             self.reply(cmd, seq, bytes(st))
+        elif cmd in (gp.CMD["GET_TELEMETRY"], gp.CMD["BLACKBOX_CTRL"], gp.CMD["BLACKBOX_READ"], gp.CMD["GET_FAULTS"]):
+            if self.role != 1:
+                return self.reply(cmd, seq, bytes([6]))
+            self.reply(cmd, seq, self.diag(cmd, p))
         elif cmd == gp.CMD["SET_CAPTURE"]:
             self.capture = bool(p[0])
             self.reply(cmd, seq, bytes([0, p[1] if p[0] else 0]))
@@ -98,10 +112,36 @@ class MockDevice(threading.Thread):
                 return self.reply(cmd, seq, bytes([2]))
             if p[0] != 0xA5 or p[1] != 0x5A:
                 return self.reply(cmd, seq, bytes([3]))
-            if p[2] != self.role:
+            if p[2] != self.fw_role():
                 return self.reply(cmd, seq, bytes([4]))
             self.ota_requested = True
             self.reply(cmd, seq, bytes([0]))
+
+    bb_frames = [{"ts_us": 1000 * i, "port": 1 + i % 3, "id": 0x24A, "ext": False, "rtr": False, "dlc": 8,
+                  "data": f"{i:02x}00000000000000"} for i in range(30)]
+    bb_frozen = 0
+
+    def diag(self, cmd, p):
+        if cmd == gp.CMD["GET_TELEMETRY"]:
+            entries = [(0x11, 8, 0x24A, bytes(range(8)), 4000, 12), (0x12, 1, 0x24A, b"\x05" + bytes(7), 4500, 3)]
+            body = bytes([0, len(entries), 0, len(entries)]) + struct.pack("<I", 5000)
+            return body + b"".join(struct.pack("<BBH", b, d, i) + data + struct.pack("<II", seen, n)
+                                   for b, d, i, data, seen, n in entries)
+        if cmd == gp.CMD["BLACKBOX_CTRL"]:
+            self.bb_frozen = {1: 1, 2: 0, 3: 0}[p[0]]
+            if p[0] == 3:
+                self.bb_frames = []
+            return bytes([0, self.bb_frozen, 0x10 if self.bb_frozen else 0]) + struct.pack("<H", len(self.bb_frames))
+        if cmd == gp.CMD["BLACKBOX_READ"]:
+            start = struct.unpack_from("<H", p)[0]
+            recs = self.bb_frames[start:start + 24] if start < len(self.bb_frames) else []
+            return bytes([0, self.bb_frozen, 0x10 if self.bb_frozen else 0]) + struct.pack("<HHB", len(self.bb_frames), start, len(recs)) + \
+                b"".join(gp.encode_record(f) for f in recs)
+        rec = bytearray(184)
+        struct.pack_into("<IIBBBBIIIIIB", rec, 0, 0x31465747, 2, 1, 2, 0x08, 0, 61000, 3, 4, 5, 6, 1)
+        rec[36:54] = gp.encode_record(self.bb_frames[0] if self.bb_frames else {"ts_us": 0, "port": 3, "id": 1, "dlc": 0})
+        struct.pack_into("<I", rec, 180, gp.crc32(rec[:180]))
+        return bytes([0, 1]) + struct.pack("<H", 2) + bytes(rec) + bytes(184)
 
     def run(self):
         buf, parser = bytearray(), gp.FrameParser()
@@ -124,7 +164,7 @@ class MockDevice(threading.Thread):
                     elif self.fw_is_v83():
                         self.send(b"V83 SANPO SPINE\r\n")
                     else:
-                        self.send(f"SANPO-GW MCU{self.role} V1.0.0 PHASE1 SN={self.serial}\r\n".encode())
+                        self.send(f"SANPO-GW MCU{self.fw_role()} V1.1.0 PHASE2 SN={self.serial}\r\n".encode())
             for kind, item in parser.feed(data):
                 if kind == "frame":
                     self.handle(*item)
@@ -149,9 +189,9 @@ def base_config_json():
             "fingerprints": [{"logical_bus": "LOGICAL_BUS_1", "can_id": "0x101", "dlc": 8},
                              {"logical_bus": "LOGICAL_BUS_2", "can_id": "0x202", "dlc": 8},
                              {"logical_bus": "LOGICAL_BUS_3", "can_id": "0x303", "dlc": 4}],
-            "rules": [{"dir": "forward", "src": "LOGICAL_BUS_1", "dst": "CAN1", "can_id": "0x120", "dlc": 0},
-                      {"dir": "forward", "src": "LOGICAL_BUS_2", "dst": "CAN1", "can_id": "0x121", "dlc": 8},
-                      {"dir": "reverse", "src": "CAN1", "dst": "LOGICAL_BUS_3", "can_id": "0x500", "dlc": 8}]}
+            "rules": [{"dir": "forward", "src": "LOGICAL_BUS_1", "dst": "C3", "can_id": "0x120", "dlc": 0},
+                      {"dir": "forward", "src": "LOGICAL_BUS_2", "dst": "CAN4", "can_id": "0x121", "dlc": 8},
+                      {"dir": "reverse", "src": "C3", "dst": "LOGICAL_BUS_3", "can_id": "0x500", "dlc": 8}]}
 
 
 class Env:
@@ -274,6 +314,60 @@ class OtaToolTests(unittest.TestCase):
         self.assertNotIn(":leave", self.env.dfu_log())  # stays in DFU for recovery
 
 
+    def test_role_change_requires_explicit_flag(self):
+        # 2077308F4D4D ran the Phase 1 provisional MCU2 image; Phase 2 makes it MCU1 (CAN4 = C3).
+        dev = self.device(role=2, serial=SN2, role_after_flash=1)
+        self.env.link(dev, SN2, 1)
+        self.env.manifest.write_text(json.dumps({"devices": {SN1: "mcu1", SN2: "mcu2"}}))
+        port = str(self.env.dev_dir / f"cu.usbmodem{SN2}1")
+        r = self.env.ota("calibrate", "--port", port, "--role", "mcu1", serial=SN2)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("firmware reports MCU2", r.stderr)
+        self.assertIn("--allow-role-change", r.stderr)
+        self.assertEqual(json.loads(self.env.manifest.read_text())["devices"], {SN1: "mcu1", SN2: "mcu2"})
+
+        r = self.env.ota("calibrate", "--port", port, "--role", "mcu1", "--allow-role-change", serial=SN2)
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        self.assertIn(f"unbinding {SN1} from MCU1", r.stdout)
+        self.assertEqual(json.loads(self.env.manifest.read_text())["devices"], {SN2: "mcu1"})
+
+        (self.env.tmp / "mcu1.bin").write_bytes(fake_bin(30000, "MCU1"))
+        r = self.env.ota("flash", "--role", "mcu1", "--bin", str(self.env.tmp / "mcu1.bin"), serial=SN2)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("runs MCU2", r.stderr)
+        self.assertFalse(dev.ota_requested)
+        self.assertEqual(self.env.dfu_log(), "")
+        # still refuses an image for the wrong target role, flag or not
+        (self.env.tmp / "mcu2.bin").write_bytes(fake_bin(30000, "MCU2"))
+        r = self.env.ota("flash", "--role", "mcu1", "--bin", str(self.env.tmp / "mcu2.bin"), "--allow-role-change", serial=SN2)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("MCU2 gateway image", r.stderr)
+        # still refuses > 104 KiB
+        (self.env.tmp / "big.bin").write_bytes(fake_bin(106497, "MCU1"))
+        r = self.env.ota("flash", "--role", "mcu1", "--bin", str(self.env.tmp / "big.bin"), "--allow-role-change", serial=SN2)
+        self.assertIn("104 KiB", r.stderr)
+        self.assertEqual(self.env.dfu_log(), "")
+
+        r = self.env.ota("flash", "--role", "mcu1", "--bin", str(self.env.tmp / "mcu1.bin"), "--allow-role-change",
+                         "--backup-dir", str(self.env.tmp / "b"), serial=SN2)
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        self.assertTrue(dev.ota_requested)  # ENTER_OTA carried the running firmware's role (MCU2)
+        self.assertIn("readback OK", r.stdout)
+        self.assertIn(f"restarted: SANPO-GW MCU1 V1.1.0 PHASE2 SN={SN2}", r.stdout)
+        after = (self.env.dfu_dir / "flash.bin").read_bytes()
+        self.assertEqual(after[0x1A000:], self.env.flash[0x1A000:])
+
+    def test_role_change_post_flash_role_still_verified(self):
+        dev = self.device(role=2, serial=SN2)  # keeps reporting MCU2 after the flash
+        self.env.link(dev, SN2, 1)
+        self.env.manifest.write_text(json.dumps({"devices": {SN2: "mcu1"}}))
+        (self.env.tmp / "mcu1.bin").write_bytes(fake_bin(30000, "MCU1"))
+        r = self.env.ota("flash", "--role", "mcu1", "--bin", str(self.env.tmp / "mcu1.bin"), "--allow-role-change",
+                         "--backup-dir", str(self.env.tmp / "b"), serial=SN2)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("post-flash check failed", r.stderr)
+
+
 class CliTests(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp())
@@ -296,7 +390,7 @@ class CliTests(unittest.TestCase):
     def test_golden_config_hash_matches_c(self):
         img = gp.encode_config(gp.config_from_json(base_config_json()))
         self.assertEqual(len(img), 984)
-        self.assertEqual(gp.decode_config(img)["hash"], 0x6ADE1448)  # same constant as test_gateway.c
+        self.assertEqual(gp.decode_config(img)["hash"], 0x43EB6368)  # same constant as test_gateway.c
         self.assertEqual(gp.crc16(b"123456789"), 0x29B1)
         self.assertEqual(gp.crc32(b"123456789"), 0xCBF43926)
 
@@ -311,7 +405,8 @@ class CliTests(unittest.TestCase):
             self.assertEqual(r.returncode, 0, r.stderr)
             st = json.loads(r.stdout)
             self.assertEqual(st["rx_frames"], {"CAN1": 10, "CAN2": 20, "CAN3": 30, "CAN4": 40})
-            self.assertEqual(st["tx_frames"], 0)
+            self.assertEqual((st["tx_frames"], st["forwarded"], st["remapped"], st["tx_drops"]), (7, 9, 4, 1))
+            self.assertEqual(st["port_of_bus"], {"LOGICAL_BUS_1": "CAN3", "LOGICAL_BUS_2": "CAN1", "LOGICAL_BUS_3": "CAN2"})
 
     def test_cfg_write_reads_back_and_prints_table(self):
         dev = self.device(role=1)
@@ -319,9 +414,9 @@ class CliTests(unittest.TestCase):
         cfg.write_text(json.dumps(base_config_json()))
         r = self.cli(dev, "cfg-write", str(cfg))
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertIn("read back byte-for-byte, config_hash 0x6ADE1448", r.stdout)
+        self.assertIn("read back byte-for-byte, config_hash 0x43EB6368", r.stdout)
         self.assertIn("Routing table (3 rules", r.stdout)
-        self.assertIn("reverse  CAN1           -> LOGICAL_BUS_3  0x500  8", r.stdout)
+        self.assertIn("reverse  C3             -> LOGICAL_BUS_3  C3:0x500 -> 0x500", r.stdout)
         r = self.cli(dev, "cfg-read", "--out", str(self.tmp / "back.bin"))
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual((self.tmp / "back.bin").read_bytes(), dev.image)
@@ -351,11 +446,106 @@ class CliTests(unittest.TestCase):
         kept = [json.loads(x) for x in out.with_suffix(".jsonl").read_text().splitlines()]
         self.assertEqual([k["ts_us"] for k in kept], [1000 * i for i in range(45, 54)])
 
+    def test_hw4_config_cfg_write_shows_remaps(self):
+        dev = self.device(role=1)
+        r = self.cli(dev, "cfg-write", str(HW4))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("read back byte-for-byte", r.stdout)
+        self.assertIn("forward  LOGICAL_BUS_2  -> C3             0x24A -> C3:0x64A    1", r.stdout)
+        self.assertIn("forward  LOGICAL_BUS_1  -> C3             0x24A -> C3:0x24A    8", r.stdout)
+        self.assertEqual(gp.decode_config(dev.image)["rules"][3]["remap_id"], 0x64A)
+
+    def test_cfg_write_rejects_collision_locally(self):
+        dev = self.device(role=1)
+        doc = base_config_json()
+        doc["rules"].append({"dir": "forward", "src": "LOGICAL_BUS_3", "dst": "C3", "can_id": "0x300",
+                             "remap_id": "0x121", "dlc": 8})
+        cfg = self.tmp / "bad.json"
+        cfg.write_text(json.dumps(doc))
+        r = self.cli(dev, "cfg-write", str(cfg))
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("FWD_OUT_COLLISION", r.stderr)
+        self.assertIsNone(dev.image)
+
+    def test_telemetry_blackbox_faults(self):
+        dev = self.device(role=1)
+        r = self.cli(dev, "telemetry")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("LOGICAL_BUS_1  0x24A    8 0001020304050607        12     1000", r.stdout)
+        self.assertIn("LOGICAL_BUS_2  0x24A    1 05                       3      500", r.stdout)
+        r = self.cli(dev, "blackbox", "--freeze", "--out", str(self.tmp / "bb"))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn('"frozen": true, "reason": "MANUAL", "count": 30', r.stdout)
+        lines = (self.tmp / "bb.jsonl").read_text().splitlines()
+        self.assertEqual(len(lines), 30)
+        self.assertEqual(json.loads(lines[29])["data"], "1d00000000000000")
+        r = self.cli(dev, "blackbox", "--clear")
+        self.assertIn('"count": 0', r.stdout)
+        r = self.cli(dev, "faults")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        rep = json.loads(r.stdout)
+        self.assertEqual((rep["valid_slots"], rep["suppressed_writes"]), (1, 2))
+        snap = rep["snapshots"][0]
+        self.assertEqual((snap["reason"], snap["line_state"], snap["bus_off"], snap["uptime_ms"]),
+                         ("BUS_OFF", "IDENTIFIED", ["CAN3"], 61000))
+        # MCU2 has no diagnostics store
+        dev2 = self.device(role=2, serial=SN2)
+        r = self.cli(dev2, "telemetry")
+        self.assertNotEqual(r.returncode, 0)
+
     def test_unwrap_handles_late_pre_wrap_frames(self):
         import sanpo_gw_cli as cli
         raw = [{"ts_us": 0xFFFFFF00}, {"ts_us": 0x00000100}, {"ts_us": 0xFFFFFF80}, {"ts_us": 0x00000200}]
         unwrapped = cli.unwrap(raw)
         self.assertEqual([f["tu"] for f in unwrapped], [0xFFFFFF00, 0x100000100, 0xFFFFFF80, 0x100000200])
+
+
+class ConfigV4Tests(unittest.TestCase):
+    def test_hw4_config_python(self):
+        doc = json.loads(HW4.read_text())
+        cfg = gp.config_from_json(doc)
+        self.assertEqual(gp.validate_config(cfg), "OK")
+        self.assertEqual(cfg["expected_port_map"], [0, 0, 0])
+        self.assertEqual(len(cfg["fingerprints"]), 24)
+        for bus in (0x11, 0x12, 0x13):
+            self.assertEqual(sum(f["logical_bus"] == bus for f in cfg["fingerprints"]), 8)
+        self.assertTrue(all(r["dir"] == 1 and r["dst"] == 4 for r in cfg["rules"]))  # zero reverse / car-side TX
+        remaps = {(r["src"], r["can_id"], r["dlc"]): r["remap_id"] for r in cfg["rules"]}
+        self.assertEqual(remaps[(0x11, 0x24A, 8)], 0)
+        self.assertEqual(remaps[(0x12, 0x24A, 1)], 0x64A)
+        self.assertEqual(remaps[(0x12, 0x399, 3)], 0x699)
+        self.assertEqual(remaps[(0x12, 0x219, 7)], 0x619)
+        self.assertEqual(remaps[(0x11, 0x25D, 6)], 0x65D)
+        self.assertEqual(remaps[(0x11, 0x32B, 8)], 0x62B)
+        outs = [gp.c3_id(r) for r in cfg["rules"]]
+        self.assertEqual(len(outs), len(set(outs)))
+        img = gp.encode_config(cfg)
+        back = gp.decode_config(img)
+        self.assertEqual([gp.c3_id(r) for r in back["rules"]], outs)
+
+    def test_validator_mirror(self):
+        base = gp.config_from_json(base_config_json())
+
+        def verdict(*rules):
+            cfg = dict(base, rules=[dict(zip(("dir", "src", "dst", "dlc", "can_id", "remap_id"), r)) for r in rules])
+            return gp.validate_config(cfg)
+        F, R = 1, 2
+        self.assertEqual(verdict((F, 0x11, 4, 8, 0x24A, 0), (F, 0x12, 4, 1, 0x24A, 0x64A)), "OK")
+        self.assertEqual(verdict((F, 0x11, 4, 8, 0x24A, 0), (F, 0x12, 4, 1, 0x24A, 0)), "FWD_OUT_COLLISION")
+        self.assertEqual(verdict((F, 0x11, 4, 8, 0x24A, 0), (F, 0x11, 4, 0, 0x24A, 0x64A)), "FWD_CONFLICT")
+        self.assertEqual(verdict((R, 4, 0x11, 8, 0x100, 0x700), (R, 4, 0x12, 8, 0x700, 0)), "REV_MULTI_EXIT")
+        self.assertEqual(verdict((F, 0x11, 4, 8, 0x24A, 0), (R, 4, 0x11, 8, 0x24A, 0)), "LOOP")
+        self.assertEqual(verdict((F, 0x11, 4, 8, 0x24A, 0), (R, 4, 0x11, 8, 0x24A, 0x64A)), "OK")
+        self.assertEqual(verdict((F, 0x11, 4, 8, 0x24A, 0x800)), "REMAP_ID")
+        self.assertEqual(verdict((F, 0x11, 1, 8, 0x24A, 0)), "RULE_BUS")  # forward never targets a car port
+        self.assertEqual(gp.validate_config(dict(base, expected_port_map=[4, 0, 0])), "PORT_MAP")
+
+    def test_expected_port_map_forms(self):
+        doc = base_config_json()
+        doc["expected_port_map"] = ["CAN3", "NONE", "CAN1"]
+        self.assertEqual(gp.config_from_json(doc)["expected_port_map"], [3, 0, 1])
+        doc["expected_port_map"] = {"LOGICAL_BUS_2": "CAN2"}
+        self.assertEqual(gp.config_from_json(doc)["expected_port_map"], [0, 2, 0])
 
 
 class NativeCSuite(unittest.TestCase):
@@ -370,6 +560,14 @@ class NativeCSuite(unittest.TestCase):
         r = subprocess.run([str(exe)], capture_output=True, text=True, timeout=120)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn(" 0 failures", r.stdout)
+        # the JSON vehicle config, encoded by the Python host tool, parses + identifies in C as well
+        img = gp.encode_config(gp.config_from_json(json.loads(HW4.read_text())))
+        path = GW / "build/hw4_modely_2024_config.bin"
+        path.write_bytes(img)
+        r = subprocess.run([str(exe), str(path)], capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn(f"real config: OK rules=35 forward=35 remapped=5 fps=24 hash=0x{gp.decode_config(img)['hash']:08X}",
+                      r.stdout)
 
 
 if __name__ == "__main__":

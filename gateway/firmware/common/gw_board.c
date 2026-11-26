@@ -65,6 +65,37 @@ void GwBoard_Init(void)
   TIM2->ARR = 0xFFFFFFFFUL;
   TIM2->EGR = TIM_EGR_UG;
   TIM2->CR1 = TIM_CR1_CEN;
+
+  /* LED1 = PA3, LED2 = PC5 (SANPO_USB_OTA/Core/Inc/main.h), push-pull, start off. */
+  GPIO_InitTypeDef gpio = {0};
+  __HAL_RCC_GPIOA_CLK_ENABLE();
+  __HAL_RCC_GPIOC_CLK_ENABLE();
+  GPIOA->BRR = GPIO_PIN_3;
+  GPIOC->BRR = GPIO_PIN_5;
+  gpio.Mode = GPIO_MODE_OUTPUT_PP;
+  gpio.Pull = GPIO_NOPULL;
+  gpio.Speed = GPIO_SPEED_FREQ_LOW;
+  gpio.Pin = GPIO_PIN_3;
+  HAL_GPIO_Init(GPIOA, &gpio);
+  gpio.Pin = GPIO_PIN_5;
+  HAL_GPIO_Init(GPIOC, &gpio);
+}
+
+static uint32_t s_activity_ms;
+
+void GwBoard_LedActivity(uint32_t now_ms)
+{
+  if ((uint32_t)(now_ms - s_activity_ms) >= 200U) s_activity_ms = now_ms; /* visible pulses, not a blur */
+}
+
+void GwBoard_LedService(uint32_t now_ms, uint8_t peer_seen, uint8_t mode, uint8_t fault)
+{
+  uint32_t period = mode == GW_MODE_FORWARD_ACTIVE ? 500U : 2000U;
+  uint8_t led1 = (uint8_t)((now_ms % period) < period / 2U);
+  if ((uint32_t)(now_ms - s_activity_ms) < 30U) led1 ^= 1U;
+  uint8_t led2 = fault ? (uint8_t)((now_ms / 100U) & 1U) : (peer_seen ? 1U : (uint8_t)((now_ms / 500U) & 1U));
+  GPIOA->BSRR = led1 ? GPIO_PIN_3 : (uint32_t)GPIO_PIN_3 << 16;
+  GPIOC->BSRR = led2 ? GPIO_PIN_5 : (uint32_t)GPIO_PIN_5 << 16;
 }
 
 uint32_t GwBoard_Micros(void) { return TIM2->CNT; }

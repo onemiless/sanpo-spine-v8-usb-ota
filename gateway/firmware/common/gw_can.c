@@ -16,7 +16,7 @@ int GwCan_Init(gw_can_t *c, FDCAN_GlobalTypeDef *instance, uint8_t port, uint8_t
   c->h.Init.ClockDivider = FDCAN_CLOCK_DIV1;
   c->h.Init.FrameFormat = FDCAN_FRAME_CLASSIC;
   c->h.Init.Mode = monitoring ? FDCAN_MODE_BUS_MONITORING : FDCAN_MODE_NORMAL;
-  c->h.Init.AutoRetransmission = DISABLE;
+  c->h.Init.AutoRetransmission = monitoring ? DISABLE : ENABLE; /* C3 point-to-point */
   c->h.Init.TransmitPause = DISABLE;
   c->h.Init.ProtocolException = DISABLE;
   c->h.Init.NominalPrescaler = 6;     /* 60 MHz / (6 * (1 + 15 + 4)) = 500 kbit/s */
@@ -39,20 +39,67 @@ int GwCan_Init(gw_can_t *c, FDCAN_GlobalTypeDef *instance, uint8_t port, uint8_t
   return HAL_FDCAN_Start(&c->h) == HAL_OK ? 0 : -1;
 }
 
+static int tx_possible(const gw_can_t *c, uint8_t mode)
+{
+  return c->port == GW_PORT_C3 && !c->monitoring && !c->bus_off && GwTxGate_Allowed(GW_PHASE, mode, c->port);
+}
+
 int GwCan_Transmit(gw_can_t *c, const gw_can_frame_t *f, uint8_t mode)
 {
-  (void)f;
-  if (!GwTxGate_Allowed(GW_PHASE, mode, c->port) || c->monitoring) return -1;
-  return -1; /* Phase 1 contains no TX path at all. */
+  if (!tx_possible(c, mode) || f->dlc == 0U || f->dlc > 8U || (f->flags & (GW_FRAME_FLAG_EXT | GW_FRAME_FLAG_RTR)))
+    return -1;
+#if GW_MCU_ROLE == 1
+  FDCAN_TxHeaderTypeDef hdr = {0};
+  hdr.Identifier = f->id & 0x7FFU;
+  hdr.IdType = FDCAN_STANDARD_ID;
+  hdr.TxFrameType = FDCAN_DATA_FRAME;
+  hdr.DataLength = f->dlc; /* classic CAN: DLC 1..8 == byte count */
+  hdr.ErrorStateIndicator = FDCAN_ESI_ACTIVE;
+  hdr.BitRateSwitch = FDCAN_BRS_OFF;
+  hdr.FDFormat = FDCAN_CLASSIC_CAN;
+  hdr.TxEventFifoControl = FDCAN_NO_TX_EVENTS;
+  if (HAL_FDCAN_AddMessageToTxFifoQ(&c->h, &hdr, (uint8_t *)f->data) != HAL_OK) return -1;
+  c->tx++;
+  return 0;
+#else
+  return -1; /* MCU2 owns car ports only: no TX path is compiled in. */
+#endif
+}
+
+uint32_t GwCan_TxFree(gw_can_t *c)
+{
+#if GW_MCU_ROLE == 1
+  if (c->port == GW_PORT_C3 && !c->monitoring && !c->bus_off) return HAL_FDCAN_GetTxFifoFreeLevel(&c->h);
+#else
+  (void)c;
+#endif
+  return 0U;
+}
+
+uint32_t GwCan_TxPending(const gw_can_t *c)
+{
+  return c->monitoring ? 0U : (c->h.Instance->TXBRP & 0x7U);
+}
+
+uint32_t GwCan_TxAbort(gw_can_t *c)
+{
+  if (c->monitoring) return 0U;
+  uint32_t pending = c->h.Instance->TXBRP & 0x7U;
+  if (pending) (void)HAL_FDCAN_AbortTxRequest(&c->h, pending);
+  return (pending & 1U) + ((pending >> 1) & 1U) + ((pending >> 2) & 1U);
 }
 
 void GwCan_Service(gw_can_t *c, uint32_t now_ms)
 {
-  if (c->bus_off && !c->bus_off_ms) c->bus_off_ms = now_ms ? now_ms : 1U;
-  if (c->bus_off && !c->monitoring && (uint32_t)(now_ms - c->bus_off_ms) >= 100U)
+  if (c->bus_off && !c->bus_off_armed)
+  {
+    c->bus_off_ms = now_ms;
+    c->bus_off_armed = 1U;
+  }
+  if (c->bus_off && c->bus_off_armed && (uint32_t)(now_ms - c->bus_off_ms) >= 100U)
   {
     CLEAR_BIT(c->h.Instance->CCCR, FDCAN_CCCR_INIT); /* request bus-off recovery (128 x 11 recessive bits) */
-    c->bus_off_ms = 0U;
+    c->bus_off_armed = 0U;
     c->bus_off = 0U;
   }
 }

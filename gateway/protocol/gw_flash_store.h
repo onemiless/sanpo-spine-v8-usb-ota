@@ -1,4 +1,4 @@
-/* Flash partition guard + Config v3 A/B dual-slot persistence with pluggable Flash ops. */
+/* Flash partition guard + Config v4 A/B dual-slot persistence with pluggable Flash ops. */
 #ifndef GW_FLASH_STORE_H
 #define GW_FLASH_STORE_H
 

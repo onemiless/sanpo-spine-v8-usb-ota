@@ -9,7 +9,7 @@
 #define OFF_CRC   (OFF_FPS + GW_CFG_MAX_FPS * 4U)
 
 #if OFF_CRC + 4U != GW_CFG_IMAGE_SIZE
-#error "Config v3 layout size mismatch"
+#error "Config v4 layout size mismatch"
 #endif
 
 int GwConfig_Validate(const gw_config_t *cfg)
@@ -22,24 +22,34 @@ int GwConfig_Validate(const gw_config_t *cfg)
     const gw_rule_t *r = &cfg->rules[i];
     if (r->dir == GW_RULE_FORWARD)
     {
-      if (!GW_IS_LOGICAL_BUS(r->src) || r->dst != GW_PORT_CAN1) return GW_CFG_E_RULE_BUS;
+      if (!GW_IS_LOGICAL_BUS(r->src) || r->dst != GW_PORT_C3) return GW_CFG_E_RULE_BUS;
       if (r->dlc > 8U) return GW_CFG_E_RULE_DLC;
     }
     else if (r->dir == GW_RULE_REVERSE)
     {
-      if (r->src != GW_PORT_CAN1 || !GW_IS_LOGICAL_BUS(r->dst)) return GW_CFG_E_RULE_BUS;
+      if (r->src != GW_PORT_C3 || !GW_IS_LOGICAL_BUS(r->dst)) return GW_CFG_E_RULE_BUS;
       if (r->dlc < 1U || r->dlc > 8U) return GW_CFG_E_RULE_DLC;
     }
     else return GW_CFG_E_RULE_DIR;
     if (r->can_id > 0x7FFU) return GW_CFG_E_RULE_ID;
+    if (r->remap_id > 0x7FFU) return GW_CFG_E_REMAP_ID;
 
     for (unsigned j = 0; j < i; j++)
     {
       const gw_rule_t *o = &cfg->rules[j];
-      if (o->can_id != r->can_id) continue;
-      if (o->dir == GW_RULE_FORWARD && r->dir == GW_RULE_FORWARD) return GW_CFG_E_FWD_CONFLICT;
-      if (o->dir == GW_RULE_REVERSE && r->dir == GW_RULE_REVERSE) return GW_CFG_E_REV_MULTI_EXIT;
-      return GW_CFG_E_LOOP; /* same ID forwarded to CAN1 and reversed from CAN1 */
+      uint16_t c3 = GwRule_C3Id(r), oc3 = GwRule_C3Id(o);
+      if (r->dir == GW_RULE_FORWARD && o->dir == GW_RULE_FORWARD)
+      {
+        /* Same car frame may only feed two rules when they can never both match it. */
+        if (o->src == r->src && o->can_id == r->can_id && (o->dlc == 0U || r->dlc == 0U || o->dlc == r->dlc))
+          return GW_CFG_E_FWD_CONFLICT;
+        if (oc3 == c3) return GW_CFG_E_FWD_OUT_COLLISION; /* two car frames onto one C3 ID */
+      }
+      else if (r->dir == GW_RULE_REVERSE && o->dir == GW_RULE_REVERSE)
+      {
+        if (oc3 == c3) return GW_CFG_E_REV_MULTI_EXIT; /* one C3 ID, one exit */
+      }
+      else if (oc3 == c3) return GW_CFG_E_LOOP; /* C3 ID both forwarded onto and reversed from C3 */
     }
   }
 
@@ -79,6 +89,7 @@ uint32_t GwConfig_Serialize(const gw_config_t *cfg, uint8_t out[GW_CFG_IMAGE_SIZ
     uint8_t *p = out + OFF_RULES + i * 8U;
     p[0] = cfg->rules[i].dir; p[1] = cfg->rules[i].src; p[2] = cfg->rules[i].dst; p[3] = cfg->rules[i].dlc;
     gw_put_u16(p + 4, cfg->rules[i].can_id);
+    gw_put_u16(p + 6, cfg->rules[i].remap_id);
   }
   for (unsigned i = 0; i < cfg->fp_count && i < GW_CFG_MAX_FPS; i++)
   {
@@ -115,8 +126,7 @@ int GwConfig_Parse(const uint8_t *img, size_t len, gw_config_t *cfg)
   for (unsigned i = 0; i < tmp.rule_count; i++)
   {
     const uint8_t *p = img + OFF_RULES + i * 8U;
-    if (gw_get_u16(p + 6) != 0U) return GW_CFG_E_RESERVED;
-    tmp.rules[i] = (gw_rule_t){p[0], p[1], p[2], p[3], gw_get_u16(p + 4)};
+    tmp.rules[i] = (gw_rule_t){p[0], p[1], p[2], p[3], gw_get_u16(p + 4), gw_get_u16(p + 6)};
   }
   for (unsigned i = 0; i < tmp.fp_count; i++)
   {
@@ -163,7 +173,18 @@ void GwCfgSession_Abort(gw_cfg_session_t *s)
 
 uint8_t GwTxGate_Allowed(uint8_t phase, uint8_t mode, uint8_t port)
 {
-  if (phase < 2U) return 0U;              /* Phase 1: strictly 0-TX on every port */
-  if (mode != GW_MODE_ACTIVE) return 0U;  /* SAFE_UNCONFIGURED / SAFE_LISTEN never transmit */
-  return (uint8_t)(port >= GW_PORT_CAN1 && port <= GW_PORT_CAN4);
+  if (phase < 2U) return 0U;                     /* Phase 1: strictly 0-TX on every port */
+  if (mode != GW_MODE_FORWARD_ACTIVE) return 0U; /* SAFE_UNCONFIGURED / SAFE_LISTEN never transmit */
+  if (GW_IS_CAR_PORT(port)) return 0U;           /* Phase 2: car side strictly 0-TX (no reverse TX) */
+  return (uint8_t)(port == GW_PORT_C3);
+}
+
+void GwConfig_BuildIdFilter(const gw_config_t *cfg, uint8_t bitmap[GW_ID_FILTER_BYTES])
+{
+  memset(bitmap, 0, GW_ID_FILTER_BYTES);
+  for (unsigned i = 0; i < cfg->fp_count && i < GW_CFG_MAX_FPS; i++)
+    bitmap[(cfg->fps[i].can_id & 0x7FFU) >> 3] |= (uint8_t)(1U << (cfg->fps[i].can_id & 7U));
+  for (unsigned i = 0; i < cfg->rule_count && i < GW_CFG_MAX_RULES; i++)
+    if (cfg->rules[i].dir == GW_RULE_FORWARD)
+      bitmap[(cfg->rules[i].can_id & 0x7FFU) >> 3] |= (uint8_t)(1U << (cfg->rules[i].can_id & 7U));
 }

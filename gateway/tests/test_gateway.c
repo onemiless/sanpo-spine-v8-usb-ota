@@ -1,12 +1,16 @@
 /* Native unit + dual-MCU simulation tests for gateway/protocol.
  * gcc -std=gnu11 -Wall -Wextra -Werror -fsanitize=address,undefined -Igateway/protocol
  *     gateway/tests/test_gateway.c gateway/protocol/gw_*.c -o gateway/build/test_gateway */
+#include "gw_blackbox.h"
 #include "gw_config.h"
 #include "gw_crc.h"
+#include "gw_fault_store.h"
 #include "gw_flash_store.h"
 #include "gw_line_id.h"
 #include "gw_ring.h"
+#include "gw_router.h"
 #include "gw_spi_proto.h"
+#include "gw_telemetry.h"
 #include "gw_types.h"
 #include "gw_usb_proto.h"
 
@@ -94,9 +98,9 @@ static gw_config_t base_config(void)
   c.fps[1] = (gw_fingerprint_t){GW_LOGICAL_BUS_2, 8, 0x202};
   c.fps[2] = (gw_fingerprint_t){GW_LOGICAL_BUS_3, 4, 0x303};
   c.rule_count = 3;
-  c.rules[0] = (gw_rule_t){GW_RULE_FORWARD, GW_LOGICAL_BUS_1, GW_PORT_CAN1, 0, 0x120};
-  c.rules[1] = (gw_rule_t){GW_RULE_FORWARD, GW_LOGICAL_BUS_2, GW_PORT_CAN1, 8, 0x121};
-  c.rules[2] = (gw_rule_t){GW_RULE_REVERSE, GW_PORT_CAN1, GW_LOGICAL_BUS_3, 8, 0x500};
+  c.rules[0] = (gw_rule_t){GW_RULE_FORWARD, GW_LOGICAL_BUS_1, GW_PORT_C3, 0, 0x120, 0};
+  c.rules[1] = (gw_rule_t){GW_RULE_FORWARD, GW_LOGICAL_BUS_2, GW_PORT_C3, 8, 0x121, 0};
+  c.rules[2] = (gw_rule_t){GW_RULE_REVERSE, GW_PORT_C3, GW_LOGICAL_BUS_3, 8, 0x500, 0};
   return c;
 }
 
@@ -110,7 +114,7 @@ static void test_config(void)
   CHECK_EQ(GwConfig_Serialize(&c, img2), h1);
   CHECK(memcmp(img, img2, sizeof(img)) == 0);
   CHECK_EQ(GwConfig_ImageHash(img), h1);
-  CHECK_EQ(h1, 0x6ADE1448UL); /* golden value shared with test_host_tools.py (Python encoder) */
+  CHECK_EQ(h1, 0x43EB6368UL); /* golden value shared with test_host_tools.py (Python encoder) */
   CHECK_EQ(GwConfig_Parse(img, sizeof(img), &parsed), GW_CFG_OK);
   CHECK(parsed.rule_count == 3 && parsed.fp_count == 3 && parsed.rules[2].can_id == 0x500 && parsed.revision == 7);
   c.revision = 8;
@@ -128,10 +132,12 @@ static void test_config(void)
 
   /* static validator */
 #define REJECT(code, ...) do { gw_config_t x = base_config(); __VA_ARGS__; CHECK_EQ(GwConfig_Validate(&x), code); } while (0)
-  REJECT(GW_CFG_E_FWD_CONFLICT, x.rules[3] = (gw_rule_t){GW_RULE_FORWARD, GW_LOGICAL_BUS_3, GW_PORT_CAN1, 0, 0x120}; x.rule_count = 4);
-  REJECT(GW_CFG_E_FWD_CONFLICT, x.rules[3] = (gw_rule_t){GW_RULE_FORWARD, GW_LOGICAL_BUS_1, GW_PORT_CAN1, 8, 0x120}; x.rule_count = 4);
-  REJECT(GW_CFG_E_REV_MULTI_EXIT, x.rules[3] = (gw_rule_t){GW_RULE_REVERSE, GW_PORT_CAN1, GW_LOGICAL_BUS_1, 8, 0x500}; x.rule_count = 4);
-  REJECT(GW_CFG_E_LOOP, x.rules[3] = (gw_rule_t){GW_RULE_REVERSE, GW_PORT_CAN1, GW_LOGICAL_BUS_1, 8, 0x120}; x.rule_count = 4);
+  REJECT(GW_CFG_E_FWD_OUT_COLLISION, x.rules[3] = (gw_rule_t){GW_RULE_FORWARD, GW_LOGICAL_BUS_3, GW_PORT_C3, 0, 0x120, 0}; x.rule_count = 4);
+  REJECT(GW_CFG_E_FWD_CONFLICT, x.rules[3] = (gw_rule_t){GW_RULE_FORWARD, GW_LOGICAL_BUS_1, GW_PORT_C3, 8, 0x120, 0x620}; x.rule_count = 4);
+  REJECT(GW_CFG_E_REV_MULTI_EXIT, x.rules[3] = (gw_rule_t){GW_RULE_REVERSE, GW_PORT_C3, GW_LOGICAL_BUS_1, 8, 0x500, 0}; x.rule_count = 4);
+  REJECT(GW_CFG_E_LOOP, x.rules[3] = (gw_rule_t){GW_RULE_REVERSE, GW_PORT_C3, GW_LOGICAL_BUS_1, 8, 0x120, 0}; x.rule_count = 4);
+  REJECT(GW_CFG_E_RULE_BUS, x.rules[0].dst = GW_PORT_CAN1); /* forward only ever targets CAN4 (C3) */
+  REJECT(GW_CFG_E_RULE_BUS, x.rules[2].src = GW_PORT_CAN3);
   REJECT(GW_CFG_E_RULE_DLC, x.rules[2].dlc = 0);
   REJECT(GW_CFG_E_RULE_DLC, x.rules[2].dlc = 9);
   REJECT(GW_CFG_E_RULE_DLC, x.rules[0].dlc = 9);
@@ -145,8 +151,10 @@ static void test_config(void)
   REJECT(GW_CFG_E_FP_BUS, x.fps[0].logical_bus = GW_PORT_CAN2);
   REJECT(GW_CFG_E_FP_CONFLICT, x.fps[1].can_id = 0x101);
   REJECT(GW_CFG_E_FP_ID, x.fps[0].can_id = 0x1000);
-  REJECT(GW_CFG_E_PORT_MAP, x.expected_port_map[0] = GW_PORT_CAN1);
+  REJECT(GW_CFG_E_PORT_MAP, x.expected_port_map[0] = GW_PORT_CAN4); /* C3 is never a car port */
+  REJECT(GW_CFG_E_PORT_MAP, x.expected_port_map[0] = 0x05);
   REJECT(GW_CFG_E_PORT_MAP, (x.expected_port_map[0] = GW_PORT_CAN2, x.expected_port_map[1] = GW_PORT_CAN2));
+  REJECT(GW_CFG_OK, (x.expected_port_map[0] = GW_PORT_CAN3, x.expected_port_map[1] = GW_PORT_CAN1));
   REJECT(GW_CFG_E_RESERVED, x.flags = 1);
 
   /* staged session */
@@ -163,11 +171,13 @@ static void test_config(void)
   CHECK_EQ(GwCfgSession_Commit(&s, &parsed), GW_CFG_OK);
   CHECK_EQ(GwCfgSession_Commit(&s, &parsed), GW_CFG_E_LEN); /* session consumed */
 
-  /* Phase 1 TX gate: no port, no mode */
+  /* TX gate: Phase 1 nothing; Phase 2 only CAN4 (C3) and only in FORWARD_ACTIVE; car ports never */
   for (uint8_t mode = 0; mode < 4; mode++)
     for (uint8_t port = 0; port <= 5; port++) CHECK_EQ(GwTxGate_Allowed(1, mode, port), 0);
-  CHECK_EQ(GwTxGate_Allowed(2, GW_MODE_SAFE_LISTEN, GW_PORT_CAN2), 0);
-  CHECK_EQ(GwTxGate_Allowed(2, GW_MODE_SAFE_UNCONFIGURED, GW_PORT_CAN1), 0);
+  for (uint8_t phase = 2; phase <= 3; phase++)
+    for (uint8_t mode = 0; mode < 4; mode++)
+      for (uint8_t port = 0; port <= 5; port++)
+        CHECK_EQ(GwTxGate_Allowed(phase, mode, port), mode == GW_MODE_FORWARD_ACTIVE && port == GW_PORT_C3);
 }
 
 /* ------------------------------------------------------------------ line id */
@@ -189,63 +199,67 @@ static void test_line_id(void)
   for (unsigned p = 0; p < 6; p++)
   {
     GwLineId_Init(&li, &c, 1000);
-    for (unsigned port = 0; port < 3; port++) feed_fp(&li, (uint8_t)(GW_PORT_CAN2 + port), &c.fps[perms[p][port]], 3);
+    for (unsigned port = 0; port < 3; port++) feed_fp(&li, (uint8_t)(GW_PORT_CAN1 + port), &c.fps[perms[p][port]], 3);
     CHECK_EQ(GwLineId_Tick(&li, 1000 + 1999), GW_LINE_PENDING);
     CHECK_EQ(GwLineId_Tick(&li, 1000 + 2007), GW_LINE_IDENTIFIED); /* skipped exact 2000 ms tick */
-    for (unsigned port = 0; port < 3; port++) CHECK_EQ(li.port_of_bus[perms[p][port]], GW_PORT_CAN2 + port);
+    for (unsigned port = 0; port < 3; port++)
+    {
+      CHECK_EQ(li.port_of_bus[perms[p][port]], GW_PORT_CAN1 + port);
+      CHECK_EQ(li.bus_of_port[port], GW_LOGICAL_BUS_1 + perms[p][port]);
+    }
   }
 
   /* 32-bit millisecond wrap-around */
   GwLineId_Init(&li, &c, 0xFFFFFF00UL);
-  for (unsigned port = 0; port < 3; port++) feed_fp(&li, (uint8_t)(GW_PORT_CAN2 + port), &c.fps[port], 1);
+  for (unsigned port = 0; port < 3; port++) feed_fp(&li, (uint8_t)(GW_PORT_CAN1 + port), &c.fps[port], 1);
   CHECK_EQ(GwLineId_Tick(&li, 0x00000500UL), GW_LINE_PENDING);  /* 1536 ms */
   CHECK_EQ(GwLineId_Tick(&li, 0x00000800UL), GW_LINE_IDENTIFIED); /* 2304 ms */
 
-  /* ext / rtr / dlc 0 / dlc > 8 / wrong dlc / CAN1 never count */
+  /* ext / rtr / dlc 0 / dlc > 8 / wrong dlc / CAN4 (C3) never count */
   GwLineId_Init(&li, &c, 0);
-  gw_can_frame_t f = mkframe(GW_PORT_CAN2, 0x101, 8, GW_FRAME_FLAG_EXT, 0); GwLineId_Observe(&li, &f);
-  f = mkframe(GW_PORT_CAN2, 0x101, 8, GW_FRAME_FLAG_RTR, 0); GwLineId_Observe(&li, &f);
-  f = mkframe(GW_PORT_CAN2, 0x101, 0, 0, 0); GwLineId_Observe(&li, &f);
-  f = mkframe(GW_PORT_CAN2, 0x101, 9, 0, 0); GwLineId_Observe(&li, &f);
-  f = mkframe(GW_PORT_CAN2, 0x101, 7, 0, 0); GwLineId_Observe(&li, &f);
-  f = mkframe(GW_PORT_CAN1, 0x101, 8, 0, 0); GwLineId_Observe(&li, &f);
+  gw_can_frame_t f = mkframe(GW_PORT_CAN1, 0x101, 8, GW_FRAME_FLAG_EXT, 0); GwLineId_Observe(&li, &f);
+  f = mkframe(GW_PORT_CAN1, 0x101, 8, GW_FRAME_FLAG_RTR, 0); GwLineId_Observe(&li, &f);
+  f = mkframe(GW_PORT_CAN1, 0x101, 0, 0, 0); GwLineId_Observe(&li, &f);
+  f = mkframe(GW_PORT_CAN1, 0x101, 9, 0, 0); GwLineId_Observe(&li, &f);
+  f = mkframe(GW_PORT_CAN1, 0x101, 7, 0, 0); GwLineId_Observe(&li, &f);
+  f = mkframe(GW_PORT_C3, 0x101, 8, 0, 0); GwLineId_Observe(&li, &f);
   CHECK_EQ(li.ignored, 5);
-  feed_fp(&li, GW_PORT_CAN3, &c.fps[1], 1);
-  feed_fp(&li, GW_PORT_CAN4, &c.fps[2], 1);
+  feed_fp(&li, GW_PORT_CAN2, &c.fps[1], 1);
+  feed_fp(&li, GW_PORT_CAN3, &c.fps[2], 1);
   CHECK_EQ(GwLineId_Tick(&li, 2500), GW_LINE_INCOMPLETE);
 
   /* cross-bus hit on one port -> AMBIGUOUS */
   GwLineId_Init(&li, &c, 0);
-  feed_fp(&li, GW_PORT_CAN2, &c.fps[0], 10);
+  feed_fp(&li, GW_PORT_CAN1, &c.fps[0], 10);
+  feed_fp(&li, GW_PORT_CAN1, &c.fps[1], 1);
   feed_fp(&li, GW_PORT_CAN2, &c.fps[1], 1);
-  feed_fp(&li, GW_PORT_CAN3, &c.fps[1], 1);
-  feed_fp(&li, GW_PORT_CAN4, &c.fps[2], 1);
+  feed_fp(&li, GW_PORT_CAN3, &c.fps[2], 1);
   CHECK_EQ(GwLineId_Tick(&li, 2000), GW_LINE_AMBIGUOUS);
   CHECK_EQ(li.port_of_bus[0], 0);
 
   /* two ports claim the same logical bus -> AMBIGUOUS (no bijection) */
   GwLineId_Init(&li, &c, 0);
+  feed_fp(&li, GW_PORT_CAN1, &c.fps[0], 1);
   feed_fp(&li, GW_PORT_CAN2, &c.fps[0], 1);
-  feed_fp(&li, GW_PORT_CAN3, &c.fps[0], 1);
-  feed_fp(&li, GW_PORT_CAN4, &c.fps[2], 1);
+  feed_fp(&li, GW_PORT_CAN3, &c.fps[2], 1);
   CHECK_EQ(GwLineId_Tick(&li, 5000), GW_LINE_AMBIGUOUS);
   /* latched: further frames and ticks do not change the fail-closed result */
-  feed_fp(&li, GW_PORT_CAN3, &c.fps[1], 5);
+  feed_fp(&li, GW_PORT_CAN2, &c.fps[1], 5);
   CHECK_EQ(GwLineId_Tick(&li, 9000), GW_LINE_AMBIGUOUS);
 
   /* expected_port_map mismatch */
   c.expected_port_map[0] = GW_PORT_CAN3;
   GwLineId_Init(&li, &c, 0);
-  for (unsigned port = 0; port < 3; port++) feed_fp(&li, (uint8_t)(GW_PORT_CAN2 + port), &c.fps[port], 1);
+  for (unsigned port = 0; port < 3; port++) feed_fp(&li, (uint8_t)(GW_PORT_CAN1 + port), &c.fps[port], 1);
   CHECK_EQ(GwLineId_Tick(&li, 2000), GW_LINE_MISMATCH);
-  c.expected_port_map[0] = GW_PORT_CAN2;
+  c.expected_port_map[0] = GW_PORT_CAN1;
   GwLineId_Init(&li, &c, 0);
-  for (unsigned port = 0; port < 3; port++) feed_fp(&li, (uint8_t)(GW_PORT_CAN2 + port), &c.fps[port], 1);
+  for (unsigned port = 0; port < 3; port++) feed_fp(&li, (uint8_t)(GW_PORT_CAN1 + port), &c.fps[port], 1);
   CHECK_EQ(GwLineId_Tick(&li, 2000), GW_LINE_IDENTIFIED);
 
   /* empty (default) table never identifies */
   GwLineId_Init(&li, NULL, 0);
-  feed_fp(&li, GW_PORT_CAN2, &c.fps[0], 1);
+  feed_fp(&li, GW_PORT_CAN1, &c.fps[0], 1);
   CHECK_EQ(GwLineId_Tick(&li, 100000), GW_LINE_UNCONFIGURED);
 }
 
@@ -298,7 +312,7 @@ static void test_spi(void)
   h.count = 13; GwSpi_Encode(buf, &h, NULL, 0);
   CHECK_EQ(GwSpi_Decode(buf, &d), GW_SPI_E_FORMAT);
 
-  /* 2 s at 4,500 fps (CAN3 + CAN4), 1 kHz transfers, ~1% corrupted transfers in both directions,
+  /* 2 s at 4,500 fps (CAN1 + CAN2), 1 kHz transfers, ~1% corrupted transfers in both directions,
    * plus MCU1 consumer stalls (ring back-pressure). Expect: every frame delivered once, in order. */
   sim_init(&sim);
   uint32_t produced = 0, consumed = 0, transfers = 0, order_errors = 0;
@@ -307,8 +321,8 @@ static void test_spi(void)
   {
     for (uint32_t k = 0; k < 4U + (ms % 2U); k++) /* 4.5 frames/ms */
     {
-      uint8_t port = (uint8_t)(GW_PORT_CAN3 + (produced & 1U));
-      gw_can_frame_t f = mkframe(port, next_id[port - GW_PORT_CAN3]++ & 0x7FF, 8, 0, ms * 1000U);
+      uint8_t port = (uint8_t)(GW_PORT_CAN1 + (produced & 1U));
+      gw_can_frame_t f = mkframe(port, next_id[port - GW_PORT_CAN1]++ & 0x7FF, 8, 0, ms * 1000U);
       f.data[0] = (uint8_t)produced; f.data[1] = (uint8_t)(produced >> 8); f.data[2] = (uint8_t)(produced >> 16);
       CHECK_EQ(GwRing_Push(&sim.mcu2_tx, &f), 0);
       produced++;
@@ -409,10 +423,416 @@ static void test_spi(void)
   CHECK(GwSpiMaster_CfgSynced(&sim.master) && sim.slave.mirror_hash == hash101 && sim.slave.mirror.revision == 101);
 }
 
+
+/* ------------------------------------------------------------------ Phase 2: Config v4 remap_id */
+#define FWD(bus, dlc, id, remap) ((gw_rule_t){GW_RULE_FORWARD, (bus), GW_PORT_C3, (dlc), (id), (remap)})
+#define REV(bus, dlc, id, remap) ((gw_rule_t){GW_RULE_REVERSE, GW_PORT_C3, (bus), (dlc), (id), (remap)})
+
+static gw_config_t rules_config(const gw_rule_t *rules, unsigned n)
+{
+  gw_config_t c = base_config();
+  c.rule_count = (uint8_t)n;
+  memset(c.rules, 0, sizeof(c.rules));
+  memcpy(c.rules, rules, n * sizeof(*rules));
+  return c;
+}
+
+static void test_config_v4_remap(void)
+{
+  static uint8_t img[GW_CFG_IMAGE_SIZE];
+  static gw_config_t parsed;
+  /* Real cross-bus collision on the car: same ID, different bus and DLC, remapped apart on C3. */
+  const gw_rule_t ok[] = {FWD(GW_LOGICAL_BUS_1, 8, 0x24A, 0), FWD(GW_LOGICAL_BUS_2, 1, 0x24A, 0x64A),
+                          FWD(GW_LOGICAL_BUS_1, 8, 0x399, 0), FWD(GW_LOGICAL_BUS_2, 3, 0x399, 0x699)};
+  gw_config_t c = rules_config(ok, 4);
+  CHECK_EQ(GwConfig_Validate(&c), GW_CFG_OK);
+  GwConfig_Serialize(&c, img);
+  CHECK_EQ(gw_get_u16(img + 20 + 8 + 6), 0x64A); /* remap_id lives in rule bytes 6..7 */
+  CHECK_EQ(GwConfig_Parse(img, sizeof(img), &parsed), GW_CFG_OK);
+  CHECK(parsed.rules[1].remap_id == 0x64A && parsed.rules[3].remap_id == 0x699 && parsed.rules[0].remap_id == 0);
+  CHECK_EQ(gw_get_u32(img), GW_CFG_MAGIC);
+  CHECK_EQ(gw_get_u16(img + 4), 4);
+
+  /* same bus + same car ID: only with distinct exact DLCs (and distinct C3 IDs) */
+  const gw_rule_t dlc_split[] = {FWD(GW_LOGICAL_BUS_1, 8, 0x200, 0), FWD(GW_LOGICAL_BUS_1, 3, 0x200, 0x600)};
+  c = rules_config(dlc_split, 2);
+  CHECK_EQ(GwConfig_Validate(&c), GW_CFG_OK);
+  c.rules[1].dlc = 8;
+  CHECK_EQ(GwConfig_Validate(&c), GW_CFG_E_FWD_CONFLICT);
+  c.rules[1].dlc = 0;
+  CHECK_EQ(GwConfig_Validate(&c), GW_CFG_E_FWD_CONFLICT);
+  c.rules[1].dlc = 3;
+  c.rules[1].remap_id = 0;
+  CHECK_EQ(GwConfig_Validate(&c), GW_CFG_E_FWD_OUT_COLLISION);
+
+  /* cross-bus same car ID without a remap collides on C3 */
+  const gw_rule_t collide[] = {FWD(GW_LOGICAL_BUS_1, 8, 0x24A, 0), FWD(GW_LOGICAL_BUS_2, 1, 0x24A, 0)};
+  c = rules_config(collide, 2);
+  CHECK_EQ(GwConfig_Validate(&c), GW_CFG_E_FWD_OUT_COLLISION);
+  /* remap onto another rule's car ID also collides */
+  const gw_rule_t collide2[] = {FWD(GW_LOGICAL_BUS_1, 8, 0x24A, 0), FWD(GW_LOGICAL_BUS_3, 5, 0x32B, 0x24A)};
+  c = rules_config(collide2, 2);
+  CHECK_EQ(GwConfig_Validate(&c), GW_CFG_E_FWD_OUT_COLLISION);
+  c.rules[1].remap_id = 0x800;
+  CHECK_EQ(GwConfig_Validate(&c), GW_CFG_E_REMAP_ID);
+
+  /* reverse: one C3 ID, one exit (plain and remapped) */
+  const gw_rule_t rev_multi[] = {REV(GW_LOGICAL_BUS_1, 8, 0x100, 0x700), REV(GW_LOGICAL_BUS_2, 8, 0x700, 0)};
+  c = rules_config(rev_multi, 2);
+  CHECK_EQ(GwConfig_Validate(&c), GW_CFG_E_REV_MULTI_EXIT);
+  const gw_rule_t rev_ok[] = {REV(GW_LOGICAL_BUS_1, 8, 0x100, 0x700), REV(GW_LOGICAL_BUS_2, 8, 0x100, 0x701)};
+  c = rules_config(rev_ok, 2);
+  CHECK_EQ(GwConfig_Validate(&c), GW_CFG_OK);
+
+  /* echo loop: a C3 ID both forwarded onto C3 and reversed from C3 */
+  const gw_rule_t loop1[] = {FWD(GW_LOGICAL_BUS_1, 8, 0x24A, 0), REV(GW_LOGICAL_BUS_1, 8, 0x24A, 0)};
+  c = rules_config(loop1, 2);
+  CHECK_EQ(GwConfig_Validate(&c), GW_CFG_E_LOOP);
+  const gw_rule_t loop2[] = {FWD(GW_LOGICAL_BUS_2, 1, 0x24A, 0x64A), REV(GW_LOGICAL_BUS_1, 8, 0x24A, 0x64A)};
+  c = rules_config(loop2, 2);
+  CHECK_EQ(GwConfig_Validate(&c), GW_CFG_E_LOOP);
+  const gw_rule_t loop3[] = {REV(GW_LOGICAL_BUS_1, 8, 0x100, 0x555), FWD(GW_LOGICAL_BUS_3, 8, 0x555, 0)};
+  c = rules_config(loop3, 2);
+  CHECK_EQ(GwConfig_Validate(&c), GW_CFG_E_LOOP); /* order independent */
+  /* forward car 0x24A as C3 0x24A + reverse C3 0x64A -> car 0x24A: distinct C3 IDs, allowed */
+  const gw_rule_t no_loop[] = {FWD(GW_LOGICAL_BUS_1, 8, 0x24A, 0), REV(GW_LOGICAL_BUS_1, 8, 0x24A, 0x64A)};
+  c = rules_config(no_loop, 2);
+  CHECK_EQ(GwConfig_Validate(&c), GW_CFG_OK);
+
+  /* ID filter: fingerprints + forward car IDs only (not reverse, not ext, not remap targets) */
+  static uint8_t bm[GW_ID_FILTER_BYTES];
+  const gw_rule_t mix[] = {FWD(GW_LOGICAL_BUS_2, 1, 0x24A, 0x64A), REV(GW_LOGICAL_BUS_1, 8, 0x111, 0x711)};
+  c = rules_config(mix, 2);
+  GwConfig_BuildIdFilter(&c, bm);
+  gw_can_frame_t f = mkframe(GW_PORT_CAN1, 0x24A, 1, 0, 0);
+  CHECK(GwIdFilter_Has(bm, &f));
+  f.id = 0x101; CHECK(GwIdFilter_Has(bm, &f));  /* fingerprint */
+  f.id = 0x64A; CHECK(!GwIdFilter_Has(bm, &f)); /* remap target is a C3 ID */
+  f.id = 0x111; CHECK(!GwIdFilter_Has(bm, &f)); /* reverse rule */
+  f.id = 0x24A; f.flags = GW_FRAME_FLAG_EXT; CHECK(!GwIdFilter_Has(bm, &f));
+}
+
+/* Verified 2024 HW4 Model Y exclusive fingerprints (8 per logical bus), mirrored from
+ * gateway/host/hw4_modely_2024_config.json. */
+static const gw_fingerprint_t k_hw4_fps[24] = {
+  {GW_LOGICAL_BUS_1, 8, 0x3FE}, {GW_LOGICAL_BUS_1, 8, 0x28E}, {GW_LOGICAL_BUS_1, 8, 0x28F}, {GW_LOGICAL_BUS_1, 8, 0x239},
+  {GW_LOGICAL_BUS_1, 8, 0x247}, {GW_LOGICAL_BUS_1, 8, 0x258}, {GW_LOGICAL_BUS_1, 8, 0x259}, {GW_LOGICAL_BUS_1, 6, 0x2B5},
+  {GW_LOGICAL_BUS_2, 6, 0x132}, {GW_LOGICAL_BUS_2, 8, 0x243}, {GW_LOGICAL_BUS_2, 8, 0x2C1}, {GW_LOGICAL_BUS_2, 8, 0x201},
+  {GW_LOGICAL_BUS_2, 8, 0x142}, {GW_LOGICAL_BUS_2, 8, 0x22B}, {GW_LOGICAL_BUS_2, 8, 0x3A1}, {GW_LOGICAL_BUS_2, 3, 0x229},
+  {GW_LOGICAL_BUS_3, 6, 0x38E}, {GW_LOGICAL_BUS_3, 8, 0x299}, {GW_LOGICAL_BUS_3, 6, 0x38F}, {GW_LOGICAL_BUS_3, 1, 0x11B},
+  {GW_LOGICAL_BUS_3, 8, 0x30A}, {GW_LOGICAL_BUS_3, 7, 0x104}, {GW_LOGICAL_BUS_3, 8, 0x222}, {GW_LOGICAL_BUS_3, 3, 0x248},
+};
+
+static gw_config_t hw4_config(void)
+{
+  gw_config_t c;
+  memset(&c, 0, sizeof(c));
+  c.revision = 1;
+  c.fp_count = 24;
+  memcpy(c.fps, k_hw4_fps, sizeof(k_hw4_fps));
+  const gw_rule_t rules[] = {FWD(GW_LOGICAL_BUS_1, 8, 0x24A, 0), FWD(GW_LOGICAL_BUS_2, 1, 0x24A, 0x64A),
+                             FWD(GW_LOGICAL_BUS_1, 8, 0x399, 0), FWD(GW_LOGICAL_BUS_2, 3, 0x399, 0x699),
+                             FWD(GW_LOGICAL_BUS_1, 8, 0x239, 0), FWD(GW_LOGICAL_BUS_2, 3, 0x229, 0)};
+  c.rule_count = (uint8_t)(sizeof(rules) / sizeof(rules[0]));
+  memcpy(c.rules, rules, sizeof(rules));
+  return c;
+}
+
+/* Every fingerprint of each logical bus, `times` times, on its port (interleaved like real traffic). */
+static void feed_bus(gw_line_id_t *li, const gw_config_t *c, uint8_t port, uint8_t bus, int times)
+{
+  for (int t = 0; t < times; t++)
+    for (unsigned i = 0; i < c->fp_count; i++)
+      if (c->fps[i].logical_bus == bus) feed_fp(li, port, &c->fps[i], 1);
+}
+
+static int identify_all_perms(const gw_config_t *c)
+{
+  static gw_line_id_t li;
+  static const uint8_t perms[6][3] = {{0, 1, 2}, {0, 2, 1}, {1, 0, 2}, {1, 2, 0}, {2, 0, 1}, {2, 1, 0}};
+  int ok = 0;
+  for (unsigned p = 0; p < 6; p++)
+  {
+    GwLineId_Init(&li, c, 0);
+    for (unsigned port = 0; port < 3; port++)
+      feed_bus(&li, c, (uint8_t)(GW_PORT_CAN1 + port), (uint8_t)(GW_LOGICAL_BUS_1 + perms[p][port]), 2);
+    int good = GwLineId_Tick(&li, 2000) == GW_LINE_IDENTIFIED;
+    for (unsigned port = 0; port < 3; port++)
+      good &= li.port_of_bus[perms[p][port]] == GW_PORT_CAN1 + port && li.bus_of_port[port] == GW_LOGICAL_BUS_1 + perms[p][port];
+    ok += good;
+  }
+  return ok;
+}
+
+static void test_line_id_hw4(void)
+{
+  static gw_line_id_t li;
+  gw_config_t c = hw4_config();
+  CHECK_EQ(GwConfig_Validate(&c), GW_CFG_OK);
+  CHECK_EQ(identify_all_perms(&c), 6);
+
+  /* single stray frame: CAN3 saw just one frame of one Party fingerprint -> not qualified */
+  GwLineId_Init(&li, &c, 0);
+  feed_bus(&li, &c, GW_PORT_CAN1, GW_LOGICAL_BUS_1, 5);
+  feed_bus(&li, &c, GW_PORT_CAN2, GW_LOGICAL_BUS_2, 5);
+  feed_fp(&li, GW_PORT_CAN3, &c.fps[16], 1);
+  CHECK_EQ(GwLineId_Tick(&li, 2000), GW_LINE_INCOMPLETE);
+  /* three fingerprints once each: still below 2 frames per fingerprint */
+  GwLineId_Init(&li, &c, 0);
+  feed_bus(&li, &c, GW_PORT_CAN1, GW_LOGICAL_BUS_1, 5);
+  feed_bus(&li, &c, GW_PORT_CAN2, GW_LOGICAL_BUS_2, 5);
+  for (unsigned i = 16; i < 19; i++) feed_fp(&li, GW_PORT_CAN3, &c.fps[i], 1);
+  CHECK_EQ(GwLineId_Tick(&li, 2000), GW_LINE_INCOMPLETE);
+  /* two fingerprints many times: still below 3 distinct fingerprints */
+  GwLineId_Init(&li, &c, 0);
+  feed_bus(&li, &c, GW_PORT_CAN1, GW_LOGICAL_BUS_1, 5);
+  feed_bus(&li, &c, GW_PORT_CAN2, GW_LOGICAL_BUS_2, 5);
+  for (unsigned i = 16; i < 18; i++) feed_fp(&li, GW_PORT_CAN3, &c.fps[i], 50);
+  CHECK_EQ(GwLineId_Tick(&li, 2000), GW_LINE_INCOMPLETE);
+  /* exactly three fingerprints twice: qualifies */
+  GwLineId_Init(&li, &c, 0);
+  feed_bus(&li, &c, GW_PORT_CAN1, GW_LOGICAL_BUS_1, 5);
+  feed_bus(&li, &c, GW_PORT_CAN2, GW_LOGICAL_BUS_2, 5);
+  for (unsigned i = 16; i < 19; i++) feed_fp(&li, GW_PORT_CAN3, &c.fps[i], 2);
+  CHECK_EQ(GwLineId_Tick(&li, 2000), GW_LINE_IDENTIFIED);
+  CHECK(li.port_of_bus[0] == GW_PORT_CAN1 && li.port_of_bus[1] == GW_PORT_CAN2 && li.port_of_bus[2] == GW_PORT_CAN3);
+  /* one stray cross-bus frame on an otherwise strong port: strict exclusivity -> AMBIGUOUS */
+  GwLineId_Init(&li, &c, 0);
+  feed_bus(&li, &c, GW_PORT_CAN1, GW_LOGICAL_BUS_1, 5);
+  feed_bus(&li, &c, GW_PORT_CAN2, GW_LOGICAL_BUS_2, 5);
+  feed_bus(&li, &c, GW_PORT_CAN3, GW_LOGICAL_BUS_3, 5);
+  feed_fp(&li, GW_PORT_CAN1, &c.fps[8], 1);
+  CHECK_EQ(GwLineId_Tick(&li, 2000), GW_LINE_AMBIGUOUS);
+  /* duplicate claim is reported even when the third port is silent (not masked as INCOMPLETE) */
+  GwLineId_Init(&li, &c, 0);
+  feed_bus(&li, &c, GW_PORT_CAN1, GW_LOGICAL_BUS_1, 5);
+  feed_bus(&li, &c, GW_PORT_CAN2, GW_LOGICAL_BUS_1, 5);
+  CHECK_EQ(GwLineId_Tick(&li, 2000), GW_LINE_AMBIGUOUS);
+  /* per-fingerprint counters saturate at 255 */
+  GwLineId_Init(&li, &c, 0);
+  feed_fp(&li, GW_PORT_CAN1, &c.fps[0], 300);
+  CHECK_EQ(li.fp_hits[0][0], 255);
+  CHECK_EQ(li.hits[0][0], 300);
+  /* expected_port_map pins the physical wiring */
+  c.expected_port_map[0] = GW_PORT_CAN3;
+  GwLineId_Init(&li, &c, 0);
+  for (unsigned port = 0; port < 3; port++) feed_bus(&li, &c, (uint8_t)(GW_PORT_CAN1 + port), (uint8_t)(GW_LOGICAL_BUS_1 + port), 2);
+  CHECK_EQ(GwLineId_Tick(&li, 2000), GW_LINE_MISMATCH);
+}
+
+/* ------------------------------------------------------------------ Phase 2: router */
+static void test_router(void)
+{
+  static gw_line_id_t li;
+  gw_config_t c = hw4_config();
+  gw_router_stats_t st = {0, 0, 0};
+  gw_can_frame_t in, out;
+  /* car wiring: CAN1 = Vehicle (bus 2), CAN2 = Party (bus 3), CAN3 = Chassis (bus 1) */
+  GwLineId_Init(&li, &c, 0);
+  feed_bus(&li, &c, GW_PORT_CAN1, GW_LOGICAL_BUS_2, 2);
+  feed_bus(&li, &c, GW_PORT_CAN2, GW_LOGICAL_BUS_3, 2);
+  feed_bus(&li, &c, GW_PORT_CAN3, GW_LOGICAL_BUS_1, 2);
+  CHECK_EQ(GwLineId_Tick(&li, 2000), GW_LINE_IDENTIFIED);
+
+  in = mkframe(GW_PORT_CAN3, 0x24A, 8, 0, 77); /* Chassis 0x24A/8 -> C3 0x24A */
+  CHECK_EQ(GwRouter_Forward(&c, li.bus_of_port, &in, &out, &st), 0);
+  CHECK(out.port == GW_PORT_CAN4 && out.id == 0x24A && out.dlc == 8 && out.ts_us == 77 && out.flags == 0);
+  CHECK(memcmp(out.data, in.data, 8) == 0);
+  in = mkframe(GW_PORT_CAN1, 0x24A, 1, 0, 78); /* Vehicle 0x24A/1 -> C3 0x64A */
+  CHECK_EQ(GwRouter_Forward(&c, li.bus_of_port, &in, &out, &st), 1);
+  CHECK(out.port == GW_PORT_C3 && out.id == 0x64A && out.dlc == 1 && memcmp(out.data, in.data, 8) == 0);
+  in = mkframe(GW_PORT_CAN1, 0x399, 3, 0, 0);
+  CHECK_EQ(GwRouter_Forward(&c, li.bus_of_port, &in, &out, &st), 3);
+  CHECK_EQ(out.id, 0x699);
+  CHECK_EQ(st.forwarded, 3);
+  CHECK_EQ(st.remapped, 2);
+
+  /* no match: wrong DLC for an exact rule, wrong bus, unknown ID, ext / RTR / DLC 0 / DLC 9 / C3 port */
+  in = mkframe(GW_PORT_CAN1, 0x24A, 8, 0, 0); CHECK_EQ(GwRouter_Forward(&c, li.bus_of_port, &in, &out, &st), -1);
+  in = mkframe(GW_PORT_CAN2, 0x24A, 8, 0, 0); CHECK_EQ(GwRouter_Forward(&c, li.bus_of_port, &in, &out, &st), -1);
+  in = mkframe(GW_PORT_CAN3, 0x123, 8, 0, 0); CHECK_EQ(GwRouter_Forward(&c, li.bus_of_port, &in, &out, &st), -1);
+  in = mkframe(GW_PORT_CAN3, 0x24A, 8, GW_FRAME_FLAG_EXT, 0); CHECK_EQ(GwRouter_Forward(&c, li.bus_of_port, &in, &out, &st), -1);
+  in = mkframe(GW_PORT_CAN3, 0x24A, 8, GW_FRAME_FLAG_RTR, 0); CHECK_EQ(GwRouter_Forward(&c, li.bus_of_port, &in, &out, &st), -1);
+  in = mkframe(GW_PORT_CAN3, 0x24A, 0, 0, 0); CHECK_EQ(GwRouter_Forward(&c, li.bus_of_port, &in, &out, &st), -1);
+  in = mkframe(GW_PORT_CAN3, 0x24A, 9, 0, 0); CHECK_EQ(GwRouter_Forward(&c, li.bus_of_port, &in, &out, &st), -1);
+  in = mkframe(GW_PORT_CAN4, 0x24A, 8, 0, 0); CHECK_EQ(GwRouter_Forward(&c, li.bus_of_port, &in, &out, &st), -1);
+  const uint8_t unknown[3] = {0, 0, 0};
+  in = mkframe(GW_PORT_CAN3, 0x24A, 8, 0, 0); CHECK_EQ(GwRouter_Forward(&c, unknown, &in, &out, &st), -1);
+  CHECK_EQ(st.forwarded, 3);
+
+  /* dlc 0 = any classic DLC 1..8 */
+  const gw_rule_t any[] = {FWD(GW_LOGICAL_BUS_3, 0, 0x32B, 0)};
+  gw_config_t a = rules_config(any, 1);
+  for (uint8_t d = 1; d <= 8; d++) { in = mkframe(GW_PORT_CAN2, 0x32B, d, 0, 0); CHECK_EQ(GwRouter_Forward(&a, li.bus_of_port, &in, &out, &st), 0); }
+
+  /* reverse matcher: C3 0x64A -> car 0x24A on Chassis (CAN3); always TX-blocked in Phase 2 */
+  const gw_rule_t rv[] = {FWD(GW_LOGICAL_BUS_1, 8, 0x24A, 0), REV(GW_LOGICAL_BUS_1, 8, 0x24A, 0x64A)};
+  gw_config_t r = rules_config(rv, 2);
+  CHECK_EQ(GwConfig_Validate(&r), GW_CFG_OK);
+  in = mkframe(GW_PORT_C3, 0x64A, 8, 0, 5);
+  memset(&out, 0, sizeof(out));
+  CHECK_EQ(GwRouter_MatchReverse(&r, li.port_of_bus, &in, &out, 2, GW_MODE_FORWARD_ACTIVE), 0);
+  CHECK(out.port == GW_PORT_CAN3 && out.id == 0x24A && out.dlc == 8 && memcmp(out.data, in.data, 8) == 0);
+  for (uint8_t mode = 0; mode < 4; mode++)
+    CHECK_EQ(GwRouter_MatchReverse(&r, li.port_of_bus, &in, &out, 2, mode), 0);
+  in = mkframe(GW_PORT_C3, 0x64A, 7, 0, 5); /* reverse needs the exact DLC */
+  CHECK_EQ(GwRouter_MatchReverse(&r, li.port_of_bus, &in, &out, 2, GW_MODE_FORWARD_ACTIVE), -1);
+  in = mkframe(GW_PORT_C3, 0x24A, 8, 0, 5); /* forward output ID is not a reverse input */
+  CHECK_EQ(GwRouter_MatchReverse(&r, li.port_of_bus, &in, &out, 2, GW_MODE_FORWARD_ACTIVE), -1);
+  in = mkframe(GW_PORT_CAN3, 0x64A, 8, 0, 5); /* only C3 frames are reverse candidates */
+  CHECK_EQ(GwRouter_MatchReverse(&r, li.port_of_bus, &in, &out, 2, GW_MODE_FORWARD_ACTIVE), -1);
+  in = mkframe(GW_PORT_C3, 0x64A, 8, 0, 5);
+  CHECK_EQ(GwRouter_MatchReverse(&r, unknown, &in, &out, 2, GW_MODE_FORWARD_ACTIVE), -1);
+}
+
+/* ------------------------------------------------------------------ Phase 2: SPI selective filter */
+static void test_spi_filter(void)
+{
+  static spi_sim_t sim;
+  static uint8_t img[GW_CFG_IMAGE_SIZE];
+  gw_config_t c = hw4_config();
+  uint32_t hash = GwConfig_Serialize(&c, img);
+  gw_can_frame_t f, g;
+
+  sim_init(&sim);
+  /* no mirror yet: every frame crosses SPI */
+  f = mkframe(GW_PORT_CAN1, 0x123, 8, 0, 0);
+  CHECK_EQ(GwSpiSlave_Offer(&sim.slave, &f), 1);
+  CHECK_EQ(GwRing_Pop(&sim.mcu2_tx, &g), 0);
+
+  sim.master.cfg_image = img;
+  sim.master.cfg_hash = hash;
+  for (int t = 0; t < 40 && !GwSpiMaster_CfgSynced(&sim.master); t++) sim_transfer(&sim, (uint32_t)t * 1000U, 0, 0);
+  CHECK(GwSpiMaster_CfgSynced(&sim.master));
+  CHECK_EQ(sim.slave.capture_all, 0);
+
+  /* capture OFF: only fingerprint / forward-rule IDs */
+  const uint16_t keep[] = {0x3FE, 0x132, 0x248, 0x24A, 0x399}, drop[] = {0x123, 0x64A, 0x700, 0x7FF};
+  for (unsigned i = 0; i < 5; i++) { f = mkframe(GW_PORT_CAN2, keep[i], 8, 0, 0); CHECK_EQ(GwSpiSlave_Offer(&sim.slave, &f), 1); }
+  for (unsigned i = 0; i < 4; i++) { f = mkframe(GW_PORT_CAN2, drop[i], 8, 0, 0); CHECK_EQ(GwSpiSlave_Offer(&sim.slave, &f), 0); }
+  f = mkframe(GW_PORT_CAN1, 0x3FE, 8, GW_FRAME_FLAG_EXT, 0);
+  CHECK_EQ(GwSpiSlave_Offer(&sim.slave, &f), 0);
+  CHECK_EQ(GwRing_Count(&sim.mcu2_tx), 5);
+  CHECK_EQ(sim.slave.filtered, 5);
+  while (GwRing_Pop(&sim.mcu2_tx, &g) == 0) {}
+
+  /* Mac capture of CAN1/CAN2 on MCU1 -> CAPTURE_ALL -> everything crosses SPI */
+  sim.master.capture_all = 1U;
+  sim_transfer(&sim, 100000U, 0, 0);
+  CHECK_EQ(sim.slave.capture_all, 1);
+  for (unsigned i = 0; i < 4; i++) { f = mkframe(GW_PORT_CAN1, drop[i], 8, 0, 0); CHECK_EQ(GwSpiSlave_Offer(&sim.slave, &f), 1); }
+  sim.master.capture_all = 0U;
+  sim_transfer(&sim, 101000U, 0, 0);
+  CHECK_EQ(sim.slave.capture_all, 0);
+  f = mkframe(GW_PORT_CAN1, 0x123, 8, 0, 0);
+  CHECK_EQ(GwSpiSlave_Offer(&sim.slave, &f), 0);
+
+  /* Steady-state load: 1,038 + 2,255 fps of which only interesting IDs cross SPI. */
+  sim_init(&sim);
+  sim.master.cfg_image = img;
+  sim.master.cfg_hash = hash;
+  for (int t = 0; t < 40 && !GwSpiMaster_CfgSynced(&sim.master); t++) sim_transfer(&sim, (uint32_t)t * 1000U, 0, 0);
+  uint32_t offered = 0, queued = 0;
+  for (uint32_t i = 0; i < 3293; i++)
+  {
+    uint16_t id = (i % 7U == 0U) ? k_hw4_fps[i % 24U].can_id : (uint16_t)(0x400U + (i % 0x300U));
+    f = mkframe((uint8_t)(GW_PORT_CAN1 + (i & 1U)), id, 8, 0, i);
+    offered++;
+    if (GwSpiSlave_Offer(&sim.slave, &f) == 1) queued++;
+    while (GwRing_Pop(&sim.mcu2_tx, &g) == 0) {}
+  }
+  printf("  spi filter: offered=%u queued=%u (%.1f%%)\n", offered, queued, 100.0 * queued / offered);
+  CHECK(queued * 5U < offered);
+}
+
+/* ------------------------------------------------------------------ R1-R4 telemetry, R5 blackbox */
+static void test_telemetry_blackbox(void)
+{
+  static gw_telemetry_t t;
+  static gw_blackbox_t bb;
+  static uint8_t out[GW_USB_MAX_PAYLOAD];
+  gw_config_t c = hw4_config();
+  GwTelemetry_Init(&t, &c);
+  CHECK_EQ(t.count, 6);
+  gw_can_frame_t f = mkframe(GW_PORT_CAN3, 0x24A, 8, 0, 0);
+  GwTelemetry_Observe(&t, GW_LOGICAL_BUS_1, &f, 1234);
+  GwTelemetry_Observe(&t, GW_LOGICAL_BUS_1, &f, 1250);
+  f = mkframe(GW_PORT_CAN1, 0x24A, 1, 0, 9);
+  GwTelemetry_Observe(&t, GW_LOGICAL_BUS_2, &f, 1300);
+  f = mkframe(GW_PORT_CAN1, 0x24A, 2, 0, 9); /* wrong DLC for the exact rule */
+  GwTelemetry_Observe(&t, GW_LOGICAL_BUS_2, &f, 1400);
+  CHECK(t.e[0].rx_count == 2 && t.e[0].last_seen_ms == 1250 && t.e[0].dlc == 8);
+  CHECK(t.e[1].rx_count == 1 && t.e[1].last_seen_ms == 1300 && t.e[1].dlc == 1 && t.e[1].data[0] == f.data[0]);
+  uint16_t n = GwTelemetry_EncodePage(&t, 0, 5000, out);
+  CHECK_EQ(n, 8 + 6 * GW_TELEM_ENTRY_SIZE);
+  CHECK(out[0] == 0 && out[1] == 6 && out[2] == 0 && out[3] == 6 && gw_get_u32(out + 4) == 5000);
+  CHECK(out[8] == GW_LOGICAL_BUS_1 && out[9] == 8 && gw_get_u16(out + 10) == 0x24A && gw_get_u32(out + 8 + 16) == 2);
+  /* capped at 24 entries, config order, reverse rules ignored, paged by 16 */
+  gw_config_t big = base_config();
+  big.rule_count = 40;
+  for (unsigned i = 0; i < 40; i++) big.rules[i] = FWD(GW_LOGICAL_BUS_1, 8, (uint16_t)(0x100 + i), 0);
+  big.rules[0] = REV(GW_LOGICAL_BUS_1, 8, 0x100, 0x700);
+  GwTelemetry_Init(&t, &big);
+  CHECK_EQ(t.count, 24);
+  CHECK_EQ(t.e[0].can_id, 0x101);
+  CHECK_EQ(GwTelemetry_EncodePage(&t, 16, 0, out), 8 + 8 * GW_TELEM_ENTRY_SIZE);
+  CHECK_EQ(out[3], 8);
+  CHECK_EQ(GwTelemetry_EncodePage(&t, 30, 0, out), 8);
+  GwTelemetry_Init(&t, NULL);
+  CHECK_EQ(t.count, 0);
+
+  /* blackbox ring */
+  GwBlackbox_Clear(&bb);
+  CHECK_EQ(GwBlackbox_Count(&bb), 0);
+  for (uint32_t i = 0; i < 600; i++) { f = mkframe(GW_PORT_CAN1, i & 0x7FF, 8, 0, i); GwBlackbox_Record(&bb, &f); }
+  CHECK_EQ(GwBlackbox_Count(&bb), 512);
+  gw_can_frame_t g;
+  CHECK_EQ(GwBlackbox_Get(&bb, 0, &g), 0); CHECK_EQ(g.ts_us, 88);
+  CHECK_EQ(GwBlackbox_Get(&bb, 511, &g), 0); CHECK_EQ(g.ts_us, 599);
+  CHECK_EQ(GwBlackbox_Get(&bb, 512, &g), -1);
+  GwBlackbox_Freeze(&bb, GW_FAULT_BUS_OFF);
+  GwBlackbox_Freeze(&bb, GW_FAULT_LINE_AMBIGUOUS); /* first reason sticks */
+  f = mkframe(GW_PORT_CAN1, 1, 8, 0, 9999); GwBlackbox_Record(&bb, &f);
+  CHECK_EQ(GwBlackbox_Get(&bb, 511, &g), 0); CHECK_EQ(g.ts_us, 599);
+  CHECK_EQ(GwBlackbox_EncodeState(&bb, out), 5);
+  CHECK(out[1] == 1 && out[2] == GW_FAULT_BUS_OFF && gw_get_u16(out + 3) == 512);
+  /* chunked readback reassembles the ring oldest-first */
+  uint32_t got = 0, order_ok = 1;
+  for (uint16_t start = 0; ; )
+  {
+    n = GwBlackbox_EncodePage(&bb, start, out);
+    CHECK(n <= GW_USB_MAX_PAYLOAD);
+    if (out[7] == 0) break;
+    for (unsigned i = 0; i < out[7]; i++)
+    {
+      CHECK_EQ(GwFrame_Decode(out + 8 + i * GW_FRAME_RECORD_SIZE, &g), 0);
+      if (g.ts_us != 88U + got) order_ok = 0;
+      got++;
+    }
+    start = (uint16_t)(start + out[7]);
+  }
+  CHECK_EQ(got, 512);
+  CHECK(order_ok);
+  GwBlackbox_Resume(&bb);
+  CHECK(!bb.frozen && bb.reason == GW_FAULT_NONE);
+  f = mkframe(GW_PORT_CAN1, 1, 8, 0, 600); GwBlackbox_Record(&bb, &f);
+  CHECK_EQ(GwBlackbox_Get(&bb, 511, &g), 0); CHECK_EQ(g.ts_us, 600);
+  GwBlackbox_Clear(&bb);
+  CHECK_EQ(GwBlackbox_Count(&bb), 0);
+
+  /* status v2 tail */
+  gw_status_t st;
+  memset(&st, 0, sizeof(st));
+  st.forwarded = 11; st.remapped = 22; st.tx_drops = 33;
+  GwStatus_Encode(&st, out);
+  CHECK(gw_get_u32(out + 59) == 11 && gw_get_u32(out + 63) == 22 && gw_get_u32(out + 67) == 33);
+}
+
 /* ------------------------------------------------------------------ flash store (mock) */
 static uint8_t g_flash[256 * 1024];
 static int g_fail_program_after; /* bytes; < 0 = never */
 static int g_illegal_access;
+static uint32_t g_ecc_fail_addr; /* reads touching this address fail like an AN4894 ECCD NMI */
 
 static uint8_t *flash_ptr(uint32_t addr) { return &g_flash[addr - GW_FLASH_BASE]; }
 
@@ -440,6 +860,7 @@ static int mock_read(void *ctx, uint32_t addr, uint8_t *data, uint32_t len)
 {
   (void)ctx;
   if (addr < GW_FLASH_BASE || addr + len > GW_FLASH_END) return -1;
+  if (g_ecc_fail_addr && g_ecc_fail_addr >= addr && g_ecc_fail_addr < addr + len) return -1;
   memcpy(data, flash_ptr(addr), len);
   return 0;
 }
@@ -519,6 +940,133 @@ static void test_flash_store(void)
   for (uint32_t i = 0; i < 0x1A000; i++) if (g_flash[i] != 0xFF) { CHECK(!"application area written"); break; }
 }
 
+static int g_erase_count;
+static int counting_erase(void *ctx, uint32_t addr) { g_erase_count++; return mock_erase(ctx, addr); }
+static int failing_erase(void *ctx, uint32_t addr) { (void)ctx; (void)addr; g_erase_count++; return -1; }
+
+static void test_fault_store(void)
+{
+  static const gw_flash_ops_t ops = {counting_erase, mock_program, mock_read, NULL};
+  static const gw_flash_ops_t bad_ops = {failing_erase, mock_program, mock_read, NULL};
+  static gw_fault_store_t fs;
+  static gw_fault_record_t rec, back;
+  static gw_blackbox_t bb;
+  static uint8_t out[GW_USB_MAX_PAYLOAD], cfg_before[0x1000];
+
+  memset(g_flash, 0xFF, sizeof(g_flash));
+  for (uint32_t i = 0; i < 0x24000; i++) g_flash[0x1C000 + i] = (uint8_t)(i * 13U + 1U);
+  for (uint32_t i = 0; i < 0x1000; i++) g_flash[0x1B000 + i] = (uint8_t)(i * 7U); /* config slots */
+  memcpy(cfg_before, &g_flash[0x1B000], sizeof(cfg_before));
+  uint32_t factory_crc = GwCrc32(&g_flash[0x1C000], 0x24000);
+  g_fail_program_after = -1;
+  g_illegal_access = 0;
+  g_erase_count = 0;
+  g_ecc_fail_addr = 0;
+
+  CHECK_EQ(GwFaultStore_Init(&fs, &ops), 0);
+  CHECK_EQ(fs.active_slot, -1);
+  CHECK_EQ(GwFaultStore_EncodeReport(&fs, out), 4 + 2 * GW_FAULT_RECORD_SIZE);
+  CHECK_EQ(out[1], 0);
+
+  GwBlackbox_Clear(&bb);
+  for (uint32_t i = 0; i < 20; i++) { gw_can_frame_t f = mkframe(GW_PORT_CAN3, 0x200 + i, 8, 0, i); GwBlackbox_Record(&bb, &f); }
+  memset(&rec, 0, sizeof(rec));
+  rec.reason = GW_FAULT_BUS_OFF; rec.line_state = 2; rec.bus_off_mask = 0x08; rec.uptime_ms = 1000;
+  rec.map_epoch = 3; rec.spi_err = 4; rec.drops = 5; rec.hw_lost = 6;
+  GwFaultRecord_FromBlackbox(&rec, &bb);
+  CHECK_EQ(rec.n_frames, 8);
+  CHECK_EQ(rec.frames[0].ts_us, 12);
+  CHECK_EQ(rec.frames[7].ts_us, 19);
+  CHECK_EQ(GwFaultStore_Save(&fs, &rec, 1000), GW_STORE_OK);
+  CHECK(fs.active_slot == 0 && fs.generation == 1);
+  /* rate limit: no Flash activity at all inside 60 s */
+  int erases = g_erase_count;
+  rec.uptime_ms = 30000;
+  CHECK_EQ(GwFaultStore_Save(&fs, &rec, 30000), GW_FAULT_E_RATE);
+  CHECK_EQ(GwFaultStore_Save(&fs, &rec, 60999), GW_FAULT_E_RATE);
+  CHECK_EQ(g_erase_count, erases);
+  CHECK_EQ(fs.suppressed, 2);
+  rec.reason = GW_FAULT_LINE_MISMATCH; rec.uptime_ms = 61000;
+  CHECK_EQ(GwFaultStore_Save(&fs, &rec, 61000), GW_STORE_OK);
+  CHECK(fs.active_slot == 1 && fs.generation == 2);
+
+  /* reboot: newest generation wins, report newest first */
+  CHECK_EQ(GwFaultStore_Init(&fs, &ops), 2);
+  CHECK(fs.active_slot == 1 && fs.generation == 2 && fs.written == 0);
+  GwFaultStore_EncodeReport(&fs, out);
+  CHECK_EQ(out[1], 2);
+  CHECK_EQ(GwFaultRecord_Decode(out + 4, &back), 0);
+  CHECK(back.generation == 2 && back.reason == GW_FAULT_LINE_MISMATCH && back.uptime_ms == 61000);
+  CHECK_EQ(GwFaultRecord_Decode(out + 4 + GW_FAULT_RECORD_SIZE, &back), 0);
+  CHECK(back.generation == 1 && back.reason == GW_FAULT_BUS_OFF && back.map_epoch == 3 && back.spi_err == 4 &&
+        back.drops == 5 && back.hw_lost == 6 && back.bus_off_mask == 0x08 && back.n_frames == 8);
+  CHECK(back.frames[7].id == 0x213 && memcmp(back.frames[7].data, rec.frames[7].data, 8) == 0);
+
+  /* ECC double error on the newest slot (AN4894 NMI -> read fails): fall back to the other slot */
+  g_ecc_fail_addr = GW_FLASH_FAULT_SLOT_B + 40U;
+  CHECK_EQ(GwFaultStore_Init(&fs, &ops), 1);
+  CHECK(fs.active_slot == 0 && fs.generation == 1);
+  g_ecc_fail_addr = 0;
+  /* corrupted CRC on slot A: B still valid */
+  g_flash[0x1A000 + 50] ^= 0x40;
+  CHECK_EQ(GwFaultStore_Init(&fs, &ops), 1);
+  CHECK(fs.active_slot == 1 && fs.generation == 2);
+  /* a failed erase still arms the rate limit (no tight retry loop) */
+  CHECK_EQ(GwFaultStore_Init(&fs, &bad_ops), 1);
+  erases = g_erase_count;
+  CHECK_EQ(GwFaultStore_Save(&fs, &rec, 5000), GW_STORE_E_IO);
+  CHECK_EQ(GwFaultStore_Save(&fs, &rec, 5001), GW_FAULT_E_RATE);
+  CHECK_EQ(g_erase_count, erases + 1);
+  /* torn program: previous newest snapshot survives */
+  CHECK_EQ(GwFaultStore_Init(&fs, &ops), 1);
+  g_fail_program_after = 64;
+  CHECK_EQ(GwFaultStore_Save(&fs, &rec, 0), GW_STORE_E_IO);
+  g_fail_program_after = -1;
+  CHECK_EQ(GwFaultStore_Init(&fs, &ops), 1);
+  CHECK(fs.active_slot == 1 && fs.generation == 2);
+  /* wrap-safe rate limit */
+  fs.written = 1; fs.last_write_ms = 0xFFFFF000UL;
+  CHECK_EQ(GwFaultStore_Save(&fs, &rec, 0x00001000UL), GW_FAULT_E_RATE);
+  CHECK_EQ(GwFaultStore_Save(&fs, &rec, (uint32_t)(0xFFFFF000UL + GW_FAULT_MIN_INTERVAL_MS)), GW_STORE_OK);
+
+  /* record decode rejects junk */
+  GwFaultRecord_Encode(&rec, out);
+  out[32] = 9;
+  CHECK_EQ(GwFaultRecord_Decode(out, &back), -1);
+
+  /* bounds: only 0x0801A000..0x0801AFFF touched; config slots, app and factory untouched */
+  CHECK_EQ(g_illegal_access, 0);
+  CHECK(memcmp(cfg_before, &g_flash[0x1B000], sizeof(cfg_before)) == 0);
+  CHECK_EQ(GwCrc32(&g_flash[0x1C000], 0x24000), factory_crc);
+  for (uint32_t i = 0; i < 0x1A000; i++) if (g_flash[i] != 0xFF) { CHECK(!"application area written"); break; }
+}
+
+/* Image produced by the Python host encoder from hw4_modely_2024_config.json (test_host_tools.py). */
+static int run_real_config(const char *path)
+{
+  static uint8_t img[GW_CFG_IMAGE_SIZE + 1];
+  static gw_config_t cfg;
+  FILE *fp = fopen(path, "rb");
+  if (!fp) { printf("FAIL cannot open %s\n", path); return 1; }
+  size_t n = fread(img, 1, sizeof(img), fp);
+  fclose(fp);
+  int rc = GwConfig_Parse(img, n, &cfg);
+  CHECK_EQ(rc, GW_CFG_OK);
+  if (rc != GW_CFG_OK) return 1;
+  unsigned fwd = 0, remap = 0;
+  for (unsigned i = 0; i < cfg.rule_count; i++)
+  {
+    CHECK_EQ(cfg.rules[i].dir, GW_RULE_FORWARD); /* zero reverse rules in the vehicle config */
+    fwd += cfg.rules[i].dir == GW_RULE_FORWARD;
+    remap += cfg.rules[i].remap_id != 0U;
+  }
+  CHECK_EQ(identify_all_perms(&cfg), 6);
+  CHECK(memcmp(cfg.fps, k_hw4_fps, sizeof(k_hw4_fps)) == 0 && cfg.fp_count == 24);
+  printf("real config: OK rules=%u forward=%u remapped=%u fps=%u hash=0x%08X\n", cfg.rule_count, fwd, remap,
+         cfg.fp_count, (unsigned)GwConfig_ImageHash(img));
+  return 0;
+}
+
 /* ------------------------------------------------------------------ USB protocol */
 static int feed_all(gw_usb_parser_t *p, const uint8_t *data, size_t len, gw_usb_msg_t *msg, int *events, int max)
 {
@@ -591,15 +1139,27 @@ static void test_usb(void)
   CHECK_EQ(GwOtaGate_Poll(&g2, (uint32_t)(0xFFFFFF00UL + GW_OTA_FALLBACK_MS), 0), 1);
 }
 
-int main(void)
+int main(int argc, char **argv)
 {
   printf("test_gateway: protocol unit + dual-MCU simulation\n");
+  if (argc > 1)
+  {
+    run_real_config(argv[1]);
+    printf("%d checks, %d failures\n", g_checks, g_failures);
+    return g_failures ? EXIT_FAILURE : EXIT_SUCCESS;
+  }
   test_crc_and_types();
   test_ring();
   test_config();
   test_line_id();
   test_spi();
+  test_config_v4_remap();
+  test_line_id_hw4();
+  test_router();
+  test_spi_filter();
+  test_telemetry_blackbox();
   test_flash_store();
+  test_fault_store();
   test_usb();
   printf("%d checks, %d failures\n", g_checks, g_failures);
   return g_failures ? EXIT_FAILURE : EXIT_SUCCESS;

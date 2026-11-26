@@ -167,6 +167,13 @@ static void handle_frame(const gw_usb_msg_t *m)
       reply(GW_CMD_CFG_READ_CHUNK | GW_RSP_FLAG, m->seq, s_payload, (uint16_t)(5U + n));
       break;
     }
+    case GW_CMD_GET_TELEMETRY:
+    case GW_CMD_BLACKBOX_CTRL:
+    case GW_CMD_BLACKBOX_READ:
+    case GW_CMD_GET_FAULTS:
+      if (!s_hooks->diag) { reply_status(m->type, m->seq, GW_ST_NOT_SUPPORTED); break; }
+      reply((uint8_t)(m->type | GW_RSP_FLAG), m->seq, s_payload, s_hooks->diag(m->type, p, m->len, s_payload));
+      break;
     case GW_CMD_ENTER_OTA:
     {
       int st = GwUsb_CheckEnterOta(p, m->len, GW_MCU_ROLE); /* wrong-role OTA rejected here */

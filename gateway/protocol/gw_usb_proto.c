@@ -110,4 +110,7 @@ void GwStatus_Encode(const gw_status_t *s, uint8_t out[GW_STATUS_SIZE])
   out[50] = s->capture_mask;
   gw_put_u32(out + 51, s->tx_frames);
   gw_put_u32(out + 55, s->hw_lost);
+  gw_put_u32(out + 59, s->forwarded);
+  gw_put_u32(out + 63, s->remapped);
+  gw_put_u32(out + 67, s->tx_drops);
 }
