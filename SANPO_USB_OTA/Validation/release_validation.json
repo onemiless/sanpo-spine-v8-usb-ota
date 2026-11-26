@@ -1,0 +1,52 @@
+{
+  "version": "V83",
+  "date": "2026-10-29",
+  "software_result": "PASS",
+  "hardware_result": "NOT_TESTED_THIS_RUN",
+  "previous_framework": "V82",
+  "core_source_matches_production": true,
+  "usb_source_matches_production": true,
+  "customer_app_source_preserved": 4,
+  "protected_files_unchanged": 1010,
+  "runtime_bins_identical": true,
+  "runtime_sha256": "723494d450bdc64e22467f320497855cf64ab558ff644fe2ece20f5798578b4f",
+  "library_sha256": "2c5fcbb37f08a206ed7ee7caaf89b8f9c5140fcd68eab9ad65b03a41b5d44d9f",
+  "sizes": {
+    "development-Release": {
+      "text": 79148,
+      "data": 0,
+      "bss": 119468,
+      "bin_bytes": 79152
+    },
+    "development-Debug": {
+      "text": 79148,
+      "data": 0,
+      "bss": 119468,
+      "bin_bytes": 79152
+    },
+    "customer-Release": {
+      "text": 79148,
+      "data": 0,
+      "bss": 119468,
+      "bin_bytes": 79152
+    },
+    "customer-Debug": {
+      "text": 79148,
+      "data": 0,
+      "bss": 119468,
+      "bin_bytes": 79152
+    }
+  },
+  "can_channels_per_mcu": 2,
+  "rs485_channels_per_mcu": 2,
+  "can_channels_per_board": 4,
+  "rs485_channels_per_board": 4,
+  "features_verified": [
+    "FD",
+    "72-byte extended bit timing",
+    "bit 12 error reporting",
+    "bit 18 Bus-Off recovery",
+    "linked request-32 handler path"
+  ],
+  "warning": "Inherited CubeIDE RWX LOAD segment linker warning only; no compiler warnings or build errors."
+}

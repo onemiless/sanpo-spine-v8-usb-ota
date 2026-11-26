@@ -1,0 +1,31 @@
+{
+  "result": "PASS",
+  "elf": "sanpo_v8_g0.elf",
+  "version": "V83",
+  "interfaces": [
+    0,
+    1,
+    2,
+    3,
+    4,
+    5,
+    6
+  ],
+  "cdc_functions": 3,
+  "can_channels_per_mcu": 2,
+  "can_channels_per_board": 4,
+  "rs485_channels_per_board": 4,
+  "descriptor_bytes": 230,
+  "extended_timing_bytes": 72,
+  "features": "0x43500",
+  "can_clock_hz": 60000000,
+  "checks": [
+    "V83 AT reply",
+    "USB descriptor walk",
+    "two CAN and three CDC functions per MCU",
+    "V83 bit 12 error reporting and bit 18 recovery",
+    "linked recovery/error/callback symbols",
+    "customer resource handles",
+    "Flash/RAM bounds"
+  ]
+}

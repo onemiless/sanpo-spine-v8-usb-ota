@@ -1,0 +1,7 @@
+.DS_Store
+/backup-*/
+/SANPO_USB_OTA/usb-backup-*/
+__pycache__/
+/SANPO_USB_OTA/Build/USB_OTA/obj/
+/SANPO_USB_OTA/Build/USB_OTA/*.map
+/SANPO_USB_OTA/Validation/customer_c/
