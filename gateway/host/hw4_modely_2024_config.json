@@ -1,11 +1,11 @@
 {
   "_comment": [
     "2024 HW4 Model Y (15 s / 61,059 frame real capture). LOGICAL_BUS_1 = Chassis, LOGICAL_BUS_2 = Vehicle, LOGICAL_BUS_3 = Party.",
-    "Phase 2 read-only forward whitelist: car CAN1..CAN3 -> C3 (CAN4). No reverse rules, no bypass/spoof.",
+    "Phase 2 read-only forward whitelist: car CAN1..CAN3 -> C3 (CAN4). Covers all 13 dev-sp-npu Bus 1 RX IDs (within first 24 telemetry slots). No reverse rules, no bypass/spoof.",
     "remap_id separates real cross-bus ID collisions on C3 (0x24A, 0x399, 0x219, 0x25D, 0x32B).",
     "The first 24 forward rules are cached by R1-R4 read-only telemetry (config order)."
   ],
-  "revision": 1,
+  "revision": 2,
   "expected_port_map": [
     "NONE",
     "NONE",
@@ -250,6 +250,78 @@
     },
     {
       "dir": "forward",
+      "src": "LOGICAL_BUS_2",
+      "dst": "C3",
+      "can_id": "0x3DF",
+      "dlc": 8,
+      "_note": "dev-sp-npu Bus 1 RX: UI_status2 (HAS_VEHICLE_BUS detection, touch points, dark mode; 2 Hz)"
+    },
+    {
+      "dir": "forward",
+      "src": "LOGICAL_BUS_2",
+      "dst": "C3",
+      "can_id": "0x249",
+      "dlc": 4,
+      "_note": "dev-sp-npu Bus 1 RX: SCCM_leftStalk neutral template (20 Hz)"
+    },
+    {
+      "dir": "forward",
+      "src": "LOGICAL_BUS_2",
+      "dst": "C3",
+      "can_id": "0x679",
+      "dlc": 7,
+      "_note": "dev-sp-npu Bus 1 RX: blindspot ambient lighting template (2 Hz exclusive on Vehicle)"
+    },
+    {
+      "dir": "forward",
+      "src": "LOGICAL_BUS_2",
+      "dst": "C3",
+      "can_id": "0x238",
+      "dlc": 8,
+      "_note": "dev-sp-npu Bus 1 RX: STW_ACTN_RQ / Vehicle 2 Hz"
+    },
+    {
+      "dir": "forward",
+      "src": "LOGICAL_BUS_2",
+      "dst": "C3",
+      "can_id": "0x332",
+      "dlc": 6,
+      "_note": "dev-sp-npu Bus 1 RX: BMS cell thermistor/voltage extrema mux 0/1 (1 Hz exclusive on Vehicle)"
+    },
+    {
+      "dir": "forward",
+      "src": "LOGICAL_BUS_2",
+      "dst": "C3",
+      "can_id": "0x352",
+      "dlc": 8,
+      "_note": "dev-sp-npu Bus 1 RX: BMS capacity/remaining kWh mux 0 (1.5 Hz exclusive on Vehicle)"
+    },
+    {
+      "dir": "forward",
+      "src": "LOGICAL_BUS_2",
+      "dst": "C3",
+      "can_id": "0x3D2",
+      "dlc": 8,
+      "_note": "dev-sp-npu Bus 1 RX: BMS lifetime charge/discharge kWh (1 Hz exclusive on Vehicle)"
+    },
+    {
+      "dir": "forward",
+      "src": "LOGICAL_BUS_2",
+      "dst": "C3",
+      "can_id": "0x212",
+      "dlc": 8,
+      "_note": "dev-sp-npu Bus 1 RX: BMS low-power warnings & contactor (10 Hz exclusive on Vehicle)"
+    },
+    {
+      "dir": "forward",
+      "src": "LOGICAL_BUS_2",
+      "dst": "C3",
+      "can_id": "0x33A",
+      "dlc": 8,
+      "_note": "dev-sp-npu Bus 1 RX: BMS UI_SOC display % (1 Hz exclusive on Vehicle)"
+    },
+    {
+      "dir": "forward",
       "src": "LOGICAL_BUS_1",
       "dst": "C3",
       "can_id": "0x219",
@@ -319,25 +391,9 @@
       "dir": "forward",
       "src": "LOGICAL_BUS_2",
       "dst": "C3",
-      "can_id": "0x212",
-      "dlc": 8,
-      "_note": "Vehicle BMS 10 Hz exclusive"
-    },
-    {
-      "dir": "forward",
-      "src": "LOGICAL_BUS_2",
-      "dst": "C3",
       "can_id": "0x221",
       "dlc": 8,
       "_note": "Vehicle LV/power 20 Hz (sourced from Vehicle)"
-    },
-    {
-      "dir": "forward",
-      "src": "LOGICAL_BUS_2",
-      "dst": "C3",
-      "can_id": "0x238",
-      "dlc": 8,
-      "_note": "Vehicle 2 Hz (sourced from Vehicle)"
     },
     {
       "dir": "forward",
@@ -383,41 +439,9 @@
       "dir": "forward",
       "src": "LOGICAL_BUS_2",
       "dst": "C3",
-      "can_id": "0x33A",
-      "dlc": 8,
-      "_note": "Vehicle 1 Hz exclusive"
-    },
-    {
-      "dir": "forward",
-      "src": "LOGICAL_BUS_2",
-      "dst": "C3",
-      "can_id": "0x3D2",
-      "dlc": 8,
-      "_note": "Vehicle 1 Hz exclusive"
-    },
-    {
-      "dir": "forward",
-      "src": "LOGICAL_BUS_2",
-      "dst": "C3",
-      "can_id": "0x3DF",
-      "dlc": 8,
-      "_note": "Vehicle 2 Hz (sourced from Vehicle)"
-    },
-    {
-      "dir": "forward",
-      "src": "LOGICAL_BUS_2",
-      "dst": "C3",
       "can_id": "0x3E9",
       "dlc": 8,
       "_note": "Vehicle 2 Hz (sourced from Vehicle)"
-    },
-    {
-      "dir": "forward",
-      "src": "LOGICAL_BUS_2",
-      "dst": "C3",
-      "can_id": "0x679",
-      "dlc": 7,
-      "_note": "Vehicle 2 Hz exclusive"
     }
   ]
 }

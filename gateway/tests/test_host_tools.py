@@ -566,7 +566,7 @@ class NativeCSuite(unittest.TestCase):
         path.write_bytes(img)
         r = subprocess.run([str(exe), str(path)], capture_output=True, text=True, timeout=60)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertIn(f"real config: OK rules=35 forward=35 remapped=5 fps=24 hash=0x{gp.decode_config(img)['hash']:08X}",
+        self.assertIn(f"real config: OK rules=38 forward=38 remapped=5 fps=24 hash=0x{gp.decode_config(img)['hash']:08X}",
                       r.stdout)
 
 
