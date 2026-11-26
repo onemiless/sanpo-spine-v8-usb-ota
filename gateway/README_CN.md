@@ -151,6 +151,21 @@ python3 gateway/host/sanpo_gw_cli.py --serial 2077308F4D4D faults
 
 `cfg-write` 先本地静态校验，写入后自动回读逐字节比对，并打印路由表（重映射显示为 `0x24A -> C3:0x64A`）与反向发送开关；`reverse_tx_enabled = true` 时在 stderr 给出提示。`GET_STATUS` 载荷扩展到 88 字节（前 71 字节不变）：`rev_forwarded`、`rev_remapped`、`rev_drops`、`rev_rejected`（u32）与 `car_tx_mask`（bit1..3 = CAN1..CAN3 处于 Normal 模式；MCU1 汇总三个车侧端口）。帧记录 ID 的 bit29 标记网关发送方向（`.asc` 中显示为 `Tx`）。MCU1 抓包包含 CAN1–CAN4（CAN1/CAN2 经 SPI 并换算到 MCU1 时基）；MCU2 抓包只含本地 CAN1/CAN2。输出为 `.jsonl` 与 Vector `.asc`。
 
+### 可视化配置页面（SANPO Gateway Studio）
+
+`host/sanpo_gw_studio.html` 是单文件网页（内联 CSS/JS，零依赖、零 CDN，可完全离线），中文界面同时适配手机（360–430 px）与桌面（≥ 1024 px）。功能：状态总览（模式、线路识别映射、车侧 CAN1–CAN3 是“硬件只听 0-TX”还是“反向发送已启用”、正向/反向/丢弃/SPI 计数、Bus-Off / Error-Passive）、规则编辑（每次修改都运行与固件一致的 Phase 3 静态校验，指出出错规则与原因，校验不通过禁止写入；`remap_id` 一键自动避冲突；写入后 984 B 逐字节回读核验）、总线扫描（在线 `SET_CAPTURE` 或离线导入 `.jsonl`，跨总线冲突 ID 标红，一键加入正向转发并自动填无冲突 `remap_id`）、指纹表、R1–R6 诊断。网页只使用现有 USB CDC 二进制协议，不包含 OTA/DFU。三种连接方式：
+
+- **桌面 Chrome / Edge（Mac / Windows / Linux）**：直接双击打开 `sanpo_gw_studio.html`，点「USB 串口直连」，通过 Web Serial 连接网关（VID 0x1209 / PID 0x2324），免安装。
+- **Android 手机**：USB-C OTG 线接网关，用 Chrome 打开同一页面，点「WebUSB 直连」，免装 App。
+- **本地 / 局域网桥接**（macOS Safari、iPhone 等不支持 Web Serial / WebUSB 的浏览器）：
+
+```sh
+python3 gateway/host/sanpo_gw_studio.py          # http://127.0.0.1:8765，只本机可访问
+python3 gateway/host/sanpo_gw_studio.py --lan    # 监听 0.0.0.0 并打印局域网地址，手机连同一 Wi-Fi 打开即可
+```
+
+桥接只用 Python 3 标准库（复用 `gw_proto.py` / `sanpo_gw_cli.py`），只提供身份、状态、配置读写（先本地校验，写后回读核验）、抓包、遥测、黑匣子、故障接口，**永不提供 OTA / DFU / shell**。`--lan` 模式没有登录认证，同一网络内任何人都能访问，仅在可信网络中使用。iOS 浏览器无法直连 USB，没有桥接时仍可离线编辑并导出配置 JSON。
+
 ### 2024 HW4 Model Y 配置
 
 `host/hw4_modely_2024_config.json`（`revision 3`）：`reverse_tx_enabled: true`；`expected_port_map` = `["CAN1", "CAN2", "CAN3"]`（Chassis=CAN1、Vehicle=CAN2、Party=CAN3，接线不符时为 `MISMATCH`，绝不开始反向发送）；24 条排他指纹（Chassis / Vehicle / Party 各 8 条）；38 条正向白名单，用 `remap_id` 消除实车跨总线 ID 冲突（`0x24A`、`0x399`、`0x219`、`0x25D`、`0x32B`）；3 条 dev-sp-npu Bus 1 反向规则 C3 → `LOGICAL_BUS_2`：`0x679`（DLC 7）、`0x249`（DLC 4）、`0x3C2`（DLC 8），均与对应正向规则构成同总线双向对。因此只有 CAN2（MCU2 FDCAN2）会在 `BIDIR_ACTIVE` 下离开监听模式，CAN1/CAN3 始终 0-TX。无绕过/伪造规则。`_pending_bus_dlc` 列出的 ID 尚缺逻辑总线/DLC，不会被编码，补充前需对照抓包确认。`host/example_config.json` 只演示格式。
