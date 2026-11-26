@@ -49,12 +49,11 @@ static void fill_status(gw_status_t *st)
 
 static const gw_mgmt_hooks_t s_hooks = {fill_status, NULL, cfg_image, mode, NULL};
 
-static void drain(gw_ring_t *r, uint32_t now_ms)
+static void drain(gw_ring_t *r)
 {
   gw_can_frame_t f;
   for (int i = 0; i < DRAIN_BURST && GwRing_Pop(r, &f) == 0; i++)
   {
-    GwBoard_LedActivity(now_ms);
     (void)GwSpiSlave_Offer(&s_spi, &f); /* selective filter; consumed by the SPI exchange */
     GwMgmt_Capture(&f);
   }
@@ -88,9 +87,9 @@ int main(void)
     s_spi.drops = s_can1_ring.drops + s_can2_ring.drops;
     s_spi.health = (uint8_t)((s_can1.bus_off ? GW_HEALTH_BUSOFF_A : 0U) | (s_can2.bus_off ? GW_HEALTH_BUSOFF_B : 0U) |
                              (s_can1.passive ? GW_HEALTH_PASSIVE_A : 0U) | (s_can2.passive ? GW_HEALTH_PASSIVE_B : 0U));
-    drain(&s_can1_ring, now_ms);
+    drain(&s_can1_ring);
     GwSpiLink_SlaveService();
-    drain(&s_can2_ring, now_ms);
+    drain(&s_can2_ring);
     GwSpiLink_SlaveService();
     GwCan_Service(&s_can1, now_ms);
     GwCan_Service(&s_can2, now_ms);

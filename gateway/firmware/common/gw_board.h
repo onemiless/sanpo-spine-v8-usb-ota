@@ -32,9 +32,8 @@ uint32_t GwBoard_ResetFlags(void);
 void GwBoard_ClearEccFault(void);
 uint8_t GwBoard_HadEccFault(void);
 void Error_Handler(void);
-/* LED1 (PA3): heartbeat 0.5 Hz SAFE_* / 2 Hz FORWARD_ACTIVE, inverted briefly on activity.
- * LED2 (PC5, active high): solid = peer seen and no fault, 1 Hz = waiting for SPI peer, 5 Hz = fault. */
+/* Fault-only dual LEDs (PA3=LED1, PC5=LED2): Analog Hi-Z (OFF) when healthy (incl. C3 offroad);
+ * LED2 1.5 Hz slow blink when degraded (>3 s no SPI peer or unconfigured); both 5 Hz on fault. */
 void GwBoard_LedService(uint32_t now_ms, uint8_t peer_seen, uint8_t mode, uint8_t fault);
-void GwBoard_LedActivity(uint32_t now_ms);
 
 #endif

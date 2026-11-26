@@ -54,7 +54,7 @@
 - R1–R4 遥测（`GET_TELEMETRY 0x04`）：缓存配置中前 24 条正向规则（按配置顺序）对应帧的最新原始数据、时间与计数。车辆 ID 只存在于 JSON 配置中，固件 `.c/.h` 不硬编码车辆 ID。
 - R5 黑匣子（`BLACKBOX_CTRL 0x05` / `BLACKBOX_READ 0x06`）：512 帧 RAM 环，记录指纹/正向规则 ID 的车侧帧（无论 C3 是否在线）；Bus-Off 或线路 `AMBIGUOUS`/`MISMATCH` 时自动冻结，也可手动冻结/恢复/清空，分块读出。
 - R6 故障快照（`GET_FAULTS 0x07`）：`0x0801A000`（A）/ `0x0801A800`（B）双槽，魔数 + 单调代数 + CRC-32，读取经 AN4894 ECCD NMI 恢复；故障上升沿保存原因、运行时间、`map_epoch`、线路状态、Bus-Off/Error-Passive 掩码、SPI 错误、丢帧、FIFO 溢出与最后 8 帧黑匣子记录。至多每 60 s 写一次 Flash（写失败同样计入限速，不会紧循环重试）。
-- 双 LED：LED2（PC5，高电平亮）SPI 对端在线且无故障常亮、等待对端 1 Hz、故障 5 Hz；LED1（PA3）心跳 `SAFE_*` 0.5 Hz、`FORWARD_ACTIVE` 2 Hz，转发时短暂反相。
+- 双 LED（仅故障闪烁）：正常健康状态（含 C3 offroad / 未连接）两颗 LED 均切为模拟高阻（Analog Hi-Z）完全熄灭；开机 3 s 后仍无 SPI 对端或处于未配置态时 LED2（PC5）1.5 Hz 慢闪；Bus-Off 或线路识别 `AMBIGUOUS`/`MISMATCH` 时 LED1（PA3）与 LED2（PC5）同步 5 Hz 快闪。
 
 ## Flash 分区
 

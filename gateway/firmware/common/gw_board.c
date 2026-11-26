@@ -66,36 +66,46 @@ void GwBoard_Init(void)
   TIM2->EGR = TIM_EGR_UG;
   TIM2->CR1 = TIM_CR1_CEN;
 
-  /* LED1 = PA3, LED2 = PC5 (SANPO_USB_OTA/Core/Inc/main.h), push-pull, start off. */
-  GPIO_InitTypeDef gpio = {0};
+  /* LED1 = PA3, LED2 = PC5 (SANPO_USB_OTA/Core/Inc/main.h): keep Analog Hi-Z (OFF) until a fault. */
   __HAL_RCC_GPIOA_CLK_ENABLE();
   __HAL_RCC_GPIOC_CLK_ENABLE();
-  GPIOA->BRR = GPIO_PIN_3;
-  GPIOC->BRR = GPIO_PIN_5;
-  gpio.Mode = GPIO_MODE_OUTPUT_PP;
-  gpio.Pull = GPIO_NOPULL;
-  gpio.Speed = GPIO_SPEED_FREQ_LOW;
-  gpio.Pin = GPIO_PIN_3;
-  HAL_GPIO_Init(GPIOA, &gpio);
-  gpio.Pin = GPIO_PIN_5;
-  HAL_GPIO_Init(GPIOC, &gpio);
+  MODIFY_REG(GPIOA->MODER, GPIO_MODER_MODE3, GPIO_MODER_MODE3);
+  MODIFY_REG(GPIOC->MODER, GPIO_MODER_MODE5, GPIO_MODER_MODE5);
 }
 
-static uint32_t s_activity_ms;
-
-void GwBoard_LedActivity(uint32_t now_ms)
+static void set_led_pin(GPIO_TypeDef *port, uint32_t pin_pos, uint8_t enable, uint8_t level)
 {
-  if ((uint32_t)(now_ms - s_activity_ms) >= 200U) s_activity_ms = now_ms; /* visible pulses, not a blur */
+  uint32_t shift = pin_pos * 2U;
+  if (!enable)
+  {
+    /* Analog Hi-Z keeps the LED guaranteed off regardless of active-high or active-low wiring. */
+    MODIFY_REG(port->MODER, 3UL << shift, 3UL << shift);
+    return;
+  }
+  port->BSRR = level ? (1UL << pin_pos) : (1UL << (pin_pos + 16U));
+  MODIFY_REG(port->MODER, 3UL << shift, 1UL << shift);
 }
 
 void GwBoard_LedService(uint32_t now_ms, uint8_t peer_seen, uint8_t mode, uint8_t fault)
 {
-  uint32_t period = mode == GW_MODE_FORWARD_ACTIVE ? 500U : 2000U;
-  uint8_t led1 = (uint8_t)((now_ms % period) < period / 2U);
-  if ((uint32_t)(now_ms - s_activity_ms) < 30U) led1 ^= 1U;
-  uint8_t led2 = fault ? (uint8_t)((now_ms / 100U) & 1U) : (peer_seen ? 1U : (uint8_t)((now_ms / 500U) & 1U));
-  GPIOA->BSRR = led1 ? GPIO_PIN_3 : (uint32_t)GPIO_PIN_3 << 16;
-  GPIOC->BSRR = led2 ? GPIO_PIN_5 : (uint32_t)GPIO_PIN_5 << 16;
+  if (fault)
+  {
+    uint8_t lvl = (uint8_t)((now_ms / 100U) & 1U); /* 5 Hz fast blink on both LEDs */
+    set_led_pin(GPIOA, 3U, 1U, lvl);
+    set_led_pin(GPIOC, 5U, 1U, lvl);
+    return;
+  }
+  uint8_t degraded = (now_ms >= 3000U) && (!peer_seen || mode == GW_MODE_SAFE_UNCONFIGURED);
+  if (degraded)
+  {
+    uint8_t lvl = (uint8_t)((now_ms / 333U) & 1U); /* ~1.5 Hz slow blink on LED2 only */
+    set_led_pin(GPIOA, 3U, 0U, 0U);
+    set_led_pin(GPIOC, 5U, 1U, lvl);
+    return;
+  }
+  /* Healthy (including C3 offroad / normal boot grace): both LEDs completely OFF. */
+  set_led_pin(GPIOA, 3U, 0U, 0U);
+  set_led_pin(GPIOC, 5U, 0U, 0U);
 }
 
 uint32_t GwBoard_Micros(void) { return TIM2->CNT; }

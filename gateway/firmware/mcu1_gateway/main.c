@@ -162,7 +162,6 @@ static void process_car(const gw_can_frame_t *f, uint32_t now_ms)
   if (mode() != GW_MODE_FORWARD_ACTIVE) return;
   gw_can_frame_t out;
   if (GwRouter_Forward(&s_cfg, s_line.bus_of_port, f, &out, &s_router) < 0) return;
-  GwBoard_LedActivity(now_ms);
   if (GwRing_Push(&s_tx_ring, &out) != 0) s_router.tx_drops++;
 }
 
