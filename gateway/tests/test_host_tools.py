@@ -62,16 +62,18 @@ class MockDevice(threading.Thread):
     def handle(self, cmd, seq, p):
         if cmd == gp.CMD["GET_IDENTITY"]:
             prod = f"SANPO SPINE GW MCU{self.role}".encode()
-            body = bytes([self.role, 1, 1, 0, 2, 1 if self.image else 0]) + self.serial.encode() + \
+            body = bytes([self.role, 1, 2, 0, 3, 1 if self.image else 0]) + self.serial.encode() + \
                 struct.pack("<I", gp.decode_config(self.image)["hash"] if self.image else 0) + bytes([0, len(prod)]) + prod
             self.reply(cmd, seq, body)
         elif cmd == gp.CMD["GET_STATUS"]:
-            st = bytearray(71)
+            st = bytearray(88)
             st[0], st[1], st[2] = self.role, 2 if self.image else 0, 2 if self.image else 0
             st[3:6] = bytes([3, 1, 2])
             struct.pack_into("<4I", st, 18, 10, 20, 30, 40)
             struct.pack_into("<I", st, 51, 7)
             struct.pack_into("<3I", st, 59, 9, 4, 1)
+            struct.pack_into("<4I", st, 71, 5, 2, 3, 6)
+            st[87] = 0x04 if self.role == 2 else 0x0C
             self.reply(cmd, seq, bytes(st))
         elif cmd in (gp.CMD["GET_TELEMETRY"], gp.CMD["BLACKBOX_CTRL"], gp.CMD["BLACKBOX_READ"], gp.CMD["GET_FAULTS"]):
             if self.role != 1:
@@ -164,7 +166,7 @@ class MockDevice(threading.Thread):
                     elif self.fw_is_v83():
                         self.send(b"V83 SANPO SPINE\r\n")
                     else:
-                        self.send(f"SANPO-GW MCU{self.fw_role()} V1.1.0 PHASE2 SN={self.serial}\r\n".encode())
+                        self.send(f"SANPO-GW MCU{self.fw_role()} V1.2.0 PHASE3 SN={self.serial}\r\n".encode())
             for kind, item in parser.feed(data):
                 if kind == "frame":
                     self.handle(*item)
@@ -353,7 +355,7 @@ class OtaToolTests(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
         self.assertTrue(dev.ota_requested)  # ENTER_OTA carried the running firmware's role (MCU2)
         self.assertIn("readback OK", r.stdout)
-        self.assertIn(f"restarted: SANPO-GW MCU1 V1.1.0 PHASE2 SN={SN2}", r.stdout)
+        self.assertIn(f"restarted: SANPO-GW MCU1 V1.2.0 PHASE3 SN={SN2}", r.stdout)
         after = (self.env.dfu_dir / "flash.bin").read_bytes()
         self.assertEqual(after[0x1A000:], self.env.flash[0x1A000:])
 
@@ -407,6 +409,8 @@ class CliTests(unittest.TestCase):
             self.assertEqual(st["rx_frames"], {"CAN1": 10, "CAN2": 20, "CAN3": 30, "CAN4": 40})
             self.assertEqual((st["tx_frames"], st["forwarded"], st["remapped"], st["tx_drops"]), (7, 9, 4, 1))
             self.assertEqual(st["port_of_bus"], {"LOGICAL_BUS_1": "CAN3", "LOGICAL_BUS_2": "CAN1", "LOGICAL_BUS_3": "CAN2"})
+            self.assertEqual((st["rev_forwarded"], st["rev_remapped"], st["rev_drops"], st["rev_rejected"]), (5, 2, 3, 6))
+            self.assertEqual(st["car_tx_ports"], ["CAN2"] if role == 2 else ["CAN2", "CAN3"])
 
     def test_cfg_write_reads_back_and_prints_table(self):
         dev = self.device(role=1)
@@ -416,6 +420,7 @@ class CliTests(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("read back byte-for-byte, config_hash 0x43EB6368", r.stdout)
         self.assertIn("Routing table (3 rules", r.stdout)
+        self.assertIn("Reverse TX: disabled", r.stdout)
         self.assertIn("reverse  C3             -> LOGICAL_BUS_3  C3:0x500 -> 0x500", r.stdout)
         r = self.cli(dev, "cfg-read", "--out", str(self.tmp / "back.bin"))
         self.assertEqual(r.returncode, 0, r.stderr)
@@ -454,6 +459,9 @@ class CliTests(unittest.TestCase):
         self.assertIn("forward  LOGICAL_BUS_2  -> C3             0x24A -> C3:0x64A    1", r.stdout)
         self.assertIn("forward  LOGICAL_BUS_1  -> C3             0x24A -> C3:0x24A    8", r.stdout)
         self.assertEqual(gp.decode_config(dev.image)["rules"][3]["remap_id"], 0x64A)
+        self.assertIn("Reverse TX: ENABLED", r.stdout)
+        self.assertIn("reverse  C3             -> LOGICAL_BUS_2  C3:0x679 -> 0x679    7", r.stdout)
+        self.assertIn("reverse_tx_enabled = true", r.stderr)
 
     def test_cfg_write_rejects_collision_locally(self):
         dev = self.device(role=1)
@@ -505,23 +513,36 @@ class ConfigV4Tests(unittest.TestCase):
         doc = json.loads(HW4.read_text())
         cfg = gp.config_from_json(doc)
         self.assertEqual(gp.validate_config(cfg), "OK")
-        self.assertEqual(cfg["expected_port_map"], [0, 0, 0])
+        self.assertEqual(cfg["expected_port_map"], [1, 2, 3])
+        self.assertEqual(cfg["flags"], gp.CFG_FLAG_ENABLE_REVERSE_TX)
         self.assertEqual(len(cfg["fingerprints"]), 24)
         for bus in (0x11, 0x12, 0x13):
             self.assertEqual(sum(f["logical_bus"] == bus for f in cfg["fingerprints"]), 8)
-        self.assertTrue(all(r["dir"] == 1 and r["dst"] == 4 for r in cfg["rules"]))  # zero reverse / car-side TX
-        remaps = {(r["src"], r["can_id"], r["dlc"]): r["remap_id"] for r in cfg["rules"]}
+        fwd = [r for r in cfg["rules"] if r["dir"] == 1]
+        rev = [r for r in cfg["rules"] if r["dir"] == 2]
+        self.assertEqual((len(fwd), len(rev)), (38, 3))
+        self.assertTrue(all(r["dst"] == 4 for r in fwd))
+        # dev-sp-npu Bus 1 reverse exits: Vehicle only, each a same-bus pair with its forward rule
+        self.assertEqual(sorted((r["can_id"], r["dlc"]) for r in rev), [(0x249, 4), (0x3C2, 8), (0x679, 7)])
+        for r in rev:
+            self.assertEqual((r["src"], r["dst"], r["remap_id"]), (4, 0x12, 0))
+            self.assertTrue(any(f["src"] == r["dst"] and f["can_id"] == r["can_id"] and gp.c3_id(f) == gp.c3_id(r)
+                                for f in fwd))
+        remaps = {(r["src"], r["can_id"], r["dlc"]): r["remap_id"] for r in fwd}
         self.assertEqual(remaps[(0x11, 0x24A, 8)], 0)
         self.assertEqual(remaps[(0x12, 0x24A, 1)], 0x64A)
         self.assertEqual(remaps[(0x12, 0x399, 3)], 0x699)
         self.assertEqual(remaps[(0x12, 0x219, 7)], 0x619)
         self.assertEqual(remaps[(0x11, 0x25D, 6)], 0x65D)
         self.assertEqual(remaps[(0x11, 0x32B, 8)], 0x62B)
-        outs = [gp.c3_id(r) for r in cfg["rules"]]
+        outs = [gp.c3_id(r) for r in fwd]
         self.assertEqual(len(outs), len(set(outs)))
         img = gp.encode_config(cfg)
+        self.assertEqual(struct.unpack_from("<H", img, 12)[0], 1)
         back = gp.decode_config(img)
-        self.assertEqual([gp.c3_id(r) for r in back["rules"]], outs)
+        self.assertTrue(back["reverse_tx_enabled"])
+        self.assertEqual([gp.c3_id(r) for r in back["rules"] if r["dir"] == 1], outs)
+        self.assertEqual(gp.validate_config(back), "OK")
 
     def test_validator_mirror(self):
         base = gp.config_from_json(base_config_json())
@@ -534,11 +555,43 @@ class ConfigV4Tests(unittest.TestCase):
         self.assertEqual(verdict((F, 0x11, 4, 8, 0x24A, 0), (F, 0x12, 4, 1, 0x24A, 0)), "FWD_OUT_COLLISION")
         self.assertEqual(verdict((F, 0x11, 4, 8, 0x24A, 0), (F, 0x11, 4, 0, 0x24A, 0x64A)), "FWD_CONFLICT")
         self.assertEqual(verdict((R, 4, 0x11, 8, 0x100, 0x700), (R, 4, 0x12, 8, 0x700, 0)), "REV_MULTI_EXIT")
-        self.assertEqual(verdict((F, 0x11, 4, 8, 0x24A, 0), (R, 4, 0x11, 8, 0x24A, 0)), "LOOP")
+        self.assertEqual(verdict((F, 0x11, 4, 8, 0x24A, 0), (R, 4, 0x11, 8, 0x24A, 0)), "OK")  # same-bus pair
+        self.assertEqual(verdict((R, 4, 0x12, 4, 0x24A, 0x64A), (F, 0x12, 4, 0, 0x24A, 0x64A)), "OK")
+        self.assertEqual(verdict((F, 0x11, 4, 8, 0x24A, 0), (R, 4, 0x12, 8, 0x24A, 0)), "LOOP")
+        self.assertEqual(verdict((F, 0x11, 4, 8, 0x24B, 0x64A), (R, 4, 0x11, 8, 0x24A, 0x64A)), "LOOP")
+        self.assertEqual(verdict((R, 4, 0x11, 8, 0x24A, 0), (R, 4, 0x13, 8, 0x111, 0x24A), (F, 0x11, 4, 8, 0x24A, 0)),
+                         "REV_MULTI_EXIT")
+        self.assertEqual(verdict((R, 4, 0x11, 8, 0, 0x100)), "RULE_ID")
+        self.assertEqual(verdict((R, 4, 0x11, 0, 0x100, 0)), "RULE_DLC")
+        self.assertEqual(gp.validate_config(dict(base, flags=1)), "OK")
+        self.assertEqual(gp.validate_config(dict(base, flags=2)), "RESERVED")
         self.assertEqual(verdict((F, 0x11, 4, 8, 0x24A, 0), (R, 4, 0x11, 8, 0x24A, 0x64A)), "OK")
         self.assertEqual(verdict((F, 0x11, 4, 8, 0x24A, 0x800)), "REMAP_ID")
         self.assertEqual(verdict((F, 0x11, 1, 8, 0x24A, 0)), "RULE_BUS")  # forward never targets a car port
         self.assertEqual(gp.validate_config(dict(base, expected_port_map=[4, 0, 0])), "PORT_MAP")
+
+    def test_reverse_tx_flag_backward_compatible(self):
+        doc = base_config_json()
+        phase2 = gp.encode_config(gp.config_from_json(doc))
+        doc["reverse_tx_enabled"] = False
+        self.assertEqual(gp.encode_config(gp.config_from_json(doc)), phase2)  # byte-identical Phase 2 image
+        self.assertFalse(gp.decode_config(phase2)["reverse_tx_enabled"])
+        doc["reverse_tx_enabled"] = True
+        img = gp.encode_config(gp.config_from_json(doc))
+        self.assertEqual(len(img), 984)
+        self.assertEqual(img[12:14], b"\x01\x00")
+        self.assertEqual(img[:12] + img[14:980], phase2[:12] + phase2[14:980])
+        self.assertTrue(gp.decode_config(img)["reverse_tx_enabled"])
+        doc["reverse_tx_enabled"] = "yes"
+        with self.assertRaises(ValueError):
+            gp.config_from_json(doc)
+
+    def test_tx_direction_record(self):
+        rec = gp.encode_record({"ts_us": 5, "port": 2, "id": 0x123, "dlc": 4, "data": "01020304", "tx": True})
+        self.assertEqual(struct.unpack_from("<I", rec, 4)[0], 0x20000123)
+        f = gp.decode_record(rec)
+        self.assertEqual((f["id"], f["tx"], f["ext"]), (0x123, True, False))
+        self.assertFalse(gp.decode_record(gp.encode_record(dict(f, tx=False)))["tx"])
 
     def test_expected_port_map_forms(self):
         doc = base_config_json()
@@ -566,8 +619,8 @@ class NativeCSuite(unittest.TestCase):
         path.write_bytes(img)
         r = subprocess.run([str(exe), str(path)], capture_output=True, text=True, timeout=60)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertIn(f"real config: OK rules=38 forward=38 remapped=5 fps=24 hash=0x{gp.decode_config(img)['hash']:08X}",
-                      r.stdout)
+        self.assertIn("real config: OK rules=41 forward=38 reverse=3 remapped=5 fps=24 reverse_tx=1 car_tx_mask=0x04 "
+                      f"hash=0x{gp.decode_config(img)['hash']:08X}", r.stdout)
 
 
 if __name__ == "__main__":

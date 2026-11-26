@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 """SANPO SPINE gateway Mac USB CLI: identity, status, cfg-write, cfg-read, capture, telemetry, blackbox, faults.
 
+Phase 3: status reports reverse-path counters (rev_forwarded / rev_remapped / rev_drops / rev_rejected) and
+car_tx_ports (car ports currently in normal, TX-capable mode); cfg-write accepts "reverse_tx_enabled".
+
 MCU1 (gateway, CAN3 + CAN4=C3) = 2077308F4D4D, MCU2 (collector, CAN1 + CAN2) = 206C387F4B4B.
 Examples:
   sanpo_gw_cli.py --port /dev/cu.usbmodem2077308F4D4D1 identity
@@ -77,6 +80,9 @@ def cmd_cfg_write(dev, args):
     verdict = gp.validate_config(gp.decode_config(image))  # local mirror; firmware runs the authoritative validator
     if verdict != "OK":
         raise SystemExit(f"cfg-write: config rejected locally by the static validator: {verdict}")
+    if gp.decode_config(image)["reverse_tx_enabled"]:
+        print("cfg-write: reverse_tx_enabled = true -> car ports become TX-capable in BIDIR_ACTIVE "
+              "(reverse-rule exits only)", file=sys.stderr)
     if dev.request("CFG_BEGIN", struct.pack("<H", len(image)))[0] != 0:
         raise SystemExit("CFG_BEGIN rejected")
     for off in range(0, len(image), gp.CFG_CHUNK):
@@ -137,7 +143,7 @@ def cmd_blackbox(dev, args):
     frames = unwrap(records)
     with open(f"{args.out}.jsonl", "w") as fh:
         for f in frames:
-            fh.write(json.dumps({k: f[k] for k in ("t", "ts_us", "port", "id", "ext", "rtr", "dlc", "data")}) + "\n")
+            fh.write(json.dumps({k: f.get(k, False) for k in ("t", "ts_us", "port", "id", "ext", "rtr", "tx", "dlc", "data")}) + "\n")
     write_asc(f"{args.out}.asc", frames, datetime.datetime.now())
     print(f"blackbox: {len(frames)} frames -> {args.out}.jsonl, {args.out}.asc")
     return frames
@@ -182,7 +188,8 @@ def write_asc(path, frames, start):
         cid = f"{f['id']:X}x" if f["ext"] else f"{f['id']:X}"
         data = " ".join(f["data"][i:i + 2].upper() for i in range(0, len(f["data"]), 2))
         kind = "r" if f["rtr"] else "d"
-        lines.append(f"{f['t'] - t0:11.6f} {f['port']}  {cid:<15} Rx   {kind} {f['dlc']:X} {data}".rstrip())
+        direction = "Tx" if f.get("tx") else "Rx"
+        lines.append(f"{f['t'] - t0:11.6f} {f['port']}  {cid:<15} {direction}   {kind} {f['dlc']:X} {data}".rstrip())
     lines.append("End TriggerBlock")
     Path(path).write_text("\n".join(lines) + "\n")
 
@@ -223,7 +230,7 @@ def cmd_capture(dev, args):
             print(f"event: id 0x{trigger:X} at t={t0:.6f}s, kept PRE {args.pre_ms} ms / POST {args.post_ms} ms")
     with open(f"{args.out}.jsonl", "w") as fh:
         for f in frames:
-            fh.write(json.dumps({k: f[k] for k in ("t", "ts_us", "port", "id", "ext", "rtr", "dlc", "data")}) + "\n")
+            fh.write(json.dumps({k: f.get(k, False) for k in ("t", "ts_us", "port", "id", "ext", "rtr", "tx", "dlc", "data")}) + "\n")
     write_asc(f"{args.out}.asc", frames, start)
     print(f"captured {len(frames)} frames -> {args.out}.jsonl, {args.out}.asc")
     return frames

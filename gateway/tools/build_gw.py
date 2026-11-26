@@ -54,7 +54,7 @@ def build(app, role, gcc, objcopy, size):
         shutil.rmtree(out)
     objdir.mkdir(parents=True)
     common = [gcc, "-mcpu=cortex-m0plus", "-mthumb", "-std=gnu11", "-Os", "-g", "-ffunction-sections",
-              "-fdata-sections", "-DUSE_HAL_DRIVER", "-DSTM32G0B1xx", f"-DGW_MCU_ROLE={role}", "-DGW_PHASE=2"]
+              "-fdata-sections", "-DUSE_HAL_DRIVER", "-DSTM32G0B1xx", f"-DGW_MCU_ROLE={role}", "-DGW_PHASE=3"]
     for inc in INCLUDES:
         common += ["-I", str(inc)]
     strict = sorted((GW / "protocol").glob("*.c")) + sorted((GW / "firmware/common").glob("*.c")) + \

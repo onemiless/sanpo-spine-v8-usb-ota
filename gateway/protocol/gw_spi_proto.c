@@ -23,6 +23,7 @@ void GwSpi_Encode(uint8_t out[GW_SPI_XFER_SIZE], const gw_spi_hdr_t *h, const ui
   gw_put_u16(out + 26, h->ack_seq);
   gw_put_u16(out + 28, h->cfg_progress);
   out[30] = h->flags;
+  out[31] = h->aux;
   if (payload && len) memcpy(out + GW_SPI_HDR_SIZE, payload, len > GW_SPI_PAYLOAD_SIZE ? GW_SPI_PAYLOAD_SIZE : len);
   gw_put_u16(out + GW_SPI_CRC_OFFSET, GwCrc16(out, GW_SPI_CRC_OFFSET));
 }
@@ -45,8 +46,9 @@ int GwSpi_Decode(const uint8_t in[GW_SPI_XFER_SIZE], gw_spi_hdr_t *h)
   h->ack_seq = gw_get_u16(in + 26);
   h->cfg_progress = gw_get_u16(in + 28);
   h->flags = in[30];
-  if (h->msg_type < GW_SPI_MSG_DATA || h->msg_type > GW_SPI_MSG_CFG_ACK || h->count > GW_SPI_MAX_FRAMES ||
-      (h->msg_type == GW_SPI_MSG_CFG_SYNC && h->count != 0U))
+  h->aux = in[31];
+  if (h->msg_type < GW_SPI_MSG_DATA || h->msg_type > GW_SPI_MSG_REV_TX || h->count > GW_SPI_MAX_FRAMES ||
+      (h->msg_type == GW_SPI_MSG_CFG_SYNC && h->count != 0U) || (h->msg_type == GW_SPI_MSG_REV_TX && h->count == 0U))
     return GW_SPI_E_FORMAT;
   return GW_SPI_OK;
 }
@@ -75,12 +77,27 @@ static void slave_cfg_chunk(gw_spi_slave_t *s, const uint8_t *p)
   if (offset != s->cfg_rx.received) return; /* duplicate or out of order: master follows cfg_progress */
   if (GwCfgSession_Write(&s->cfg_rx, offset, p + 9, len) != GW_CFG_OK) { GwCfgSession_Abort(&s->cfg_rx); return; }
   if (s->cfg_rx.received != s->cfg_rx.total) return;
-  memcpy(s->mirror_image, s->cfg_rx.buf, GW_CFG_IMAGE_SIZE);
-  if (GwCfgSession_Commit(&s->cfg_rx, &s->mirror) == GW_CFG_OK && GwConfig_ImageHash(s->mirror_image) == hash)
+  if (GwConfig_ImageHash(s->cfg_rx.buf) != hash) { GwCfgSession_Abort(&s->cfg_rx); return; }
+  if (GwCfgSession_Commit(&s->cfg_rx, &s->mirror) == GW_CFG_OK)
   {
+    memcpy(s->mirror_image, s->cfg_rx.buf, GW_CFG_IMAGE_SIZE);
     s->mirror_valid = 1U;
     s->mirror_hash = hash;
     s->send_cfg_ack = 1U;
+  }
+}
+
+/* At-most-once: a repeated rev_seq (master retry after a lost ack) is acked again but never re-queued. */
+static void slave_rev_tx(gw_spi_slave_t *s, const gw_spi_hdr_t *h, const uint8_t *p)
+{
+  if (p[0] == 0U || p[0] == s->last_rev_seq) return;
+  s->last_rev_seq = p[0];
+  if (h->mode != GW_MODE_BIDIR_ACTIVE || !s->rev_ring) { s->rev_rejected += h->count; return; }
+  for (unsigned i = 0; i < h->count; i++)
+  {
+    gw_can_frame_t f;
+    if (GwFrame_Decode(p + GW_SPI_REV_HDR + i * GW_FRAME_RECORD_SIZE, &f) != 0) { s->rev_rejected++; continue; }
+    if (GwRing_Push(s->rev_ring, &f) == 0) s->rev_rx++; /* overflow counted in rev_ring->drops */
   }
 }
 
@@ -91,8 +108,12 @@ void GwSpiSlave_Receive(gw_spi_slave_t *s, const uint8_t in[GW_SPI_XFER_SIZE], u
   s->rx_ok++;
   s->time_offset_us = (int32_t)(h.tx_time_us - now_us);
   s->master_map_epoch = h.map_epoch;
+  s->master_mode = h.mode;
+  s->master_hash = h.config_hash;
+  GwSpi_UnpackMap(h.aux, s->master_port_of_bus);
   s->capture_all = (h.flags & GW_SPI_FLAG_CAPTURE_ALL) ? 1U : 0U;
   if (h.msg_type == GW_SPI_MSG_CFG_SYNC) slave_cfg_chunk(s, in + GW_SPI_HDR_SIZE);
+  if (h.msg_type == GW_SPI_MSG_REV_TX) slave_rev_tx(s, &h, in + GW_SPI_HDR_SIZE);
 
   if (!(h.flags & GW_SPI_FLAG_SYNCED)) return;
   uint16_t acked_next = (uint16_t)(h.ack_seq + 1U);
@@ -140,6 +161,8 @@ void GwSpiSlave_Build(gw_spi_slave_t *s, uint8_t out[GW_SPI_XFER_SIZE], uint32_t
                        (s->tx_ring->drops ? GW_HEALTH_DROPPED : 0U) |
                        (GwRing_Count(s->tx_ring) ? GW_HEALTH_BACKLOG : 0U));
   h.mode = s->mode;
+  h.flags = s->slave_flags;
+  h.aux = s->last_rev_seq;
   h.cfg_progress = s->cfg_rx.active ? s->cfg_rx.received : 0U;
   GwSpi_Encode(out, &h, s->batch[slot], (size_t)h.count * GW_FRAME_RECORD_SIZE);
   s->send_cfg_ack = 0U;
@@ -167,9 +190,55 @@ int GwSpiSlave_Offer(gw_spi_slave_t *s, const gw_can_frame_t *f)
 
 void GwSpiMaster_Init(gw_spi_master_t *m) { memset(m, 0, sizeof(*m)); }
 
+void GwSpiMaster_FlushRev(gw_spi_master_t *m)
+{
+  gw_can_frame_t f;
+  if (m->rev_seq) m->rev_flushed += m->rev_count;
+  m->rev_seq = 0U;
+  while (m->rev_ring && GwRing_Pop(m->rev_ring, &f) == 0) m->rev_flushed++;
+}
+
+/* Keeps / refills the single in-flight REV_TX batch. Returns 1 when a batch must be (re)sent. */
+static int master_rev_prepare(gw_spi_master_t *m, uint32_t now_us)
+{
+  gw_can_frame_t f;
+  if (m->mode != GW_MODE_BIDIR_ACTIVE ||
+      (m->rev_seq && (m->map_epoch != m->rev_epoch || m->cfg_hash != m->rev_cfg_hash)))
+  {
+    GwSpiMaster_FlushRev(m);
+    if (m->mode != GW_MODE_BIDIR_ACTIVE) return 0;
+  }
+  if (m->rev_seq && GwRouter_IsExpired(now_us, m->rev_oldest_us))
+  {
+    m->rev_expired += m->rev_count; /* never deliver late: drop the whole unacked batch */
+    m->rev_seq = 0U;
+  }
+  if (m->rev_seq || !m->rev_ring) return m->rev_seq != 0U;
+  uint8_t n = 0;
+  while (n < GW_SPI_MAX_FRAMES && GwRing_Pop(m->rev_ring, &f) == 0)
+  {
+    if (GwRouter_IsExpired(now_us, f.ts_us)) { m->rev_expired++; continue; }
+    if (n == 0U) m->rev_oldest_us = f.ts_us;
+    GwFrame_Encode(&m->rev_batch[n * GW_FRAME_RECORD_SIZE], &f);
+    n++;
+  }
+  if (n == 0U) return 0;
+  m->rev_count = n;
+  uint8_t next = (uint8_t)(m->rev_next_seq + 1U);
+  if (next == 0U) next = 1U;
+  if (next == m->slave_rev_ack) next = (uint8_t)(next + 1U == 0U ? 1U : next + 1U);
+  m->rev_next_seq = next;
+  m->rev_seq = next;
+  m->rev_epoch = m->map_epoch;
+  m->rev_cfg_hash = m->cfg_hash;
+  m->rev_sends = 0U;
+  m->rev_batches++;
+  return 1;
+}
+
 void GwSpiMaster_Build(gw_spi_master_t *m, uint8_t out[GW_SPI_XFER_SIZE], uint32_t now_us)
 {
-  uint8_t payload[9 + GW_SPI_CFG_CHUNK];
+  uint8_t payload[GW_SPI_PAYLOAD_SIZE];
   size_t len = 0;
   gw_spi_hdr_t h = {0};
   h.msg_type = GW_SPI_MSG_DATA;
@@ -183,6 +252,8 @@ void GwSpiMaster_Build(gw_spi_master_t *m, uint8_t out[GW_SPI_XFER_SIZE], uint32
   h.mode = m->mode;
   h.ack_seq = (uint16_t)(m->expect_seq - 1U);
   h.flags = (uint8_t)((m->synced ? GW_SPI_FLAG_SYNCED : 0U) | (m->capture_all ? GW_SPI_FLAG_CAPTURE_ALL : 0U));
+  h.aux = GwSpi_PackMap(m->port_of_bus);
+  int rev = master_rev_prepare(m, now_us);
   if (m->cfg_image && m->slave_seen && m->slave_hash != m->cfg_hash)
   {
     if (m->sync_hash != m->cfg_hash)
@@ -201,6 +272,16 @@ void GwSpiMaster_Build(gw_spi_master_t *m, uint8_t out[GW_SPI_XFER_SIZE], uint32
     memcpy(payload + 9, m->cfg_image + offset, n);
     len = 9U + n;
   }
+  else if (rev)
+  {
+    h.msg_type = GW_SPI_MSG_REV_TX;
+    h.count = m->rev_count;
+    payload[0] = m->rev_seq;
+    payload[1] = 0U;
+    memcpy(payload + GW_SPI_REV_HDR, m->rev_batch, (size_t)m->rev_count * GW_FRAME_RECORD_SIZE);
+    len = GW_SPI_REV_HDR + (size_t)m->rev_count * GW_FRAME_RECORD_SIZE;
+    if (m->rev_sends++) m->rev_retries++;
+  }
   GwSpi_Encode(out, &h, payload, len);
 }
 
@@ -208,7 +289,8 @@ int GwSpiMaster_Receive(gw_spi_master_t *m, const uint8_t in[GW_SPI_XFER_SIZE], 
 {
   gw_spi_hdr_t h;
   int rc = GwSpi_Decode(in, &h);
-  if (rc == GW_SPI_OK && (h.role != GW_ROLE_MCU2 || h.msg_type == GW_SPI_MSG_CFG_SYNC)) rc = GW_SPI_E_FORMAT;
+  if (rc == GW_SPI_OK && (h.role != GW_ROLE_MCU2 || h.msg_type == GW_SPI_MSG_CFG_SYNC || h.msg_type == GW_SPI_MSG_REV_TX))
+    rc = GW_SPI_E_FORMAT;
   if (rc != GW_SPI_OK)
   {
     m->rx_err++;
@@ -219,6 +301,7 @@ int GwSpiMaster_Receive(gw_spi_master_t *m, const uint8_t in[GW_SPI_XFER_SIZE], 
       m->slave_health = 0U;
       m->slave_mode = 0U;
       m->slave_hash = 0U;
+      m->slave_flags = 0U;
       m->synced = 0U;
     }
     return rc;
@@ -232,6 +315,13 @@ int GwSpiMaster_Receive(gw_spi_master_t *m, const uint8_t in[GW_SPI_XFER_SIZE], 
   m->slave_drops = h.drops;
   m->slave_map_epoch = h.map_epoch;
   m->slave_cfg_progress = h.cfg_progress;
+  m->slave_flags = h.flags;
+  m->slave_rev_ack = h.aux;
+  if (m->rev_seq && h.aux == m->rev_seq && m->rev_sends)
+  {
+    m->rev_acked += m->rev_count;
+    m->rev_seq = 0U;
+  }
 
   if (!m->synced) { m->synced = 1U; m->expect_seq = h.seq; }
   if (h.seq != m->expect_seq)

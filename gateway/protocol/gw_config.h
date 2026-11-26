@@ -1,7 +1,8 @@
 /* Config v4: fixed 984-byte little-endian image, CRC-32 protected, statically validated.
  *
  *   0   magic u32 'GWC4'      4 version u16 = 4   6 rule_count u8   7 fp_count u8
- *   8   revision u32          12 flags u16 (0)    14 reserved u16 (0)
+ *   8   revision u32          12 flags u16        14 reserved u16 (0)
+ *       flags bit 0 = ENABLE_REVERSE_TX (Phase 3 reverse TX opt-in), every other bit must be 0
  *   16  expected_port_map[3] u8 (logical bus 1..3 -> CAN1..CAN3, 0 = unset) + pad u8
  *   20  rules[96] x 8 : dir u8, src u8, dst u8, dlc u8, can_id u16, remap_id u16
  *       forward: src LOGICAL_BUS_n -> dst CAN4 (C3); car can_id is sent on C3 as remap_id (0 = can_id)
@@ -22,7 +23,9 @@
 #define GW_CFG_IMAGE_SIZE 984U
 
 #define GW_RULE_FORWARD 1U /* logical car bus -> CAN4 (C3) */
-#define GW_RULE_REVERSE 2U /* CAN4 (C3) -> logical car bus (Phase 2: validated, never transmitted) */
+#define GW_RULE_REVERSE 2U /* CAN4 (C3) -> logical car bus (transmitted only in Phase 3 BIDIR_ACTIVE) */
+
+#define GW_CFG_FLAG_ENABLE_REVERSE_TX 0x0001U
 
 typedef struct
 {
@@ -81,8 +84,8 @@ int GwCfgSession_Write(gw_cfg_session_t *s, uint16_t offset, const uint8_t *data
 int GwCfgSession_Commit(gw_cfg_session_t *s, gw_config_t *out);
 void GwCfgSession_Abort(gw_cfg_session_t *s);
 
-/* Software TX gate. Phase < 2 or SAFE_* modes: always 0. Phase 2 FORWARD_ACTIVE: CAN4 (C3) only;
- * car-side ports CAN1..CAN3 are always refused. */
+/* Software TX gate. Phase < 2 or SAFE_* modes: always 0. Phase 2: CAN4 (C3) in FORWARD_ACTIVE only.
+ * Phase >= 3: CAN4 in FORWARD_ACTIVE or BIDIR_ACTIVE; car ports CAN1..CAN3 in BIDIR_ACTIVE only. */
 uint8_t GwTxGate_Allowed(uint8_t phase, uint8_t mode, uint8_t port);
 
 /* 2048-bit standard-ID bitmap of every fingerprint and forward-rule car ID ("IDs of interest"):

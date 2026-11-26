@@ -66,13 +66,15 @@ int GwUsbParser_Feed(gw_usb_parser_t *p, uint8_t byte, gw_usb_msg_t *msg);
 /* Returns total encoded size, or 0 if it does not fit in cap / payload too long. */
 size_t GwUsb_Encode(uint8_t *out, size_t cap, uint8_t type, uint8_t seq, const uint8_t *payload, uint16_t len);
 
-/* GET_STATUS response payload (identical layout on MCU1 and MCU2), 71 bytes:
+/* GET_STATUS response payload (identical layout on MCU1 and MCU2), 88 bytes (Phase 2 hosts read the first 71):
  *  0 role | 1 mode | 2 line_state | 3 port_of_bus[3] | 6 config_hash u32 | 10 map_epoch u32 |
  * 14 uptime_ms u32 | 18 rx_frames[4] u32 (CAN1..CAN4, 0 = not observed) | 34 drops u32 |
  * 38 bus_off_mask u8 | 39 passive_mask u8 (bit n = CANn) | 40 spi_ok u32 | 44 spi_err u32 |
- * 48 peer_seen u8 | 49 peer_cfg_synced u8 | 50 capture_mask u8 | 51 tx_frames u32 (CAN4 only) |
- * 55 hw_lost u32 (FDCAN RX FIFO overruns) | 59 forwarded u32 | 63 remapped u32 | 67 tx_drops u32 */
-#define GW_STATUS_SIZE 71U
+ * 48 peer_seen u8 | 49 peer_cfg_synced u8 | 50 capture_mask u8 | 51 tx_frames u32 (all ports) |
+ * 55 hw_lost u32 (FDCAN RX FIFO overruns) | 59 forwarded u32 | 63 remapped u32 | 67 tx_drops u32 |
+ * 71 rev_forwarded u32 | 75 rev_remapped u32 | 79 rev_drops u32 | 83 rev_rejected u32 |
+ * 87 car_tx_mask u8 (bit n = CANn in normal / TX-capable mode; MCU1 reports CAN1..CAN3 combined) */
+#define GW_STATUS_SIZE 88U
 typedef struct
 {
   uint8_t role, mode, line_state, port_of_bus[3];
@@ -82,6 +84,8 @@ typedef struct
   uint8_t peer_seen, peer_cfg_synced, capture_mask;
   uint32_t tx_frames, hw_lost;
   uint32_t forwarded, remapped, tx_drops;
+  uint32_t rev_forwarded, rev_remapped, rev_drops, rev_rejected;
+  uint8_t car_tx_mask;
 } gw_status_t;
 void GwStatus_Encode(const gw_status_t *s, uint8_t out[GW_STATUS_SIZE]);
 

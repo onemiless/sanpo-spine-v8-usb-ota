@@ -9,6 +9,7 @@
 #define GW_USB_RING_SLOTS 512U
 #define GW_SPI_RING_SLOTS 512U /* MCU2 CAN1+CAN2 -> SPI and MCU1 SPI -> superloop (~3,300 fps peak) */
 #define GW_TX_RING_SLOTS  64U  /* MCU1 forward queue in front of the 3-deep CAN4 TX FIFO */
+#define GW_REV_RING_SLOTS 32U  /* Phase 3 reverse queues (MCU1 CAN3 TX / SPI REV_TX, MCU2 REV_TX RX) */
 
 typedef struct
 {

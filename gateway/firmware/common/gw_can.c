@@ -7,7 +7,7 @@ static gw_can_t *s_can[2];
 
 int GwCan_Init(gw_can_t *c, FDCAN_GlobalTypeDef *instance, uint8_t port, uint8_t monitoring, gw_ring_t *ring)
 {
-  if (GW_IS_CAR_PORT(port) && !monitoring) return -1; /* car side is listen-only, no exceptions */
+  if (GW_IS_CAR_PORT(port) && !monitoring) return -1; /* car side always starts listen-only, no exceptions */
   memset(c, 0, sizeof(*c));
   c->ring = ring;
   c->port = port;
@@ -39,16 +39,46 @@ int GwCan_Init(gw_can_t *c, FDCAN_GlobalTypeDef *instance, uint8_t port, uint8_t
   return HAL_FDCAN_Start(&c->h) == HAL_OK ? 0 : -1;
 }
 
+int GwCan_SetCarTxMode(gw_can_t *c, uint8_t enable_normal)
+{
+  if (!GW_IS_CAR_PORT(c->port)) return -1;
+  uint8_t want_mon = (uint8_t)(enable_normal ? 0U : 1U);
+  uint8_t hw_mon = (c->h.Instance->CCCR & FDCAN_CCCR_MON) ? 1U : 0U;
+  uint8_t hw_running = (c->h.Instance->CCCR & FDCAN_CCCR_INIT) ? 0U : 1U;
+  if (c->monitoring == want_mon && hw_mon == want_mon && hw_running) return 0;
+  if (hw_running) HAL_FDCAN_RxFifo0Callback(&c->h, 0U); /* salvage queued RX before stop */
+  (void)GwCan_TxAbort(c);
+  c->monitoring = 1U; /* software TX refused immediately and stays refused on any HAL error */
+  (void)HAL_FDCAN_Stop(&c->h);
+  c->h.Init.Mode = enable_normal ? FDCAN_MODE_NORMAL : FDCAN_MODE_BUS_MONITORING;
+  c->h.Init.AutoRetransmission = enable_normal ? ENABLE : DISABLE;
+  if (HAL_FDCAN_Init(&c->h) != HAL_OK ||
+      HAL_FDCAN_ConfigGlobalFilter(&c->h, FDCAN_ACCEPT_IN_RX_FIFO0, FDCAN_ACCEPT_IN_RX_FIFO0,
+                                   FDCAN_FILTER_REMOTE, FDCAN_FILTER_REMOTE) != HAL_OK ||
+      HAL_FDCAN_ActivateNotification(&c->h, FDCAN_IT_RX_FIFO0_NEW_MESSAGE | FDCAN_IT_RX_FIFO0_MESSAGE_LOST |
+                                     FDCAN_IT_BUS_OFF | FDCAN_IT_ERROR_PASSIVE, 0) != HAL_OK ||
+      HAL_FDCAN_Start(&c->h) != HAL_OK)
+  {
+    SET_BIT(c->h.Instance->CCCR, FDCAN_CCCR_INIT); /* keep hardware halted; next call will retry */
+    return -1;
+  }
+  uint32_t psr = c->h.Instance->PSR;
+  c->passive = (psr & FDCAN_PSR_EP) ? 1U : 0U;
+  c->bus_off = (psr & FDCAN_PSR_BO) ? 1U : 0U;
+  c->bus_off_armed = 0U;
+  c->monitoring = want_mon;
+  return 0;
+}
+
 static int tx_possible(const gw_can_t *c, uint8_t mode)
 {
-  return c->port == GW_PORT_C3 && !c->monitoring && !c->bus_off && GwTxGate_Allowed(GW_PHASE, mode, c->port);
+  return !c->monitoring && !c->bus_off && GwTxGate_Allowed(GW_PHASE, mode, c->port);
 }
 
 int GwCan_Transmit(gw_can_t *c, const gw_can_frame_t *f, uint8_t mode)
 {
   if (!tx_possible(c, mode) || f->dlc == 0U || f->dlc > 8U || (f->flags & (GW_FRAME_FLAG_EXT | GW_FRAME_FLAG_RTR)))
     return -1;
-#if GW_MCU_ROLE == 1
   FDCAN_TxHeaderTypeDef hdr = {0};
   hdr.Identifier = f->id & 0x7FFU;
   hdr.IdType = FDCAN_STANDARD_ID;
@@ -61,19 +91,47 @@ int GwCan_Transmit(gw_can_t *c, const gw_can_frame_t *f, uint8_t mode)
   if (HAL_FDCAN_AddMessageToTxFifoQ(&c->h, &hdr, (uint8_t *)f->data) != HAL_OK) return -1;
   c->tx++;
   return 0;
-#else
-  return -1; /* MCU2 owns car ports only: no TX path is compiled in. */
-#endif
 }
 
-uint32_t GwCan_TxFree(gw_can_t *c)
+uint32_t GwCan_TxFree(gw_can_t *c, uint8_t mode)
 {
-#if GW_MCU_ROLE == 1
-  if (c->port == GW_PORT_C3 && !c->monitoring && !c->bus_off) return HAL_FDCAN_GetTxFifoFreeLevel(&c->h);
-#else
-  (void)c;
-#endif
-  return 0U;
+  return tx_possible(c, mode) ? HAL_FDCAN_GetTxFifoFreeLevel(&c->h) : 0U;
+}
+
+uint32_t GwCan_ServiceTxQueue(gw_can_t *c, gw_ring_t *q, gw_tx_watch_t *w, uint8_t mode, uint32_t now_ms,
+                              uint32_t now_us, uint32_t stall_ms, uint32_t max_age_us)
+{
+  gw_can_frame_t f;
+  uint32_t drops = 0U;
+  if (!tx_possible(c, mode))
+  {
+    while (GwRing_Pop(q, &f) == 0) {} /* TX no longer allowed: discard queue */
+    (void)GwCan_TxAbort(c);
+    w->prev_pending = 0U;
+    w->last_progress_ms = now_ms;
+    return 0U;
+  }
+  uint32_t pending = GwCan_TxPending(c);
+  if (pending == 0U || pending != w->prev_pending)
+  {
+    w->last_progress_ms = now_ms;
+  }
+  else if ((uint32_t)(now_ms - w->last_progress_ms) >= stall_ms)
+  {
+    /* Bus not acknowledging: abort stalled hardware requests AND flush queued stale frames. */
+    drops += GwCan_TxAbort(c);
+    while (GwRing_Pop(q, &f) == 0) drops++;
+    w->last_progress_ms = now_ms;
+  }
+  uint32_t free_slots = GwCan_TxFree(c, mode);
+  while (free_slots && GwRing_Pop(q, &f) == 0)
+  {
+    if ((int32_t)(now_us - f.ts_us) > (int32_t)max_age_us) { drops++; continue; }
+    if (GwCan_Transmit(c, &f, mode) != 0) drops++;
+    else free_slots--;
+  }
+  w->prev_pending = GwCan_TxPending(c);
+  return drops;
 }
 
 uint32_t GwCan_TxPending(const gw_can_t *c)
@@ -98,7 +156,8 @@ void GwCan_Service(gw_can_t *c, uint32_t now_ms)
   }
   if (c->bus_off && c->bus_off_armed && (uint32_t)(now_ms - c->bus_off_ms) >= 100U)
   {
-    CLEAR_BIT(c->h.Instance->CCCR, FDCAN_CCCR_INIT); /* request bus-off recovery (128 x 11 recessive bits) */
+    if (c->h.Instance->PSR & FDCAN_PSR_BO)
+      CLEAR_BIT(c->h.Instance->CCCR, FDCAN_CCCR_INIT); /* recover real bus-off only; never restart a halted switch */
     c->bus_off_armed = 0U;
     c->bus_off = 0U;
   }
