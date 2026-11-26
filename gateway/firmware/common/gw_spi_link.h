@@ -15,8 +15,9 @@ void GwSpiLink_Init(uint8_t master);
 int GwSpiLink_MasterStart(void);
 /* Master: 1 = transfer finished (g_spi_rx valid), -1 = aborted after 5 ms timeout, 0 = in progress. */
 int GwSpiLink_MasterDone(uint32_t now_ms);
-/* Slave: bind protocol state; the DMA-complete ISR runs Receive/Build and re-arms immediately. */
+/* Slave: bind protocol state; completion is processed in the superloop. */
 void GwSpiLink_SlaveStart(gw_spi_slave_t *slave);
+int GwSpiLink_SlaveHealthy(void); /* no DMA fault awaiting resynchronisation */
 /* Slave: resynchronise when a transfer ended misaligned (call from the superloop). */
 void GwSpiLink_SlaveService(void);
 

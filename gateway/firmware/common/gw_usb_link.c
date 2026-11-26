@@ -45,10 +45,10 @@ void GwUsbLink_OnReset(void)
   s_in_flight = 0U;
 }
 
-int GwUsbLink_ReadByte(uint8_t *b)
+int GwUsbLink_ReadByte(uint8_t *b, uint32_t session)
 {
   __disable_irq();
-  if (s_rx_head == s_rx_tail)
+  if (session != s_session || s_rx_head == s_rx_tail)
   {
     __enable_irq();
     return -1;
@@ -61,10 +61,10 @@ int GwUsbLink_ReadByte(uint8_t *b)
 
 uint32_t GwUsbLink_TxSpace(void) { return GW_USB_TX_BUF - s_fill; }
 
-int GwUsbLink_Send(const uint8_t *data, uint32_t len)
+int GwUsbLink_Send(const uint8_t *data, uint32_t len, uint32_t session)
 {
-  uint32_t session = s_session, fill = s_fill;
-  if (len > GW_USB_TX_BUF - fill) return -1;
+  uint32_t fill = s_fill;
+  if (session != s_session || len > GW_USB_TX_BUF - fill) return -1;
   memcpy(&s_tx[s_cur][fill], data, len);
   __disable_irq();
   if (session != s_session)

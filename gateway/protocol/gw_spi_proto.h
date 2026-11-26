@@ -96,11 +96,12 @@ typedef struct
   uint8_t master_mode, master_port_of_bus[GW_LOGICAL_BUS_COUNT];
   uint32_t master_hash;
   gw_ring_t *rev_ring; /* accepted REV_TX frames for the superloop; NULL = every REV_TX is rejected */
-  uint8_t last_rev_seq;
+  uint8_t last_rev_seq, rev_invalidated; /* latched until the MCU2 TX pass clears old queues */
   uint32_t rev_rx, rev_rejected;
 } gw_spi_slave_t;
 
 void GwSpiSlave_Init(gw_spi_slave_t *s, gw_ring_t *tx_ring);
+void GwSpiSlave_TransportError(gw_spi_slave_t *s);
 void GwSpiSlave_Receive(gw_spi_slave_t *s, const uint8_t in[GW_SPI_XFER_SIZE], uint32_t now_us);
 void GwSpiSlave_Build(gw_spi_slave_t *s, uint8_t out[GW_SPI_XFER_SIZE], uint32_t now_us);
 /* Queue a local car frame for MCU1. Without CAPTURE_ALL and with a valid mirror, only fingerprint /

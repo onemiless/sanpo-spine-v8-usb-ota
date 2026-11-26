@@ -11,6 +11,7 @@ static uint8_t request[GW_USB_MAX_FRAME], tx[GW_USB_TX_BUF];
 static jmp_buf reset;
 static uint32_t tick_reads;
 static unsigned status_requests;
+static int reset_on_read;
 
 uint32_t HAL_GetTick(void) { tick_reads++; return tick++; }
 void GwBoard_Serial(char out[13]) { memcpy(out, "123456789012", 13); }
@@ -23,15 +24,20 @@ uint32_t GwUsbLink_TxSpace(void) { return GW_USB_TX_BUF - fill; }
 uint32_t GwUsbLink_TxQueued(void) { return queued; }
 uint32_t GwUsbLink_TxCompleted(void) { return completed; }
 void GwUsbLink_Poll(void) {}
-int GwUsbLink_ReadByte(uint8_t *b)
+int GwUsbLink_ReadByte(uint8_t *b, uint32_t expected_session)
 {
-  if (read_index == request_len) return -1;
+  if (reset_on_read && read_index == 4)
+  {
+    reset_on_read = 0;
+    session++; /* next byte belongs to a freshly enumerated CDC session */
+  }
+  if (expected_session != session || read_index == request_len) return -1;
   *b = request[read_index++];
   return 0;
 }
-int GwUsbLink_Send(const uint8_t *data, uint32_t len)
+int GwUsbLink_Send(const uint8_t *data, uint32_t len, uint32_t expected_session)
 {
-  if (len > GwUsbLink_TxSpace()) return -1;
+  if (expected_session != session || len > GwUsbLink_TxSpace()) return -1;
   memcpy(tx + fill, data, len);
   fill += len;
   queued += len;
@@ -47,6 +53,20 @@ int main(int argc, char **argv)
   gw_ring_t ring;
   GwRing_Init(&ring, frames, 2);
   GwMgmt_Init(&hooks, &ring);
+
+  if (argc > 1 && strcmp(argv[1], "reset-during-command") == 0)
+  {
+    memcpy(request, "AT+OTA\r\n", 8);
+    request_len = 8;
+    reset_on_read = 1;
+    GwMgmt_Process();
+    assert(session == 1 && read_index == 4 && fill == 0);
+    read_index = 0;
+    request_len = (uint32_t)GwUsb_Encode(request, sizeof(request), GW_CMD_GET_STATUS, 45, NULL, 0);
+    GwMgmt_Process();
+    assert(status_requests == 1 && tx[2] == (GW_CMD_GET_STATUS | GW_RSP_FLAG) && tx[3] == 45);
+    return 0;
+  }
 
   fill = queued = GW_USB_TX_BUF;
   request_len = (uint32_t)GwUsb_Encode(request, sizeof(request), GW_CMD_GET_STATUS, 42, NULL, 0);

@@ -641,6 +641,19 @@ class NativeCSuite(unittest.TestCase):
 
 
     @unittest.skipUnless(shutil.which("gcc"), "gcc not installed")
+    def test_mcu2_tx_revocation_and_recovery(self):
+        build = tempfile.TemporaryDirectory()
+        self.addCleanup(build.cleanup)
+        exe = Path(build.name) / "test_mcu2_tx"
+        cmd = ["gcc", "-std=gnu11", "-Wall", "-Wextra", "-Werror", "-DGW_MCU_ROLE=2",
+               "-I", str(GW / "tests/stubs"), "-I", str(GW / "firmware/common"), "-I", str(GW / "protocol"),
+               str(GW / "tests/test_mcu2_tx.c"), *map(str, sorted((GW / "protocol").glob("*.c"))), "-o", str(exe)]
+        subprocess.run(cmd, check=True)
+        for scenario in ("withdraw", "epoch", "dma", "crc", "rapid", "rapid-dma", "rapid-valid", "rapid-map"):
+            with self.subTest(scenario=scenario):
+                subprocess.run([str(exe), scenario], check=True, timeout=5)
+
+    @unittest.skipUnless(shutil.which("gcc"), "gcc not installed")
     def test_usb_backpressure_and_dfu_ack(self):
         build = tempfile.TemporaryDirectory()
         self.addCleanup(build.cleanup)
@@ -653,7 +666,7 @@ class NativeCSuite(unittest.TestCase):
         if sys.platform == "darwin":  # Mach-O cannot compile the target ELF section marker
             cmd.insert(1, "-D__attribute__(x)=")
         subprocess.run(cmd, check=True)
-        for args in ([], ["binary"], ["disconnect"]):
+        for args in ([], ["binary"], ["disconnect"], ["reset-during-command"]):
             subprocess.run([str(exe), *args], check=True, timeout=5)
 
 

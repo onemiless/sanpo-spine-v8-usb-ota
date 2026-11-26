@@ -1,6 +1,6 @@
 # SANPO SPINE V8 双 STM32G0B1 网关（Phase 3：受控单出口反向发送 + 同总线双向 + 反向 remap_id）
 
-`SANPO_USB_OTA/` 是已验证的 V83 恢复基线，本目录不修改其中任何文件，只在构建时只读引用其 ST HAL、CMSIS 和 USB Device Library 源码。网关固件为裸机超级循环 + HAL 中断 + DMA，不链接 `libloop_function_v8_g0.a`，不使用 FreeRTOS。固件版本 `V1.2.1 PHASE3`。
+`SANPO_USB_OTA/` 是已验证的 V83 恢复基线，本目录不修改其中任何文件，只在构建时只读引用其 ST HAL、CMSIS 和 USB Device Library 源码。网关固件为裸机超级循环 + HAL 中断 + DMA，不链接 `libloop_function_v8_g0.a`，不使用 FreeRTOS。固件版本 `V1.2.2 PHASE3`。
 
 ## 架构（仓库配置与预期端口）
 
@@ -19,7 +19,7 @@
 
 ### 发送安全边界
 
-- 车侧端口最小权限：CAN1/CAN2/CAN3 **全部以硬件 Bus Monitoring 初始化**（`GwCan_Init()` 拒绝以非监听模式初始化车侧端口）。`GwCan_SetCarTxMode()` 只把 `GwRouter_CarTxNeededMask()` 中的端口（`BIDIR_ACTIVE` + `reverse_tx_enabled` + 有效端口映射下的反向规则出口）切到 Normal（自动重发），其余端口始终监听；一旦离开 `BIDIR_ACTIVE`，立即中止待发帧、清空反向队列并切回 Bus Monitoring。
+- 车侧端口最小权限：CAN1/CAN2/CAN3 **全部以硬件 Bus Monitoring 初始化**（`GwCan_Init()` 拒绝以非监听模式初始化车侧端口）。`GwCan_SetCarTxMode()` 只把 `GwRouter_CarTxNeededMask()` 中的端口（`BIDIR_ACTIVE` + `reverse_tx_enabled` + 有效端口映射下的反向规则出口）切到 Normal（自动重发），其余端口始终监听；撤销 `BIDIR_ACTIVE` 时，发送循环清空反向队列、请求取消硬件待发帧，并切回 Bus Monitoring。
 - 软件 TX 闸门 `GwTxGate_Allowed(phase, mode, port)`：phase < 2 全拒绝；phase 2 只允许 CAN4 + `FORWARD_ACTIVE`；phase ≥ 3 时 CAN4 允许 `FORWARD_ACTIVE`/`BIDIR_ACTIVE`，车侧端口**只**允许 `BIDIR_ACTIVE`。`GwCan_Transmit()`/`GwCan_TxFree()` 在两颗 MCU 上都要求 `!monitoring && !bus_off && 闸门放行`。
 - 两颗 MCU 只链接 `HAL_FDCAN_AddMessageToTxFifoQ`（及 `HAL_FDCAN_AbortTxRequest`），`verify_gw_elf.py` 检查不链接任何其他 FDCAN TX API，并检查 `GwCan_SetCarTxMode`、`GwTxGate_Allowed` 及反向安全检查已链接。
 - CAN4 正向：软件 64 帧队列在 3 级硬件 TX FIFO 之前；硬件 50 ms 无进展即中止并清空队列，超过 50 ms 的帧不发，计入 `tx_drops`。

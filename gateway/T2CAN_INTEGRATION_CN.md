@@ -75,7 +75,7 @@ T2CAN 参考目录为 `/Users/mile/kimi/esp32`。该目录无 Git 元数据。�
 - 历史 61,059 帧的 Phase 1 本地抓包中，模板指纹按归档端口分组呈现互斥。档案 CAN1 有 150 条 `0x24A/8`、15 条 `0x331/6`、15 条 `0x2F8/8`，且档案 CAN1/CAN2 均有 30 条 `0x3FD/8` mux0。档案 CAN2 有 7 条 `0x332/6` mux0。Phase 1 角色和端口编号属于该次归档，当前 Phase 3 的设备接线、C3 实际接收、Panda 策略、车型和固件仍未知。
 - 本次未做硬件台架、持续吞吐、USB 真实 NAK/IN 完成、物理线路换接、C3 端到端或实车验证。源码未部署，也没有操作设备或网络设置。
 
-## 本次构建产物
+## 首次 v1.2.1 构建记录
 
 `arm-none-eabi-gcc 15.2.1` 交叉编译及 ELF 检查通过。38 项 Gateway 主机测试通过。Native C 主套件 11,187 项断言通过，HW4 旧镜像回归 78 项通过，用基线 C 二进制读取同一镜像的 11 项断言也通过。旧 V83 的独立 USB OTA CLI 测试另有 2 项通过。V83 的独立 CustomerApp 模拟器需要当前 Python 未安装的 Unicorn。
 
@@ -85,3 +85,18 @@ T2CAN 参考目录为 `/Users/mile/kimi/esp32`。该目录无 Git 元数据。�
 | --- | ---: | ---: | --- |
 | `mcu1_gateway/mcu1_gateway.bin` | 38,044 B（+1,028） | 66,944 B（+72） | `d5c1b8b7848d3bd8921d082f34087f50229b7e5815df8cbe8591d1c1ab4c7186` |
 | `mcu2_collector/mcu2_collector.bin` | 31,884 B（+340） | 51,208 B（+8） | `729661fbd529a671c91a3f44b05423755ac3f8dd40ac67e46d1153d9d52ea05b` |
+
+## Astra 复审与 v1.2.2 台架候选
+
+Astra 审核发现 MCU2 旧发送循环可能在撤销授权后继续提交软件积压帧，且从机 SPI 的 DMA 错误和 CRC 错误可保留旧授权。第二次审核找到了同代次下两个合法 SPI 包迅速撤销和恢复授权的情况。修补在更新模式、哈希、映射代次或端口映射时锁存撤销。MCU2 在计算本轮授权前消化 SPI 输入，并先清软件队列、请求取消 FDCAN 硬件待发帧。DMA 异常未恢复时关闸，CRC/接收错误撤销缓存授权。故障注入覆盖授权撤销、代次变化、DMA、CRC 和快速恢复。Astra 最终复审未发现新的交付阻断项。
+
+USB 按原 CDC 会话读每个字节并提交回复，在重枚举期间阻止命令跨会话拼接。主机故障注入覆盖命令中途重枚举和新会话继续查询，以及前版已有的文本、二进制 OTA ACK 和断连回退。
+
+最终候选通过 39 项 Gateway 主机测试、2 项旧 USB OTA CLI 测试、交叉编译及 ELF 检查。随附 BIN 与 ELF 的完整哈希在 `gateway/build/firmware-v1.2.2/SHA256SUMS.txt`。
+
+| BIN | Flash | 已分配 RAM | SHA-256 |
+| --- | ---: | ---: | --- |
+| `mcu1_gateway.bin` | 38,092 B | 66,944 B | `df4eb7740d700d5d29d04e590ba2dc240f171f8d1da8fc8d42273ae401851adc` |
+| `mcu2_collector.bin` | 31,956 B | 51,200 B | `da02f532b209708d648ce2431b4ab7d75adf5fba0d56620cc4f06ecbc625a05b` |
+
+FDCAN 中止是向控制器提交取消请求。物理故障中断可能落在 FIFO 提交期间。取消完成时间、总线上最后一帧以及满负载下的 SPI 延迟仍需台架测量。本次未刷机或连接设备。

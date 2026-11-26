@@ -142,6 +142,8 @@ static void slave_reset_and_arm(uint32_t now_us)
   slave_arm();
 }
 
+int GwSpiLink_SlaveHealthy(void) { return !s_resync; }
+
 void GwSpiLink_SlaveService(void)
 {
   /* Wait until CS is idle high before processing/re-arming: avoids both the
@@ -149,6 +151,12 @@ void GwSpiLink_SlaveService(void)
   if (!NSS_HIGH())
   {
     s_stuck_polls = 0U;
+    return;
+  }
+  if (s_resync)
+  {
+    GwSpiSlave_TransportError(s_slave);
+    slave_reset_and_arm(GwBoard_Micros());
     return;
   }
 
@@ -171,9 +179,10 @@ void GwSpiLink_SlaveService(void)
 
   /* A transfer that started mid-frame leaves DMA partially filled while NSS is idle. */
   uint32_t left = __HAL_DMA_GET_COUNTER(&s_dma_rx);
-  if (!s_resync && left != 0U && left != GW_SPI_XFER_SIZE) s_stuck_polls++;
+  if (left != 0U && left != GW_SPI_XFER_SIZE) s_stuck_polls++;
   else s_stuck_polls = 0U;
-  if (!s_resync && s_stuck_polls < 1000U) return;
+  if (s_stuck_polls < 1000U) return;
+  GwSpiSlave_TransportError(s_slave);
   slave_reset_and_arm(GwBoard_Micros());
 }
 

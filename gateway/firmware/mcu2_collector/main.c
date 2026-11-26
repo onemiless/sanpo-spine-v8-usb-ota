@@ -16,7 +16,6 @@
 #include "gw_router.h"
 #include "gw_spi_link.h"
 #include "usb_device.h"
-#include <string.h>
 
 #if GW_MCU_ROLE != 2
 #error "mcu2_collector must be built with GW_MCU_ROLE=2"
@@ -34,13 +33,11 @@ static gw_can_t s_can1, s_can2;
 static gw_spi_slave_t s_spi;
 static uint8_t s_peer_online;
 static uint32_t s_rev_rejected, s_rev_drops;
-static uint32_t s_tx_gen_hash, s_tx_gen_epoch;
-static uint8_t s_tx_gen_map[GW_LOGICAL_BUS_COUNT];
 
 /* MCU2's own view of whether MCU1's BIDIR_ACTIVE claim can be trusted. */
 static uint8_t bidir_ok(void)
 {
-  return s_peer_online && s_spi.mirror_valid && s_spi.master_mode == GW_MODE_BIDIR_ACTIVE &&
+  return s_peer_online && GwSpiLink_SlaveHealthy() && s_spi.mirror_valid && s_spi.master_mode == GW_MODE_BIDIR_ACTIVE &&
          s_spi.master_hash == s_spi.mirror_hash && s_spi.master_map_epoch > 0U;
 }
 
@@ -117,25 +114,21 @@ static void flush_all_rev(void)
 /* Least privilege: only reverse exits leave bus monitoring, and only while bidir_ok(). */
 static void service_tx(uint32_t now_ms, uint32_t now_us)
 {
-  uint8_t ok = bidir_ok(), m = ok ? GW_MODE_BIDIR_ACTIVE : mode();
-  if (!ok || s_spi.master_hash != s_tx_gen_hash || s_spi.master_map_epoch != s_tx_gen_epoch ||
-      memcmp(s_spi.master_port_of_bus, s_tx_gen_map, GW_LOGICAL_BUS_COUNT) != 0)
+  /* Consume SPI before taking the authorization snapshot for both hardware queues. */
+  GwSpiLink_SlaveService();
+  uint8_t ok = bidir_ok();
+  if (!ok || s_spi.rev_invalidated)
   {
     flush_all_rev();
-    s_tx_gen_hash = ok ? s_spi.master_hash : 0U;
-    s_tx_gen_epoch = ok ? s_spi.master_map_epoch : 0U;
-    if (ok) memcpy(s_tx_gen_map, s_spi.master_port_of_bus, GW_LOGICAL_BUS_COUNT);
-    else memset(s_tx_gen_map, 0, GW_LOGICAL_BUS_COUNT);
+    s_spi.rev_invalidated = 0U;
   }
   uint8_t need = ok ? GwRouter_CarTxNeededMask(&s_spi.mirror, s_spi.master_port_of_bus, GW_MODE_BIDIR_ACTIVE) : 0U;
   (void)GwCan_SetCarTxMode(&s_can1, (need & (1U << GW_PORT_CAN1)) != 0U);
-  GwSpiLink_SlaveService();
   (void)GwCan_SetCarTxMode(&s_can2, (need & (1U << GW_PORT_CAN2)) != 0U);
-  GwSpiLink_SlaveService();
   uint32_t master_now = now_us + (uint32_t)s_spi.time_offset_us; /* frame ts_us are MCU1 time */
   drain_rev(master_now);
-  s_rev_drops += GwCan_ServiceTxQueue(&s_can1, &s_txq1, &s_watch1, m, now_ms, master_now, CAR_TX_STALL_MS, GW_REV_MAX_AGE_US);
-  s_rev_drops += GwCan_ServiceTxQueue(&s_can2, &s_txq2, &s_watch2, m, now_ms, master_now, CAR_TX_STALL_MS, GW_REV_MAX_AGE_US);
+  s_rev_drops += GwCan_ServiceTxQueue(&s_can1, &s_txq1, &s_watch1, mode(), now_ms, master_now, CAR_TX_STALL_MS, GW_REV_MAX_AGE_US);
+  s_rev_drops += GwCan_ServiceTxQueue(&s_can2, &s_txq2, &s_watch2, mode(), now_ms, master_now, CAR_TX_STALL_MS, GW_REV_MAX_AGE_US);
   s_spi.slave_flags = (uint8_t)((s_can1.monitoring ? 0U : GW_SPI_SLAVE_FLAG_TX_A) |
                                 (s_can2.monitoring ? 0U : GW_SPI_SLAVE_FLAG_TX_B));
 }
@@ -175,7 +168,6 @@ int main(void)
     drain(&s_can1_ring);
     GwSpiLink_SlaveService();
     drain(&s_can2_ring);
-    GwSpiLink_SlaveService();
     service_tx(now_ms, GwBoard_Micros());
     GwSpiLink_SlaveService();
     GwCan_Service(&s_can1, now_ms);

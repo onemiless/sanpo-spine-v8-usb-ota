@@ -38,7 +38,7 @@ _Static_assert(GW_USB_MAX_FRAME <= GW_USB_TX_BUF, "one reply must fit in the USB
 static void reply(uint8_t type, uint8_t seq, const uint8_t *payload, uint16_t len)
 {
   size_t n = GwUsb_Encode(s_out, sizeof(s_out), type, seq, payload, len);
-  if (n) (void)GwUsbLink_Send(s_out, (uint32_t)n);
+  if (n) (void)GwUsbLink_Send(s_out, (uint32_t)n, s_usb_session);
 }
 
 static void reply_status(uint8_t type, uint8_t seq, uint8_t status)
@@ -89,12 +89,12 @@ static void start_ota(uint8_t seq, int text)
 {
   if (!GwOta_BootloaderValid())
   {
-    if (text) (void)GwUsbLink_Send((const uint8_t *)"ERR BOOTLOADER\r\n", 16);
+    if (text) (void)GwUsbLink_Send((const uint8_t *)"ERR BOOTLOADER\r\n", 16, s_usb_session);
     else reply_status(GW_CMD_ENTER_OTA, seq, GW_ST_BOOTLOADER_INVALID);
     return;
   }
   s_capture_mask = 0U; /* stop streaming so the ACK is the last thing sent */
-  if (text) (void)GwUsbLink_Send((const uint8_t *)"OTA\r\n", 5);
+  if (text) (void)GwUsbLink_Send((const uint8_t *)"OTA\r\n", 5, s_usb_session);
   else reply_status(GW_CMD_ENTER_OTA, seq, GW_ST_OK);
   GwOtaGate_Request(&s_ota, HAL_GetTick(), GwUsbLink_TxQueued());
 }
@@ -195,7 +195,7 @@ static void stream_capture(void)
     s_payload[0] = n;
     size_t len = GwUsb_Encode(s_out, sizeof(s_out), GW_EVT_CAN_FRAME, 0, s_payload,
                               (uint16_t)(1U + n * GW_FRAME_RECORD_SIZE));
-    (void)GwUsbLink_Send(s_out, (uint32_t)len);
+    if (GwUsbLink_Send(s_out, (uint32_t)len, s_usb_session) != 0) return;
   }
 }
 
@@ -223,7 +223,8 @@ void GwMgmt_Process(void)
   }
   if (!configured) return;
   /* Reserve space before dispatching a command, including those that change Flash or request DFU. */
-  for (int budget = 0; budget < 512 && GwUsbLink_TxSpace() >= GW_USB_MAX_FRAME && GwUsbLink_ReadByte(&b) == 0; budget++)
+  for (int budget = 0; budget < 512 && GwUsbLink_TxSpace() >= GW_USB_MAX_FRAME &&
+                       GwUsbLink_ReadByte(&b, s_usb_session) == 0; budget++)
   {
     char line[64];
     switch (GwUsbParser_Feed(&s_parser, b, &msg))
@@ -247,11 +248,11 @@ void GwMgmt_Process(void)
         n += 12U;
         line[n++] = '\r';
         line[n++] = '\n';
-        (void)GwUsbLink_Send((const uint8_t *)line, n);
+        (void)GwUsbLink_Send((const uint8_t *)line, n, s_usb_session);
         break;
       }
       case GW_USB_EV_AT_OTA: start_ota(0, 1); return;
-      case GW_USB_EV_AT_UNKNOWN: (void)GwUsbLink_Send((const uint8_t *)"ERR\r\n", 5); break;
+      case GW_USB_EV_AT_UNKNOWN: (void)GwUsbLink_Send((const uint8_t *)"ERR\r\n", 5, s_usb_session); break;
       case GW_USB_EV_FRAME: handle_frame(&msg); if (s_ota.state != GW_OTA_IDLE) return; break;
       case GW_USB_EV_BAD_FRAME: { uint8_t r[2] = {GW_ST_BAD_CRC, 0}; reply(GW_RSP_ERROR, 0, r, 2); break; }
       default: break;
