@@ -1,0 +1,4 @@
+build/
+host/backups/
+host/devices.json
+__pycache__/

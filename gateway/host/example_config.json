@@ -1,0 +1,13 @@
+{
+  "_comment": "Format example only. IDs below are placeholders, NOT verified vehicle fingerprints. Default firmware state is an empty table (SAFE_UNCONFIGURED).",
+  "revision": 1,
+  "expected_port_map": {},
+  "fingerprints": [
+    {"logical_bus": "LOGICAL_BUS_1", "can_id": "0x101", "dlc": 8},
+    {"logical_bus": "LOGICAL_BUS_2", "can_id": "0x202", "dlc": 8},
+    {"logical_bus": "LOGICAL_BUS_3", "can_id": "0x303", "dlc": 4}
+  ],
+  "rules": [
+    {"dir": "forward", "src": "LOGICAL_BUS_1", "dst": "CAN1", "can_id": "0x120", "dlc": 0}
+  ]
+}

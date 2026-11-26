@@ -1,0 +1,224 @@
+#include "gw_spi_proto.h"
+
+#include "gw_crc.h"
+#include <string.h>
+
+#define SEQ_DIFF(a, b) ((int16_t)(uint16_t)((a) - (b)))
+
+void GwSpi_Encode(uint8_t out[GW_SPI_XFER_SIZE], const gw_spi_hdr_t *h, const uint8_t *payload, size_t len)
+{
+  memset(out, 0, GW_SPI_XFER_SIZE);
+  gw_put_u16(out, GW_SPI_MAGIC);
+  out[2] = GW_SPI_VERSION;
+  out[3] = h->msg_type;
+  gw_put_u16(out + 4, h->seq);
+  out[6] = h->role;
+  out[7] = h->count;
+  gw_put_u32(out + 8, h->config_hash);
+  gw_put_u32(out + 12, h->map_epoch);
+  gw_put_u32(out + 16, h->tx_time_us);
+  gw_put_u32(out + 20, h->drops);
+  out[24] = h->health;
+  out[25] = h->mode;
+  gw_put_u16(out + 26, h->ack_seq);
+  gw_put_u16(out + 28, h->cfg_progress);
+  out[30] = h->flags;
+  if (payload && len) memcpy(out + GW_SPI_HDR_SIZE, payload, len > GW_SPI_PAYLOAD_SIZE ? GW_SPI_PAYLOAD_SIZE : len);
+  gw_put_u16(out + GW_SPI_CRC_OFFSET, GwCrc16(out, GW_SPI_CRC_OFFSET));
+}
+
+int GwSpi_Decode(const uint8_t in[GW_SPI_XFER_SIZE], gw_spi_hdr_t *h)
+{
+  if (gw_get_u16(in) != GW_SPI_MAGIC) return GW_SPI_E_MAGIC;
+  if (GwCrc16(in, GW_SPI_CRC_OFFSET) != gw_get_u16(in + GW_SPI_CRC_OFFSET)) return GW_SPI_E_CRC;
+  if (in[2] != GW_SPI_VERSION) return GW_SPI_E_VERSION;
+  h->msg_type = in[3];
+  h->seq = gw_get_u16(in + 4);
+  h->role = in[6];
+  h->count = in[7];
+  h->config_hash = gw_get_u32(in + 8);
+  h->map_epoch = gw_get_u32(in + 12);
+  h->tx_time_us = gw_get_u32(in + 16);
+  h->drops = gw_get_u32(in + 20);
+  h->health = in[24];
+  h->mode = in[25];
+  h->ack_seq = gw_get_u16(in + 26);
+  h->cfg_progress = gw_get_u16(in + 28);
+  h->flags = in[30];
+  if (h->msg_type < GW_SPI_MSG_DATA || h->msg_type > GW_SPI_MSG_CFG_ACK || h->count > GW_SPI_MAX_FRAMES ||
+      (h->msg_type == GW_SPI_MSG_CFG_SYNC && h->count != 0U))
+    return GW_SPI_E_FORMAT;
+  return GW_SPI_OK;
+}
+
+/* ------------------------------------------------------------------ slave (MCU2) */
+
+void GwSpiSlave_Init(gw_spi_slave_t *s, gw_ring_t *tx_ring)
+{
+  memset(s, 0, sizeof(*s));
+  s->tx_ring = tx_ring;
+}
+
+static void slave_cfg_chunk(gw_spi_slave_t *s, const uint8_t *p)
+{
+  uint32_t hash = gw_get_u32(p);
+  uint16_t total = gw_get_u16(p + 4), offset = gw_get_u16(p + 6);
+  uint8_t len = p[8];
+  if (len > GW_SPI_CFG_CHUNK) return;
+  if (s->cfg_rx.active && hash != s->cfg_rx_hash) GwCfgSession_Abort(&s->cfg_rx);
+  if (offset == 0U && (!s->cfg_rx.active || s->cfg_rx.received != 0U || s->cfg_rx_hash != hash))
+  {
+    if (GwCfgSession_Begin(&s->cfg_rx, total) != GW_CFG_OK) return;
+    s->cfg_rx_hash = hash;
+  }
+  if (!s->cfg_rx.active || hash != s->cfg_rx_hash) return;
+  if (offset != s->cfg_rx.received) return; /* duplicate or out of order: master follows cfg_progress */
+  if (GwCfgSession_Write(&s->cfg_rx, offset, p + 9, len) != GW_CFG_OK) { GwCfgSession_Abort(&s->cfg_rx); return; }
+  if (s->cfg_rx.received != s->cfg_rx.total) return;
+  memcpy(s->mirror_image, s->cfg_rx.buf, GW_CFG_IMAGE_SIZE);
+  if (GwCfgSession_Commit(&s->cfg_rx, &s->mirror) == GW_CFG_OK && GwConfig_ImageHash(s->mirror_image) == hash)
+  {
+    s->mirror_valid = 1U;
+    s->mirror_hash = hash;
+    s->send_cfg_ack = 1U;
+  }
+}
+
+void GwSpiSlave_Receive(gw_spi_slave_t *s, const uint8_t in[GW_SPI_XFER_SIZE], uint32_t now_us)
+{
+  gw_spi_hdr_t h;
+  if (GwSpi_Decode(in, &h) != GW_SPI_OK || h.role != GW_ROLE_MCU1) { s->rx_err++; return; }
+  s->rx_ok++;
+  s->time_offset_us = (int32_t)(h.tx_time_us - now_us);
+  s->master_map_epoch = h.map_epoch;
+  if (h.msg_type == GW_SPI_MSG_CFG_SYNC) slave_cfg_chunk(s, in + GW_SPI_HDR_SIZE);
+
+  if (!(h.flags & GW_SPI_FLAG_SYNCED)) return;
+  uint16_t acked_next = (uint16_t)(h.ack_seq + 1U);
+  int16_t advance = SEQ_DIFF(acked_next, s->base_seq);
+  if (advance > 0 && advance <= SEQ_DIFF(s->next_new, s->base_seq)) s->base_seq = acked_next;
+  /* The ack reflects transfers up to the previous one: if that batch is still unacked, go back. */
+  if (s->sent_transfers >= 2U && SEQ_DIFF(h.ack_seq, s->prev_sent) < 0 && s->send_seq != s->base_seq)
+  {
+    s->send_seq = s->base_seq;
+    s->rewinds++;
+  }
+}
+
+void GwSpiSlave_Build(gw_spi_slave_t *s, uint8_t out[GW_SPI_XFER_SIZE], uint32_t now_us)
+{
+  if (s->send_seq == s->next_new)
+  {
+    if ((uint16_t)(s->next_new - s->base_seq) >= GW_SPI_WINDOW)
+      s->send_seq = s->base_seq; /* window full: resend oldest */
+    else
+    {
+      unsigned slot = s->next_new % GW_SPI_WINDOW, n = 0;
+      gw_can_frame_t f;
+      while (n < GW_SPI_MAX_FRAMES && GwRing_Pop(s->tx_ring, &f) == 0)
+      {
+        f.ts_us = (uint32_t)(f.ts_us + (uint32_t)s->time_offset_us);
+        GwFrame_Encode(&s->batch[slot][n * GW_FRAME_RECORD_SIZE], &f);
+        n++;
+      }
+      s->batch_count[slot] = (uint8_t)n;
+      s->next_new++;
+    }
+  }
+  unsigned slot = s->send_seq % GW_SPI_WINDOW;
+  gw_spi_hdr_t h = {0};
+  h.msg_type = s->send_cfg_ack ? GW_SPI_MSG_CFG_ACK : GW_SPI_MSG_DATA;
+  h.role = GW_ROLE_MCU2;
+  h.seq = s->send_seq;
+  h.count = s->batch_count[slot];
+  h.config_hash = s->mirror_valid ? s->mirror_hash : 0U;
+  h.map_epoch = s->master_map_epoch;
+  h.tx_time_us = now_us;
+  h.drops = s->drops + s->tx_ring->drops;
+  h.health = (uint8_t)(s->health | (s->mirror_valid ? GW_HEALTH_CFG_VALID : 0U) |
+                       (s->tx_ring->drops ? GW_HEALTH_DROPPED : 0U) |
+                       (GwRing_Count(s->tx_ring) ? GW_HEALTH_BACKLOG : 0U));
+  h.mode = s->mode;
+  h.cfg_progress = s->cfg_rx.active ? s->cfg_rx.received : 0U;
+  GwSpi_Encode(out, &h, s->batch[slot], (size_t)h.count * GW_FRAME_RECORD_SIZE);
+  s->send_cfg_ack = 0U;
+  s->prev_sent = s->cur_sent;
+  s->cur_sent = s->send_seq;
+  if (s->sent_transfers < 2U) s->sent_transfers++;
+  s->send_seq++;
+}
+
+/* ------------------------------------------------------------------ master (MCU1) */
+
+void GwSpiMaster_Init(gw_spi_master_t *m) { memset(m, 0, sizeof(*m)); }
+
+void GwSpiMaster_Build(gw_spi_master_t *m, uint8_t out[GW_SPI_XFER_SIZE], uint32_t now_us)
+{
+  uint8_t payload[9 + GW_SPI_CFG_CHUNK];
+  size_t len = 0;
+  gw_spi_hdr_t h = {0};
+  h.msg_type = GW_SPI_MSG_DATA;
+  h.role = GW_ROLE_MCU1;
+  h.seq = m->tx_seq++;
+  h.config_hash = m->cfg_image ? m->cfg_hash : 0U;
+  h.map_epoch = m->map_epoch;
+  h.tx_time_us = now_us;
+  h.drops = m->drops;
+  h.health = m->health;
+  h.mode = m->mode;
+  h.ack_seq = (uint16_t)(m->expect_seq - 1U);
+  h.flags = m->synced ? GW_SPI_FLAG_SYNCED : 0U;
+  if (m->cfg_image && m->slave_seen && m->slave_hash != m->cfg_hash)
+  {
+    if (m->sync_hash != m->cfg_hash)
+    {
+      m->sync_hash = m->cfg_hash;
+      m->slave_cfg_progress = 0U;
+    }
+    uint16_t offset = m->slave_cfg_progress < GW_CFG_IMAGE_SIZE ? m->slave_cfg_progress : 0U;
+    uint16_t n = (uint16_t)(GW_CFG_IMAGE_SIZE - offset);
+    if (n > GW_SPI_CFG_CHUNK) n = GW_SPI_CFG_CHUNK;
+    h.msg_type = GW_SPI_MSG_CFG_SYNC;
+    gw_put_u32(payload, m->cfg_hash);
+    gw_put_u16(payload + 4, GW_CFG_IMAGE_SIZE);
+    gw_put_u16(payload + 6, offset);
+    payload[8] = (uint8_t)n;
+    memcpy(payload + 9, m->cfg_image + offset, n);
+    len = 9U + n;
+  }
+  GwSpi_Encode(out, &h, payload, len);
+}
+
+int GwSpiMaster_Receive(gw_spi_master_t *m, const uint8_t in[GW_SPI_XFER_SIZE], gw_ring_t *rx_ring)
+{
+  gw_spi_hdr_t h;
+  int rc = GwSpi_Decode(in, &h);
+  if (rc == GW_SPI_OK && (h.role != GW_ROLE_MCU2 || h.msg_type == GW_SPI_MSG_CFG_SYNC)) rc = GW_SPI_E_FORMAT;
+  if (rc != GW_SPI_OK) { m->rx_err++; return rc; }
+  m->rx_ok++;
+  m->slave_seen = 1U;
+  m->slave_health = h.health;
+  m->slave_mode = h.mode;
+  m->slave_hash = h.config_hash;
+  m->slave_drops = h.drops;
+  m->slave_map_epoch = h.map_epoch;
+  m->slave_cfg_progress = h.cfg_progress;
+
+  if (!m->synced) { m->synced = 1U; m->expect_seq = h.seq; }
+  if (h.seq != m->expect_seq)
+  {
+    m->rx_dup++;
+    if (++m->ooo_run >= 16U) m->synced = 0U; /* MCU2 rebooted: resync on next batch */
+    return 0;
+  }
+  if (GwRing_Free(rx_ring) < h.count) { m->rx_backpressure++; return 0; } /* not acked -> resent */
+  for (unsigned i = 0; i < h.count; i++)
+  {
+    gw_can_frame_t f;
+    if (GwFrame_Decode(in + GW_SPI_HDR_SIZE + i * GW_FRAME_RECORD_SIZE, &f) == 0) (void)GwRing_Push(rx_ring, &f);
+  }
+  m->ooo_run = 0U;
+  m->expect_seq++;
+  m->frames_rx += h.count;
+  return h.count;
+}
