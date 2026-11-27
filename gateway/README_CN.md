@@ -170,7 +170,7 @@ python3 gateway/host/sanpo_gw_studio.py --lan    # 监听 0.0.0.0 并打印局�
 
 ### 2024 HW4 Model Y 配置
 
-`host/hw4_modely_2024_config.json`（`revision 3`）：`reverse_tx_enabled: true`；`expected_port_map` = `["CAN1", "CAN2", "CAN3"]`（Chassis=CAN1、Vehicle=CAN2、Party=CAN3，接线不符时为 `MISMATCH`，绝不开始反向发送）；24 条排他指纹（Chassis / Vehicle / Party 各 8 条）；38 条正向白名单，用 `remap_id` 消除实车跨总线 ID 冲突（`0x24A`、`0x399`、`0x219`、`0x25D`、`0x32B`）；3 条 dev-sp-npu Bus 1 反向规则 C3 → `LOGICAL_BUS_2`：`0x679`（DLC 7）、`0x249`（DLC 4）、`0x3C2`（DLC 8），均与对应正向规则构成同总线双向对。因此只有 CAN2（MCU2 FDCAN2）会在 `BIDIR_ACTIVE` 下离开监听模式，CAN1/CAN3 始终 0-TX。无绕过/伪造规则。`_pending_bus_dlc` 列出的 ID 尚缺逻辑总线/DLC，不会被编码，补充前需对照抓包确认。`host/example_config.json` 只演示格式。
+`host/hw4_modely_2024_config.json`（`revision 4`）：`reverse_tx_enabled: true`；`expected_port_map` = `["CAN1", "CAN2", "CAN3"]`（Chassis=CAN1、Vehicle=CAN2、Party=CAN3，接线不符时为 `MISMATCH`，绝不开始反向发送）；24 条排他指纹（Chassis / Vehicle / Party 各 8 条）；41 条正向白名单，用 `remap_id` 消除实车跨总线 ID 冲突（`0x24A`、`0x399`、`0x219`、`0x25D`、`0x32B`）；rev 4 在原 38 条正向规则之后追加 3 条 Chassis（`LOGICAL_BUS_1`）→ C3 只读诊断规则：`0x5D9` DAS_carLog、`0x389` DAS_status2（只取 Chassis，避免与 Party 重复）、`0x5E9` APP_alertLog（均 DLC 8，无 remap），前 24 条遥测槽位不变，共 44 条规则（上限 96）；3 条 dev-sp-npu Bus 1 反向规则 C3 → `LOGICAL_BUS_2`：`0x679`（DLC 7）、`0x249`（DLC 4）、`0x3C2`（DLC 8），均与对应正向规则构成同总线双向对。因此只有 CAN2（MCU2 FDCAN2）会在 `BIDIR_ACTIVE` 下离开监听模式，CAN1/CAN3 始终 0-TX。无绕过/伪造规则。`host/example_config.json` 只演示格式。
 
 ## 已知限制
 

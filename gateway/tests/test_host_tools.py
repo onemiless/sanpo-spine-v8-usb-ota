@@ -536,8 +536,11 @@ class ConfigV4Tests(unittest.TestCase):
             self.assertEqual(sum(f["logical_bus"] == bus for f in cfg["fingerprints"]), 8)
         fwd = [r for r in cfg["rules"] if r["dir"] == 1]
         rev = [r for r in cfg["rules"] if r["dir"] == 2]
-        self.assertEqual((len(fwd), len(rev)), (38, 3))
+        self.assertEqual((len(fwd), len(rev)), (41, 3))
         self.assertTrue(all(r["dst"] == 4 for r in fwd))
+        # rev 4 appends read-only Chassis diagnostics after the cached telemetry slots
+        self.assertEqual([(r["src"], r["can_id"], r["dlc"], r["remap_id"]) for r in fwd[-3:]],
+                         [(0x11, 0x5D9, 8, 0), (0x11, 0x389, 8, 0), (0x11, 0x5E9, 8, 0)])
         # dev-sp-npu Bus 1 reverse exits: Vehicle only, each a same-bus pair with its forward rule
         self.assertEqual(sorted((r["can_id"], r["dlc"]) for r in rev), [(0x249, 4), (0x3C2, 8), (0x679, 7)])
         for r in rev:
@@ -636,7 +639,8 @@ class NativeCSuite(unittest.TestCase):
         path.write_bytes(img)
         r = subprocess.run([str(exe), str(path)], capture_output=True, text=True, timeout=60)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertIn("real config: OK rules=41 forward=38 reverse=3 remapped=5 fps=24 reverse_tx=1 car_tx_mask=0x04 "
+        self.assertIn("real config: rev4 diagnostics checked=3\n", r.stdout)  # gated block must not be skipped
+        self.assertIn("real config: OK rules=44 forward=41 reverse=3 remapped=5 fps=24 reverse_tx=1 car_tx_mask=0x04 "
                       f"hash=0x{gp.decode_config(img)['hash']:08X}", r.stdout)
 
 

@@ -185,9 +185,15 @@ class JsParityTests(unittest.TestCase):
         for doc, img, js in zip(self.docs, self.images, self.js["images"]):
             self.assertEqual(js, img.hex())
         self.assertEqual(gp.decode_config(bytes.fromhex(self.js["images"][0]))["hash"], 0x43EB6368)
-        self.assertEqual(gp.decode_config(bytes.fromhex(self.js["images"][1]))["hash"], 0x4B78CBF9)
-        # the template embedded in the HTML is the HW4 rev 3 config on disk
+        self.assertEqual(gp.decode_config(bytes.fromhex(self.js["images"][1]))["hash"], 0x97675ED4)
+        # the template embedded in the HTML is the HW4 rev 4 config on disk
         self.assertEqual(self.js["embedded"], self.images[1].hex())
+
+    def test_embedded_default_config_matches_template_json(self):
+        # parsed-JSON equality also catches _comment/_note drift that the encoded image ignores
+        embedded = re.search(r'<script type="application/json" id="defaultConfig">(.*?)</script>',
+                             HTML.read_text(), re.S).group(1)
+        self.assertEqual(json.loads(embedded), json.loads(HW4.read_text()))
 
     def test_decode_round_trip(self):
         for img, (re_enc, via_json, h, rev), dec in zip(self.images, self.js["roundtrip"], self.js["decoded"]):
@@ -399,7 +405,7 @@ class BridgeTests(unittest.TestCase):
         self.assertIn(b"GW_PROTO_START", page)
         self.assertEqual(self.call("/index.html", raw=True)[1], page)
         code, doc = self.call("/api/default-config")
-        self.assertEqual((code, doc["revision"]), (200, 3))
+        self.assertEqual((code, doc["revision"]), (200, 4))
 
         code, info = self.call("/api/info")
         self.assertEqual(code, 200)
@@ -435,17 +441,17 @@ class BridgeTests(unittest.TestCase):
         self.assertEqual(self.call("/api/config", {"image": bad.hex()})[0], 400)  # CRC
         self.assertIsNone(self.dev.image)
 
-        # valid HW4 rev 3 (human JSON) with byte-for-byte read-back
+        # valid HW4 rev 4 (human JSON) with byte-for-byte read-back
         hw4 = json.loads(HW4.read_text())
         code, r = self.call("/api/config", hw4)
         self.assertEqual(code, 200, r)
-        self.assertEqual((r["hash"], r["verified"], r["bytes"], r["reverse_tx_enabled"]), ("0x4B78CBF9", True, 984, True))
+        self.assertEqual((r["hash"], r["verified"], r["bytes"], r["reverse_tx_enabled"]), ("0x97675ED4", True, 984, True))
         self.assertIn("Reverse TX: ENABLED", r["summary"])
         self.assertEqual(self.dev.image, gp.encode_config(gp.config_from_json(hw4)))
         code, r = self.call("/api/config")
-        self.assertEqual((code, r["hash"]), (200, "0x4B78CBF9"))
+        self.assertEqual((code, r["hash"]), (200, "0x97675ED4"))
         self.assertEqual(bytes.fromhex(r["image"]), self.dev.image)
-        self.assertEqual(len(r["config"]["rules"]), 41)
+        self.assertEqual(len(r["config"]["rules"]), 44)
         # the UI path: raw image hex
         img = gp.encode_config(gp.config_from_json(base_config_json()))
         code, r = self.call("/api/config", {"image": img.hex()})

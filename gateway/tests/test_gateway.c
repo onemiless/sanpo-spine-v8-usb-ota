@@ -1523,6 +1523,54 @@ static int run_real_config(const char *path)
     CHECK(need & (1U << out.port));
   }
   CHECK_EQ(verified, rev);
+  /* rev 4 HW4 Chassis-only read-only diagnostics: exact bus/DLC, unchanged ID/payload, never reversed.
+   * Needs a pinned map (indexing by expected_port_map - CAN1 is UB for GW_PORT_NONE); rev <= 3 predates them. */
+  unsigned diag_checked = 0;
+  if (cfg.revision >= 4U && pinned)
+  {
+    CHECK_EQ(need, 0x04); /* rev 4 diagnostics add no car TX port */
+    uint8_t bus_of_expected[GW_CAR_PORT_COUNT];
+    for (unsigned b = 0; b < GW_LOGICAL_BUS_COUNT; b++)
+      bus_of_expected[cfg.expected_port_map[b] - GW_PORT_CAN1] = (uint8_t)(GW_LOGICAL_BUS_1 + b);
+    static const uint32_t diag_ids[] = {0x5D9U, 0x389U, 0x5E9U};
+    for (unsigned i = 0; i < 3; i++)
+    {
+      gw_can_frame_t in, out;
+      for (uint8_t bus = GW_LOGICAL_BUS_1; bus <= GW_LOGICAL_BUS_3; bus++)
+      {
+        uint8_t port = cfg.expected_port_map[bus - GW_LOGICAL_BUS_1];
+        in = mkframe(port, diag_ids[i], 8, 0, 0);
+        memset(&out, 0, sizeof(out));
+        int routed = GwRouter_Forward(&cfg, bus_of_expected, &in, &out, NULL);
+        if (bus == GW_LOGICAL_BUS_1)
+        {
+          CHECK(routed >= 0 && cfg.rules[routed].remap_id == 0U);
+          CHECK(out.port == GW_PORT_C3 && out.id == in.id && out.dlc == 8 && memcmp(out.data, in.data, 8) == 0);
+        }
+        else
+        {
+          CHECK_EQ(routed, -1); /* Vehicle/Party copy (incl. Party 0x389) never duplicates onto C3 */
+        }
+        for (uint8_t dlc = 1; dlc < 8; dlc++)
+        {
+          in = mkframe(port, diag_ids[i], dlc, 0, 0);
+          CHECK_EQ(GwRouter_Forward(&cfg, bus_of_expected, &in, &out, NULL), -1);
+        }
+        in = mkframe(port, diag_ids[i], 8, 0, 0);
+        CHECK(!GwRouter_VerifyCarTx(&cfg, cfg.expected_port_map, &in, GW_PHASE, GW_MODE_BIDIR_ACTIVE));
+      }
+      for (uint8_t dlc = 1; dlc <= 8; dlc++)
+      {
+        in = mkframe(GW_PORT_C3, diag_ids[i], dlc, 0, 0);
+        CHECK_EQ(GwRouter_MatchReverse(&cfg, cfg.expected_port_map, &in, &out, GW_PHASE, GW_MODE_BIDIR_ACTIVE),
+                 GW_REV_NO_MATCH);
+        CHECK_EQ(GwRouter_Forward(&cfg, bus_of_expected, &in, &out, NULL), -1);
+      }
+      diag_checked++;
+    }
+    CHECK_EQ(GwRouter_CarTxNeededMask(&cfg, cfg.expected_port_map, GW_MODE_BIDIR_ACTIVE), 0x04);
+    printf("real config: rev4 diagnostics checked=%u\n", diag_checked);
+  }
   test_t2can(&cfg, img);
   printf("real config: OK rules=%u forward=%u reverse=%u remapped=%u fps=%u reverse_tx=%u car_tx_mask=0x%02X hash=0x%08X\n",
          cfg.rule_count, fwd, rev, remap, cfg.fp_count, (unsigned)(cfg.flags & GW_CFG_FLAG_ENABLE_REVERSE_TX),

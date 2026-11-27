@@ -4,9 +4,10 @@
     "Phase 3: forward whitelist car CAN1..CAN3 -> C3 (CAN4) covers all 13 dev-sp-npu Bus 1 RX IDs (within first 24 telemetry slots); 3 controlled reverse rules C3 -> Vehicle (LOGICAL_BUS_2) for the dev-sp-npu Bus 1 TX IDs, each a same-bus bidirectional pair with its forward rule. No bypass/spoof logic.",
     "remap_id separates real cross-bus ID collisions on C3 (0x24A, 0x399, 0x219, 0x25D, 0x32B).",
     "The first 24 forward rules are cached by R1-R4 read-only telemetry (config order).",
+    "Revision 4 appends 3 read-only Chassis (LOGICAL_BUS_1) -> C3 rules for side-by-side / pre-blindspot / lane-change diagnostics: 0x5D9 DAS_carLog, 0x389 DAS_status2 (Chassis-only, no Party duplicate), 0x5E9 APP_alertLog. 41 forward + 3 reverse = 44 rules (MAX_RULES = 96).",
     "reverse_tx_enabled = true opts in to BIDIR_ACTIVE; expected_port_map pins Chassis=CAN1, Vehicle=CAN2, Party=CAN3 so reverse TX never starts on a mis-wired harness."
   ],
-  "revision": 3,
+  "revision": 4,
   "reverse_tx_enabled": true,
   "expected_port_map": [
     "CAN1",
@@ -444,6 +445,30 @@
       "can_id": "0x3E9",
       "dlc": 8,
       "_note": "Vehicle 2 Hz (sourced from Vehicle)"
+    },
+    {
+      "dir": "forward",
+      "src": "LOGICAL_BUS_1",
+      "dst": "C3",
+      "can_id": "0x5D9",
+      "dlc": 8,
+      "_note": "DAS_carLog: mux 4 closest left/right lane target Dx, mux 0 ALC behavior/abort reason (Chassis exclusive)"
+    },
+    {
+      "dir": "forward",
+      "src": "LOGICAL_BUS_1",
+      "dst": "C3",
+      "can_id": "0x389",
+      "dlc": 8,
+      "_note": "DAS_status2: DAS_ppOffsetDesiredRamp + DAS_ACC_report (single-sourced from Chassis to avoid a Party duplicate)"
+    },
+    {
+      "dir": "forward",
+      "src": "LOGICAL_BUS_1",
+      "dst": "C3",
+      "can_id": "0x5E9",
+      "dlc": 8,
+      "_note": "APP_alertLog: event-driven lane-change / blindspot alerts m329, m271, m272 (Chassis exclusive)"
     },
     {
       "dir": "reverse",

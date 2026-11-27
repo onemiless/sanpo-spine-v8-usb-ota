@@ -53,7 +53,7 @@ T2CAN 参考目录为 `/Users/mile/kimi/esp32`。该目录无 Git 元数据。�
 
 观测的槽位、长度、标志与复用信号由 `protocol/gw_t2can.c` 校验，缓存位于 MCU1 RAM。要求端口按模板固定并识别、MCU2 配置同步、车侧无 Bus-Off。晚到、错误 DLC、错误端口及扩展/远程/TX 帧不进入观测。超 2 秒的数据过期，标记反映快照读取时刻。该期限仅影响显示。内部输入加入 MCU2 的 SPI 白名单旁路，正向 Router 仍只用 Config v4。三条内部专用 ID 无 CAN4 规则。两条本来有 CAN4 路由的输入仍按原配置转发。
 
-配置没有升级步骤。Config v4、984 字节、CRC、保留位要求、A/B 地址、SPI 镜像和前 24 条遥测顺序均沿用。HW4 模板 rev 3 保留 `reverse_tx_enabled=true`，镜像 CRC `0x4B78CBF9`，SHA-256 `96a47dacd97e26dba8cf2b8ef2e80f50ec998b5e2cccd7af3ff593ae7592cac0`，与既有生成镜像逐字节相同。A/B 仿真覆盖写入中断、回读失败及重启选槽。回退到 Phase 3 v1.2.0 时保留原有 A/B 页，任何配置字节都无需转换。v1.2.0 镜像可用原有身份、状态和配置协议，T2CAN 页会显示旧固件无此接口；旧 MCU2 与 v1.2.1 MCU1 混用时，旧从机继续按旧过滤表，额外内部观测无法保证到达。
+配置没有升级步骤。Config v4、984 字节、CRC、保留位要求、A/B 地址、SPI 镜像和前 24 条遥测顺序均沿用。v1.2.1 发布基线：当时的 HW4 模板 rev 3 保留 `reverse_tx_enabled=true`，镜像 CRC `0x4B78CBF9`，SHA-256 `96a47dacd97e26dba8cf2b8ef2e80f50ec998b5e2cccd7af3ff593ae7592cac0`，与既有生成镜像逐字节相同。当前 `host/hw4_modely_2024_config.json` 模板为 rev 4：镜像 CRC `0x97675ED4`，SHA-256 `8273ce2049aa2dffcc99c87fcea65fe19090232566c8cccb8887f1ef4caa6207`，41 条正向、44 条规则，在原 38 条正向规则后追加 Chassis（`LOGICAL_BUS_1`）专用的 `0x5D9`、`0x389`、`0x5E9`（DLC 8）只读规则。A/B 仿真覆盖写入中断、回读失败及重启选槽。回退到 Phase 3 v1.2.0 时保留原有 A/B 页，任何配置字节都无需转换。v1.2.0 镜像可用原有身份、状态和配置协议，T2CAN 页会显示旧固件无此接口；旧 MCU2 与 v1.2.1 MCU1 混用时，旧从机继续按旧过滤表，额外内部观测无法保证到达。
 
 ## 页面与接口
 
@@ -69,13 +69,15 @@ T2CAN 参考目录为 `/Users/mile/kimi/esp32`。该目录无 Git 元数据。�
 
 ## 验证范围
 
-- Native C 用 ASan/UBSan 测 Config v4、路由/remap、双向许可和限速、旧镜像、模拟 Flash A/B、SPI 双 MCU、五种观测及其拒绝条件。用实际模板镜像验证 41 条规则、38 条正向、3 条反向、5 条 remap、24 指纹，车侧 TX mask 为 `0x04`。
+- Native C 用 ASan/UBSan 测 Config v4、路由/remap、双向许可和限速、旧镜像、模拟 Flash A/B、SPI 双 MCU、五种观测及其拒绝条件。v1.2.1 发布基线用当时的 rev 3 模板镜像验证 41 条规则、38 条正向、3 条反向、5 条 remap、24 指纹，车侧 TX mask 为 `0x04`。当前 rev 4 模板镜像为 44 条规则、41 条正向、3 条反向、5 条 remap、24 指纹，TX mask 仍为 `0x04`；另断言 `0x5D9`、`0x389`、`0x5E9` 只在 Chassis DLC 8 时原样转发到 C3，错误 DLC、Vehicle/Party 来源及 C3 反向均拒绝。
 - Node 测试对比 JS/Python 编解码并模拟共用同一 FrameLink 的 Web Serial/WebUSB 请求。覆盖新页正常/未就绪/无连接/旧固件/MCU2/错误回包、提交失败与回读不一致。HTTP 测试通过本机随机 loopback 端口与 PTY 运行，覆盖新旧页面接口、配置失败、抓包、遥测、黑匣子及访问范围。
 - `verify_gw_elf.py` 保留禁止主动旧逻辑和 HAL TX API 检查。对曾被禁止的 `0x331`，只允许被动观察协议头的一条精确声明，并检查观察解码和状态编码只链接在 MCU1，过滤判定链接到两颗 MCU。
 - 历史 61,059 帧的 Phase 1 本地抓包中，模板指纹按归档端口分组呈现互斥。档案 CAN1 有 150 条 `0x24A/8`、15 条 `0x331/6`、15 条 `0x2F8/8`，且档案 CAN1/CAN2 均有 30 条 `0x3FD/8` mux0。档案 CAN2 有 7 条 `0x332/6` mux0。Phase 1 角色和端口编号属于该次归档，当前 Phase 3 的设备接线、C3 实际接收、Panda 策略、车型和固件仍未知。
 - 本次未做硬件台架、持续吞吐、USB 真实 NAK/IN 完成、物理线路换接、C3 端到端或实车验证。源码未部署，也没有操作设备或网络设置。
 
 ## 首次 v1.2.1 构建记录
+
+本节为 v1.2.1 发布基线的历史记录，使用当时的 rev 3 模板（CRC `0x4B78CBF9`）；当前 rev 4 模板的结果见上文。
 
 `arm-none-eabi-gcc 15.2.1` 交叉编译及 ELF 检查通过。38 项 Gateway 主机测试通过。Native C 主套件 11,187 项断言通过，HW4 旧镜像回归 78 项通过，用基线 C 二进制读取同一镜像的 11 项断言也通过。旧 V83 的独立 USB OTA CLI 测试另有 2 项通过。V83 的独立 CustomerApp 模拟器需要当前 Python 未安装的 Unicorn。
 
