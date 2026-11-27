@@ -66,7 +66,7 @@ static void fill_status(gw_status_t *st)
   st->tx_frames = s_can1.tx + s_can2.tx; /* reverse frames only, BIDIR_ACTIVE only */
   st->hw_lost = s_can1.hw_lost + s_can2.hw_lost;
   st->rev_forwarded = s_can1.tx + s_can2.tx;
-  st->rev_drops = s_rev_drops + s_rev_rx_ring.drops;
+  st->rev_drops = s_rev_drops + s_rev_rx_ring.drops + s_spi.rev_flushed;
   st->rev_rejected = s_rev_rejected + s_spi.rev_rejected;
   st->car_tx_mask = (uint8_t)((s_can1.monitoring ? 0U : 0x02U) | (s_can2.monitoring ? 0U : 0x04U));
 }
@@ -101,10 +101,9 @@ static void drain_rev(uint32_t master_now_us)
   }
 }
 
-static void flush_all_rev(void)
+static void flush_tx_queues(void)
 {
   gw_can_frame_t f;
-  while (GwRing_Pop(&s_rev_rx_ring, &f) == 0) s_rev_drops++;
   while (GwRing_Pop(&s_txq1, &f) == 0) s_rev_drops++;
   while (GwRing_Pop(&s_txq2, &f) == 0) s_rev_drops++;
   (void)GwCan_TxAbort(&s_can1);
@@ -119,7 +118,12 @@ static void service_tx(uint32_t now_ms, uint32_t now_us)
   uint8_t ok = bidir_ok();
   if (!ok || s_spi.rev_invalidated)
   {
-    flush_all_rev();
+    if (!ok)
+    {
+      s_rev_drops += GwRing_Count(&s_rev_rx_ring);
+      s_rev_rx_ring.tail = s_rev_rx_ring.head;
+    }
+    flush_tx_queues();
     s_spi.rev_invalidated = 0U;
   }
   uint8_t need = ok ? GwRouter_CarTxNeededMask(&s_spi.mirror, s_spi.master_port_of_bus, GW_MODE_BIDIR_ACTIVE) : 0U;

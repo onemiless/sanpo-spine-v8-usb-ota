@@ -823,7 +823,7 @@ const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': 
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 const DRAFT_KEY = 'sanpo-gw-studio-draft-v1', TAB_KEY = 'sanpo-gw-studio-tab';
 const VID = 0x1209, PID = 0x2324;
-const S = { cfg: null, api: null, identity: null, status: null, statusAt: 0, bridge: null, filter: 'all', q: '', scan: null, busy: false, polling: false };
+const S = { cfg: null, api: null, identity: null, status: null, statusAt: 0, bridge: null, filter: 'all', q: '', scan: null, busy: false, polling: false, t2canBusy: false };
 
 function toast(msg, kind = 'info', ms = 3600) {
   const el = document.createElement('div');
@@ -1088,6 +1088,7 @@ async function connectBridge() {
 }
 
 async function attach(api) {
+  S.t2canBusy = false;
   S.api = api;
   updateConn();
   await refreshStatus(true);
@@ -1144,11 +1145,14 @@ function updateConn() {
   else if (CAPS.usb) note = '浏览器支持 WebUSB：点「WebUSB 直连」。';
   else note = '当前浏览器不支持 Web Serial / WebUSB：可离线编辑/导出配置，或运行 <code>python3 gateway/host/sanpo_gw_studio.py</code> 使用桥接模式。';
   $('#capNote').innerHTML = note;
-  $('#btnT2can').disabled = !c;
   if (!c) {
+    S.t2canBusy = false;
     $('#t2canStatus').textContent = '未连接网关';
     $('#t2canValues').replaceChildren();
+  } else if ($('#t2canStatus').textContent === '未连接网关') {
+    $('#t2canStatus').textContent = '已连接，点击「读取状态」获取快照';
   }
+  $('#btnT2can').disabled = !c || S.t2canBusy;
   $('#btnCfgWrite').title = c ? '' : '未连接网关';
   $('#btnCfgWrite').disabled = !c || !(S.verdict && S.verdict.ok);
 }
@@ -1536,7 +1540,8 @@ async function refreshFaults() {
 
 async function refreshT2can() {
   const api = S.api, status = $('#t2canStatus'), values = $('#t2canValues');
-  if (!api || $('#btnT2can').disabled) return;
+  if (!api || S.t2canBusy) return;
+  S.t2canBusy = true;
   $('#btnT2can').disabled = true;
   status.textContent = '正在读取…';
   values.replaceChildren();
@@ -1567,7 +1572,10 @@ async function refreshT2can() {
       ? '不可用：当前固件没有 GET_T2CAN 接口'
       : '读取失败：' + e.message;
   } finally {
-    if (S.api === api) $('#btnT2can').disabled = false;
+    if (S.api === api) {
+      S.t2canBusy = false;
+      $('#btnT2can').disabled = false;
+    }
   }
 }
 

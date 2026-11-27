@@ -9,11 +9,12 @@ static uint32_t tick, fill, queued, completed, session, read_index, request_len;
 static int configured = 1;
 static uint8_t request[GW_USB_MAX_FRAME], tx[GW_USB_TX_BUF];
 static jmp_buf reset;
+static int reset_due;
 static uint32_t tick_reads;
 static unsigned status_requests;
 static int reset_on_read;
 
-uint32_t HAL_GetTick(void) { tick_reads++; return tick++; }
+uint32_t HAL_GetTick(void) { tick_reads++; return tick; }
 void GwBoard_Serial(char out[13]) { memcpy(out, "123456789012", 13); }
 uint32_t GwBoard_ResetFlags(void) { return 0; }
 uint8_t GwOta_BootloaderValid(void) { return 1; }
@@ -101,16 +102,27 @@ int main(int argc, char **argv)
                      tx[3] == 43 && tx[6] == GW_ST_OK);
   else assert(fill == 5 && memcmp(tx, "OTA\r\n", 5) == 0);
 
-  if (setjmp(reset)) return 0;
+  if (setjmp(reset)) return reset_due ? 0 : 1;
   tick += 2000; /* the connected host may still be draining USB IN */
   GwMgmt_Process();
+  if (argc > 1 && strcmp(argv[1], "stalled-in") == 0)
+  {
+    tick += 7999;
+    GwMgmt_Process();
+    tick++;
+    reset_due = 1;
+    GwMgmt_Process();
+    return 1;
+  }
   if (argc > 1 && strcmp(argv[1], "disconnect") == 0)
   {
+    reset_due = 1;
     session++; /* ACK discarded by USB reset, then the host reconnects */
     completed = queued; /* accounting must not mistake this for an IN completion */
   }
   else completed = queued;
   GwMgmt_Process();
+  reset_due = 1;
   tick += 100;
   GwMgmt_Process();
   return 1; /* the firmware should have entered DFU */

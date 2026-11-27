@@ -9,15 +9,24 @@
 static const char *inject;
 static int link_healthy = 1;
 static unsigned sent, aborted;
+static uint8_t sent_tag;
 static uint32_t map_epoch = 1;
 
 static void receive(uint8_t mode, int bad_crc)
 {
   uint8_t packet[GW_SPI_XFER_SIZE];
   const uint8_t ports[] = {GW_PORT_CAN1, GW_PORT_CAN2, GW_PORT_CAN3};
-  const gw_spi_hdr_t h = {.msg_type = GW_SPI_MSG_DATA, .role = GW_ROLE_MCU1, .mode = mode,
+  gw_spi_hdr_t h = {.msg_type = GW_SPI_MSG_DATA, .role = GW_ROLE_MCU1, .mode = mode,
     .config_hash = s_spi.mirror_hash, .map_epoch = map_epoch, .aux = GwSpi_PackMap(ports), .tx_time_us = 1000U};
-  GwSpi_Encode(packet, &h, NULL, 0);
+  uint8_t payload[GW_SPI_REV_HDR + GW_FRAME_RECORD_SIZE] = {1U};
+  if (!bad_crc && inject && strcmp(inject, "crc-rev") == 0)
+  {
+    const gw_can_frame_t fresh = {.id = 0x120, .dlc = 4, .port = GW_PORT_CAN2, .ts_us = 1000U, .data = {42}};
+    h.msg_type = GW_SPI_MSG_REV_TX;
+    h.count = 1U;
+    GwFrame_Encode(payload + GW_SPI_REV_HDR, &fresh);
+  }
+  GwSpi_Encode(packet, &h, payload, h.count ? sizeof(payload) : 0);
   if (bad_crc) packet[GW_SPI_CRC_OFFSET] ^= 1U;
   GwSpiSlave_Receive(&s_spi, packet, 1000U);
 }
@@ -48,7 +57,7 @@ void GwSpiLink_SlaveService(void)
   else
   {
     receive(GW_MODE_BIDIR_ACTIVE, 1);
-    if (strcmp(inject, "rapid") == 0) receive(GW_MODE_BIDIR_ACTIVE, 0);
+    if (strcmp(inject, "rapid") == 0 || strcmp(inject, "crc-rev") == 0) receive(GW_MODE_BIDIR_ACTIVE, 0);
   }
   inject = NULL;
 }
@@ -62,7 +71,7 @@ uint32_t GwCan_ServiceTxQueue(gw_can_t *c, gw_ring_t *q, gw_tx_watch_t *w, uint8
   (void)w; (void)now_ms; (void)now_us; (void)stall_ms; (void)max_age_us;
   gw_can_frame_t frame;
   while (GwRing_Pop(q, &frame) == 0)
-    if (!c->monitoring && mode == GW_MODE_BIDIR_ACTIVE) sent++;
+    if (!c->monitoring && mode == GW_MODE_BIDIR_ACTIVE) { sent++; sent_tag = frame.data[0]; }
   return 0;
 }
 
@@ -90,6 +99,7 @@ int main(int argc, char **argv)
   GwRing_Init(&s_rev_rx_ring, s_rev_rx_store, GW_REV_RING_SLOTS);
   GwRing_Init(&s_txq1, s_txq1_store, GW_REV_RING_SLOTS);
   GwRing_Init(&s_txq2, s_txq2_store, GW_REV_RING_SLOTS);
+  s_spi.rev_ring = &s_rev_rx_ring;
   s_can1.port = GW_PORT_CAN1; s_can2.port = GW_PORT_CAN2;
   s_spi.mirror_valid = s_peer_online = 1U;
   s_spi.mirror_hash = 42U;
@@ -102,10 +112,18 @@ int main(int argc, char **argv)
   assert(!s_can2.monitoring);
   const gw_can_frame_t old = {.id = 0x120, .dlc = 4, .port = GW_PORT_CAN2, .ts_us = 1000U};
   assert(GwRing_Push(&s_txq2, &old) == 0);
+  assert(GwRing_Push(&s_rev_rx_ring, &old) == 0);
   aborted = 0;
   inject = argv[1];
   service_tx(2U, 2000U);
-  assert(sent == 0 && aborted == 2);
+  int recovered = strcmp(argv[1], "crc-rev") == 0;
+  gw_status_t st = {0};
+  fill_status(&st);
+  assert(st.rev_drops == 2 && aborted == 2);
+  if (recovered)
+    assert(sent == 1 && sent_tag == 42 && s_spi.last_rev_seq == 1U);
+  else
+    assert(sent == 0);
   if (strcmp(argv[1], "withdraw") == 0 || strcmp(argv[1], "dma") == 0 || strcmp(argv[1], "crc") == 0)
     assert(s_can2.monitoring);
 
@@ -114,5 +132,5 @@ int main(int argc, char **argv)
   service_tx(3U, 3000U);
   assert(GwRing_Push(&s_rev_rx_ring, &old) == 0);
   service_tx(4U, 4000U);
-  assert(sent == 1 && !s_can2.monitoring);
+  assert(sent == (recovered ? 2U : 1U) && sent_tag == 0 && !s_can2.monitoring);
 }

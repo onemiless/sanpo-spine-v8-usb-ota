@@ -1,6 +1,6 @@
 # SANPO SPINE V8 双 STM32G0B1 网关（Phase 3：受控单出口反向发送 + 同总线双向 + 反向 remap_id）
 
-`SANPO_USB_OTA/` 是已验证的 V83 恢复基线，本目录不修改其中任何文件，只在构建时只读引用其 ST HAL、CMSIS 和 USB Device Library 源码。网关固件为裸机超级循环 + HAL 中断 + DMA，不链接 `libloop_function_v8_g0.a`，不使用 FreeRTOS。固件版本 `V1.2.2 PHASE3`。
+`SANPO_USB_OTA/` 是已验证的 V83 恢复基线，本目录不修改其中任何文件，只在构建时只读引用其 ST HAL、CMSIS 和 USB Device Library 源码。网关固件为裸机超级循环 + HAL 中断 + DMA，不链接 `libloop_function_v8_g0.a`，不使用 FreeRTOS。固件版本 `V1.2.3 PHASE3`。
 
 ## 架构（仓库配置与预期端口）
 

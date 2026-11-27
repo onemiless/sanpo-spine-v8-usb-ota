@@ -649,7 +649,7 @@ class NativeCSuite(unittest.TestCase):
                "-I", str(GW / "tests/stubs"), "-I", str(GW / "firmware/common"), "-I", str(GW / "protocol"),
                str(GW / "tests/test_mcu2_tx.c"), *map(str, sorted((GW / "protocol").glob("*.c"))), "-o", str(exe)]
         subprocess.run(cmd, check=True)
-        for scenario in ("withdraw", "epoch", "dma", "crc", "rapid", "rapid-dma", "rapid-valid", "rapid-map"):
+        for scenario in ("withdraw", "epoch", "dma", "crc", "rapid", "rapid-dma", "rapid-valid", "rapid-map", "crc-rev"):
             with self.subTest(scenario=scenario):
                 subprocess.run([str(exe), scenario], check=True, timeout=5)
 
@@ -666,7 +666,7 @@ class NativeCSuite(unittest.TestCase):
         if sys.platform == "darwin":  # Mach-O cannot compile the target ELF section marker
             cmd.insert(1, "-D__attribute__(x)=")
         subprocess.run(cmd, check=True)
-        for args in ([], ["binary"], ["disconnect"], ["reset-during-command"]):
+        for args in ([], ["binary"], ["stalled-in"], ["disconnect"], ["reset-during-command"]):
             subprocess.run([str(exe), *args], check=True, timeout=5)
 
 

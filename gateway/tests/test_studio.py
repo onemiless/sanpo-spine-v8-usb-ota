@@ -269,10 +269,11 @@ class JsParityTests(unittest.TestCase):
     def test_t2can_direct_and_ui_states(self):
         page = HTML.read_text()
         classes = page[page.index("class FrameLink"):page.index("async function connectSerial")]
+        conn = page[page.index("function updateConn()"):page.index("// ============================================================ status tab")]
         render = page[page.index("async function refreshT2can"):page.index("// ============================================================ tabs + wiring")]
         harness = r"""
 const assert = require('node:assert/strict');
-const nodes = new Map(), S = {api: null};
+const nodes = new Map(), S = {api: null}, CAPS = {}, esc = String;
 function $(id) {
   if (!nodes.has(id)) nodes.set(id, {textContent: '', disabled: false, children: [],
     replaceChildren() {this.children = [];}, append(...v) {this.children.push(...v);} });
@@ -306,6 +307,20 @@ const link = new FrameLink(packet => {
 (async () => {
   await refreshT2can();
   assert.equal(values.children.length, 0);
+  updateConn();
+  assert.equal(status.textContent, '未连接网关');
+  let resolveRead, reads = 0;
+  S.api = {t2can() { reads++; return new Promise(resolve => { resolveRead = resolve; }); }};
+  updateConn();
+  assert.match(status.textContent, /已连接/);
+  const pending = refreshT2can();
+  updateConn();
+  assert.equal($('#btnT2can').disabled, true);
+  await refreshT2can();
+  assert.equal(reads, 1);
+  resolveRead({supported: false});
+  await pending;
+  assert.equal($('#btnT2can').disabled, false);
   S.api = new DirectApi(link, 'USB');
   await refreshT2can();
   assert.equal(status.textContent, '已读取快照');
@@ -325,7 +340,7 @@ const link = new FrameLink(packet => {
   await assert.rejects(S.api.writeConfig(image), /回读镜像与写入镜像不一致/);
 })().catch(e => { console.error(e); process.exitCode = 1; });
 """
-        r = subprocess.run([NODE, "-e", proto_block() + classes + render + harness],
+        r = subprocess.run([NODE, "-e", proto_block() + classes + conn + render + harness],
                            capture_output=True, text=True, timeout=20)
         self.assertEqual(r.returncode, 0, r.stderr)
 

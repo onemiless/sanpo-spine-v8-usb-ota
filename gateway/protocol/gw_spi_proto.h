@@ -97,7 +97,7 @@ typedef struct
   uint32_t master_hash;
   gw_ring_t *rev_ring; /* accepted REV_TX frames for the superloop; NULL = every REV_TX is rejected */
   uint8_t last_rev_seq, rev_invalidated; /* latched until the MCU2 TX pass clears old queues */
-  uint32_t rev_rx, rev_rejected;
+  uint32_t rev_rx, rev_rejected, rev_flushed;
 } gw_spi_slave_t;
 
 void GwSpiSlave_Init(gw_spi_slave_t *s, gw_ring_t *tx_ring);

@@ -94,9 +94,10 @@ void GwStatus_Encode(const gw_status_t *s, uint8_t out[GW_STATUS_SIZE]);
 int GwUsb_CheckEnterOta(const uint8_t *payload, uint16_t len, uint8_t my_role);
 
 /* OTA reset gate: the reset countdown starts only after the ACK's IN transfer has completed.
- * tx_mark = USB TX byte counter value once the ACK has been sent. Fallback if host vanishes. */
+ * tx_mark = USB TX byte counter value once the ACK has been sent. Bound the wait for both a lost host and a stalled IN transfer. */
 #define GW_OTA_RESET_DELAY_MS    100U
 #define GW_OTA_FALLBACK_MS       1500U
+#define GW_OTA_MAX_WAIT_MS       10000U
 enum { GW_OTA_IDLE = 0, GW_OTA_WAIT_TX, GW_OTA_COUNTDOWN };
 typedef struct
 {

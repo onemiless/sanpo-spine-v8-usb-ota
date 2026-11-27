@@ -102,6 +102,17 @@ static void slave_rev_tx(gw_spi_slave_t *s, const gw_spi_hdr_t *h, const uint8_t
   }
 }
 
+/* Retire only frames received under the previous authorization, before accepting this packet. */
+static void slave_invalidate_rev(gw_spi_slave_t *s)
+{
+  if (s->rev_ring)
+  {
+    s->rev_flushed += GwRing_Count(s->rev_ring);
+    s->rev_ring->tail = s->rev_ring->head;
+  }
+  s->rev_invalidated = 1U;
+}
+
 void GwSpiSlave_TransportError(gw_spi_slave_t *s)
 {
   s->rx_err++;
@@ -109,7 +120,7 @@ void GwSpiSlave_TransportError(gw_spi_slave_t *s)
   s->master_hash = 0U;
   s->master_map_epoch = 0U;
   memset(s->master_port_of_bus, 0, sizeof(s->master_port_of_bus));
-  s->rev_invalidated = 1U;
+  slave_invalidate_rev(s);
 }
 
 void GwSpiSlave_Receive(gw_spi_slave_t *s, const uint8_t in[GW_SPI_XFER_SIZE], uint32_t now_us)
@@ -125,7 +136,7 @@ void GwSpiSlave_Receive(gw_spi_slave_t *s, const uint8_t in[GW_SPI_XFER_SIZE], u
   GwSpi_UnpackMap(h.aux, map);
   if (s->master_map_epoch != h.map_epoch || s->master_mode != h.mode || s->master_hash != h.config_hash ||
       memcmp(s->master_port_of_bus, map, sizeof(map)) != 0)
-    s->rev_invalidated = 1U;
+    slave_invalidate_rev(s);
   s->time_offset_us = (int32_t)(h.tx_time_us - now_us);
   s->master_map_epoch = h.map_epoch;
   s->master_mode = h.mode;
