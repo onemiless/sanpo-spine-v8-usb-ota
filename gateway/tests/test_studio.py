@@ -109,7 +109,7 @@ class JsParityTests(unittest.TestCase):
             cfg(fingerprints=[{"logical_bus": 0x11, "dlc": 0, "can_id": 1}]),                  # FP_DLC
             cfg(expected_port_map=[4, 0, 0]), cfg(expected_port_map=[1, 1, 0]), cfg(expected_port_map=[3, 0, 1]),
         ]
-        cls.docs = [base_config_json(), hw4_doc, dict(base_config_json(), reverse_tx_enabled=True,
+        cls.docs = [base_config_json(), hw4_doc, json.loads(HW4.with_name("hw4_modely_2024_config_rev5_bench.json").read_text()), dict(base_config_json(), reverse_tx_enabled=True,
                                                       expected_port_map={"LOGICAL_BUS_2": "CAN2"})]
         cls.images = [gp.encode_config(gp.config_from_json(d)) for d in cls.docs]
 

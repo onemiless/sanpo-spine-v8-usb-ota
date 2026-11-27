@@ -33,6 +33,7 @@ CAR_PORTS, C3_PORT, LOGICAL_BUSES = (1, 2, 3), 4, (0x11, 0x12, 0x13)
 CFG_MAGIC, CFG_VERSION, CFG_IMAGE_SIZE, MAX_RULES, MAX_FPS = 0x34435747, 4, 984, 96, 48
 OFF_MAP, OFF_RULES, OFF_FPS, OFF_CRC = 16, 20, 20 + 96 * 8, 20 + 96 * 8 + 48 * 4
 CFG_FLAG_ENABLE_REVERSE_TX = 0x0001
+CFG_FLAG_BENCH_CAN4 = 0x0002
 STATUS_SIZE = 88
 OTA_MAGIC = b"\xA5\x5A"
 ROLES = {"mcu1": 1, "mcu2": 2}
@@ -132,7 +133,11 @@ def config_from_json(doc):
     rev_tx = doc.get("reverse_tx_enabled", False)
     if not isinstance(rev_tx, bool):
         raise ValueError("reverse_tx_enabled must be true or false")
-    return {"revision": _int(doc.get("revision", 0)), "flags": CFG_FLAG_ENABLE_REVERSE_TX if rev_tx else 0,
+    bench = doc.get("bench_can4", False)
+    if not isinstance(bench, bool):
+        raise ValueError("bench_can4 must be true or false")
+    flags = int(rev_tx) | (CFG_FLAG_BENCH_CAN4 if bench else 0)
+    return {"revision": _int(doc.get("revision", 0)), "flags": flags,
             "rules": rules, "fingerprints": fps, "expected_port_map": port_map}
 
 
@@ -145,7 +150,7 @@ def validate_config(cfg):
     rules, fps = cfg["rules"], cfg["fingerprints"]
     if len(rules) > MAX_RULES or len(fps) > MAX_FPS:
         return "COUNT"
-    if cfg.get("flags", 0) & ~CFG_FLAG_ENABLE_REVERSE_TX:
+    if cfg.get("flags", 0) not in (0, CFG_FLAG_ENABLE_REVERSE_TX, CFG_FLAG_BENCH_CAN4):
         return "RESERVED"
     for i, r in enumerate(rules):
         if r["dir"] == 1:
@@ -227,7 +232,7 @@ def decode_config(img):
     for i in range(nfps):
         b, dlc, cid = struct.unpack_from("<BBH", img, OFF_FPS + 4 * i)
         fps.append({"logical_bus": b, "dlc": dlc, "can_id": cid})
-    return {"revision": revision, "flags": flags, "reverse_tx_enabled": bool(flags & CFG_FLAG_ENABLE_REVERSE_TX),
+    return {"revision": revision, "flags": flags, "bench_can4": bool(flags & CFG_FLAG_BENCH_CAN4), "reverse_tx_enabled": bool(flags & CFG_FLAG_ENABLE_REVERSE_TX),
             "rules": rules, "fingerprints": fps, "expected_port_map": list(img[OFF_MAP:OFF_MAP + 3]),
             "hash": struct.unpack_from("<I", img, OFF_CRC)[0]}
 

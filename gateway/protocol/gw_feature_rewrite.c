@@ -29,6 +29,7 @@ void GwFeat_ObserveState(gw_feature_state_t *st, const gw_can_frame_t *f, uint32
   if (f->id == 0x399U && f->dlc >= 6U)
   {
     const uint8_t raw = (uint8_t)(f->data[0] & 0x0FU);
+    st->das_ms = now_ms;
     st->das_state = raw;
     st->ap_active = (uint8_t)(raw >= 3U && raw <= 6U);
     st->noa_active = (uint8_t)(raw == 5U);
@@ -87,6 +88,12 @@ void GwFeat_ObserveState(gw_feature_state_t *st, const gw_can_frame_t *f, uint32
 void GwFeat_ExpireState(gw_feature_state_t *st, uint32_t now_ms)
 {
   if (!st) return;
+  if (st->das_state != 0xFFU && now_ms - st->das_ms > GW_FEAT_DAS_FRESH_MS)
+  {
+    st->das_state = 0xFFU;
+    st->ap_active = 0U;
+    st->noa_active = 0U;
+  }
   if (st->road_valid && (uint32_t)(now_ms - st->road_ms) > GW_FEAT_ROAD_FRESH_MS)
   {
     st->road_valid = 0U;
@@ -100,13 +107,10 @@ void GwFeat_ExpireState(gw_feature_state_t *st, uint32_t now_ms)
     st->pack_temp_valid = 0U;
 }
 
-int GwFeat_RewriteFrame(gw_can_frame_t *f, uint8_t destination_port, const gw_feature_settings_t *s,
-                        gw_feature_state_t *st, uint8_t chassis_port)
+void GwFeat_RewriteFrame(gw_can_frame_t *f, const gw_feature_settings_t *s, const gw_feature_state_t *st)
 {
-  if (!f || !s || !st) return 1;
-  if (!GW_IS_CAR_PORT(destination_port) || !classic_std_f(f)) return 1;
-
-  if (f->id == GW_FEAT_ID_DAS_CTRL && f->dlc == GW_FEAT_DLC_CTRL && destination_port == chassis_port)
+  if (f->port != GW_PORT_C3 || !classic_std_f(f)) return;
+  if (f->id == GW_FEAT_ID_DAS_CTRL && f->dlc == GW_FEAT_DLC_CTRL)
   {
     const uint8_t mux = (uint8_t)(f->data[0] & 0x07U);
     if (mux == 0U)
@@ -114,20 +118,7 @@ int GwFeat_RewriteFrame(gw_can_frame_t *f, uint8_t destination_port, const gw_fe
       const int desired = (s->enabled_mask & GW_FEAT_BIT_TLSSC) != 0U && st->ap_active != 0U &&
                           !((s->enabled_mask & GW_FEAT_BIT_HIGHWAY) != 0U && st->highway_confirmed != 0U) &&
                           !((s->enabled_mask & GW_FEAT_BIT_NOA) != 0U && st->noa_active != 0U);
-      if (desired)
-      {
-        if ((f->data[4] & GW_FEAT_TLSSC_MASK) != GW_FEAT_TLSSC_MASK)
-        {
-          f->data[4] = (uint8_t)(f->data[4] | GW_FEAT_TLSSC_MASK);
-          st->tlssc_owned = 1U;
-        }
-      }
-      else if (st->tlssc_owned)
-      {
-        /* Only release bits this gateway asserted; a stock assertion is never stomped. */
-        f->data[4] = (uint8_t)(f->data[4] & (uint8_t)~GW_FEAT_TLSSC_MASK);
-        st->tlssc_owned = 0U;
-      }
+      if (desired) f->data[4] |= GW_FEAT_TLSSC_MASK;
       if ((s->enabled_mask & GW_FEAT_BIT_FSD) != 0U)
         f->data[5] = (uint8_t)(f->data[5] | GW_FEAT_FSD_MUX0_MASK);
     }
@@ -136,15 +127,14 @@ int GwFeat_RewriteFrame(gw_can_frame_t *f, uint8_t destination_port, const gw_fe
       f->data[7] = (uint8_t)((f->data[7] & (uint8_t)~GW_FEAT_FSD_MUX2_MASK) |
                              (uint8_t)(GW_FEAT_FSD_PROFILE_NORMAL << GW_FEAT_FSD_MUX2_SHIFT));
     }
-    return 1;
+    return;
   }
 
-  if (f->id == GW_FEAT_ID_DAS_CONFIG && (s->enabled_mask & GW_FEAT_BIT_RESTORE) != 0U)
+  if (f->id == GW_FEAT_ID_DAS_CONFIG && f->dlc == 6U && (s->enabled_mask & GW_FEAT_BIT_RESTORE) != 0U)
   {
     /* Preserve byte0 bits 7..6, force the low six bits to 0x1B; bytes 1..7 stay verbatim. */
     f->data[0] = (uint8_t)((f->data[0] & 0xC0U) | 0x1BU);
   }
-  return 1;
 }
 
 int GwFeat_PreheatDue(uint32_t now_ms, uint32_t boot_ms, uint32_t last_tx_ms, const gw_feature_settings_t *s,
@@ -155,7 +145,8 @@ int GwFeat_PreheatDue(uint32_t now_ms, uint32_t boot_ms, uint32_t last_tx_ms, co
   if (st->trip_id_known == 0U) return 0;
   if ((uint32_t)(now_ms - boot_ms) < GW_FEAT_PREHEAT_BOOT_DELAY_MS) return 0;
   /* Auto-off once the pack average reaches the configured target (raw = (C + 40) * 2). */
-  if (st->pack_temp_valid && (int32_t)st->pack_temp_raw >= (int32_t)s->target_c * 2 + 80) return 0;
+  if (!st->pack_temp_valid || now_ms - st->pack_temp_ms > GW_FEAT_PACK_TEMP_FRESH_MS ||
+      (int32_t)st->pack_temp_raw >= (int32_t)s->target_c * 2 + 80) return 0;
   if (last_tx_ms != 0U && (uint32_t)(now_ms - last_tx_ms) < GW_FEAT_PREHEAT_PERIOD_MS) return 0;
   return 1;
 }

@@ -1,6 +1,7 @@
 #include "gw_config.h"
 
 #include "gw_crc.h"
+#include "gw_feature_rewrite.h"
 #include <string.h>
 
 #define OFF_MAP   16U
@@ -15,7 +16,7 @@
 int GwConfig_Validate(const gw_config_t *cfg)
 {
   if (cfg->rule_count > GW_CFG_MAX_RULES || cfg->fp_count > GW_CFG_MAX_FPS) return GW_CFG_E_COUNT;
-  if (cfg->flags & (uint16_t)~GW_CFG_FLAG_ENABLE_REVERSE_TX) return GW_CFG_E_RESERVED;
+  if (cfg->flags > GW_CFG_FLAG_BENCH_CAN4) return GW_CFG_E_RESERVED;
 
   for (unsigned i = 0; i < cfg->rule_count; i++)
   {
@@ -190,6 +191,8 @@ uint8_t GwTxGate_Allowed(uint8_t phase, uint8_t mode, uint8_t port)
 void GwConfig_BuildIdFilter(const gw_config_t *cfg, uint8_t bitmap[GW_ID_FILTER_BYTES])
 {
   memset(bitmap, 0, GW_ID_FILTER_BYTES);
+  if (cfg->flags == GW_CFG_FLAG_BENCH_CAN4)
+    bitmap[GW_FEAT_ID_PREHEAT_STD >> 3] |= (uint8_t)(1U << (GW_FEAT_ID_PREHEAT_STD & 7U));
   for (unsigned i = 0; i < cfg->fp_count && i < GW_CFG_MAX_FPS; i++)
     bitmap[(cfg->fps[i].can_id & 0x7FFU) >> 3] |= (uint8_t)(1U << (cfg->fps[i].can_id & 7U));
   for (unsigned i = 0; i < cfg->rule_count && i < GW_CFG_MAX_RULES; i++)

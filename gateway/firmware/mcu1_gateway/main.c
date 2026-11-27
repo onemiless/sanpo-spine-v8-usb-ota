@@ -89,40 +89,13 @@ static uint8_t fault_reason(void)
   return GW_FAULT_NONE;
 }
 
-/* Extra-frame sink for the two features that originate a frame instead of rewriting one
- * (periodic battery preheat, one-shot Service Mode). It enqueues on the same reverse-TX queue
- * the C3 -> car path uses, so GwTxGate_Allowed here and MCU2's GwRouter_VerifyCarTx on the far
- * side still decide whether anything actually reaches a car bus. */
-static int hook_emit(void *ctx, const gw_can_frame_t *f)
-{
-  (void)ctx;
-  if (!f || !GW_IS_CAR_PORT(f->port)) return -1;
-  if (!GwTxGate_Allowed(GW_PHASE, mode(), f->port)) return -1;
-  gw_can_frame_t out = *f;
-  out.flags = 0U;
-  out.ts_us = GwBoard_Micros();
-  gw_ring_t *ring = out.port == GW_PORT_CAN3 ? &s_can3_tx_ring : &s_rev_spi_ring;
-  if (GwRing_Push(ring, &out) != 0) return -1;
-  /* Deliberately not counted in s_router.rev_forwarded: that counter means "C3 frames accepted
-   * for a car port", and these frames are gateway-originated. */
-  return 0;
-}
-
-static gw_gateway_ctx_t hook_ctx(uint32_t now_ms)
-{
-  gw_gateway_ctx_t ctx;
-  ctx.settings = s_store.settings;
-  ctx.port_of_bus = s_line.port_of_bus;
-  ctx.now_ms = now_ms;
-  ctx.tx.emit = hook_emit;
-  ctx.tx.ctx = NULL;
-  return ctx;
-}
-
 static const uint8_t *cfg_image(void) { return s_have_cfg ? s_image : NULL; }
 
 static void apply_config(void)
 {
+  GwGateway_ResetInputs();
+  s_tx_ring.tail = s_tx_ring.head;
+  (void)GwCan_TxAbort(&s_c3);
   GwLineId_Init(&s_line, s_have_cfg ? &s_cfg : NULL, HAL_GetTick());
   GwT2can_Tick(&s_t2can, 0U, 0);
   GwTelemetry_Init(&s_telem, s_have_cfg ? &s_cfg : NULL);
@@ -251,6 +224,7 @@ static void process_car(const gw_can_frame_t *f, uint32_t now_ms)
   GwLineId_Observe(&s_line, f, now_ms);
   if (was_identified && s_line.state != GW_LINE_IDENTIFIED)
   {
+    GwGateway_ResetInputs();
     s_map_epoch++;
     GwT2can_Tick(&s_t2can, now_ms, 0);
   }
@@ -261,17 +235,15 @@ static void process_car(const gw_can_frame_t *f, uint32_t now_ms)
   GwTelemetry_Observe(&s_telem, s_line.bus_of_port[f->port - GW_PORT_CAN1], f, now_ms);
   uint8_t m = mode();
   if (m != GW_MODE_FORWARD_ACTIVE && m != GW_MODE_BIDIR_ACTIVE) return;
+  if (s_cfg.flags == GW_CFG_FLAG_BENCH_CAN4 && !GwSpiMaster_CfgSynced(&s_spi)) return;
   gw_can_frame_t out;
-  if (GwRouter_Forward(&s_cfg, s_line.bus_of_port, f, &out, &s_router) < 0) return;
-  /* Rewrite point: the frame is not queued yet, so a pointer lets the hook modify its payload
-   * in place, and a DROP verdict keeps it off CAN4 entirely. */
-  const gw_gateway_ctx_t gwctx = hook_ctx(now_ms);
-  if (GwGateway_Observe(&out, out.port, &gwctx) == GW_HOOK_DROP) { s_router.tx_drops++; return; }
+  if (GwGateway_Forward(&s_cfg, s_line.bus_of_port, f, &out, &s_router, &s_store.settings,
+                        now_ms, GwBoard_Micros()) < 0) return;
   if (GwRing_Push(&s_tx_ring, &out) != 0) s_router.tx_drops++;
 }
 
 /* C3 frame: controlled reverse path (BIDIR_ACTIVE only) onto exactly one car port. */
-static void process_c3(const gw_can_frame_t *f, uint32_t now_ms)
+static void process_c3(const gw_can_frame_t *f)
 {
   uint8_t m = mode();
   if (m != GW_MODE_BIDIR_ACTIVE) return;
@@ -280,10 +252,6 @@ static void process_c3(const gw_can_frame_t *f, uint32_t now_ms)
   if (ri == GW_REV_NO_MATCH) return;
   if (ri < 0) { s_router.rev_rejected++; return; }
   if (!GwRevLimiter_Allow(&s_rev_lim, (unsigned)ri, f->ts_us)) { s_router.rev_drops++; return; }
-  /* Rewrite point: this is the only path that can put bytes on a car bus, so the car-side
-   * features are applied here. A DROP verdict keeps the frame off the car ports. */
-  const gw_gateway_ctx_t gwctx = hook_ctx(now_ms);
-  if (GwGateway_Observe(&out, out.port, &gwctx) == GW_HOOK_DROP) { s_router.rev_drops++; return; }
   if (GwRing_Push(out.port == GW_PORT_CAN3 ? &s_can3_tx_ring : &s_rev_spi_ring, &out) != 0)
   {
     s_router.rev_drops++;
@@ -301,7 +269,7 @@ static void drain(gw_ring_t *r, uint32_t now_ms)
   for (int i = 0; i < 64 && GwRing_Pop(r, &f) == 0; i++)
   {
     if (GW_IS_CAR_PORT(f.port)) process_car(&f, now_ms);
-    else if (f.port == GW_PORT_C3) process_c3(&f, now_ms);
+    else if (f.port == GW_PORT_C3) process_c3(&f);
     GwMgmt_Capture(&f);
   }
 }
@@ -325,6 +293,7 @@ static void check_car_bus_off(uint32_t now_ms)
   uint8_t car_bo = car_bus_off_mask();
   if (car_bo & ~s_prev_car_bo)
   {
+    GwGateway_ResetInputs();
     s_map_epoch++;
     GwSpiMaster_FlushRev(&s_spi);
     GwLineId_Restart(&s_line, now_ms);
@@ -371,7 +340,6 @@ int main(void)
   GwBlackbox_Clear(&s_bb);
   s_have_cfg = GwFlashStore_Load(&s_store, &g_gw_flash_stm32_ops, &s_cfg, s_image) == GW_STORE_OK;
   apply_config(); /* both slots empty/corrupt -> SAFE_UNCONFIGURED */
-  GwGateway_Init();
   (void)GwFaultStore_Init(&s_faults, &g_gw_flash_stm32_ops);
   GwSpiLink_Init(1U);
 
@@ -419,9 +387,13 @@ int main(void)
 
     service_tx(now_ms, GwBoard_Micros());
     GwT2can_Tick(&s_t2can, now_ms, t2can_available());
-    /* Age out the decoded inputs, then run the periodic preheat request and the Service Mode
-     * edge detector. Both only ever queue through hook_emit, i.e. behind the TX gate. */
-    { const gw_gateway_ctx_t gwctx = hook_ctx(now_ms); GwGateway_Tick(&gwctx); }
+    FDCAN_TxEventFifoTypeDef event;
+    while ((s_c3.h.Instance->TXEFS & FDCAN_TXEFS_EFFL) != 0U &&
+           HAL_FDCAN_GetTxEvent(&s_c3.h, &event) == HAL_OK)
+      GwGateway_ServiceSent((uint8_t)event.MessageMarker);
+    if (s_cfg.flags == GW_CFG_FLAG_BENCH_CAN4 && mode() == GW_MODE_FORWARD_ACTIVE &&
+        GwSpiMaster_CfgSynced(&s_spi))
+      GwGateway_Tick(&s_store.settings, now_ms, GwBoard_Micros(), &s_tx_ring);
 
     uint8_t fault = fault_reason();
     if (fault != GW_FAULT_NONE && prev_fault == GW_FAULT_NONE) on_fault(fault, now_ms);

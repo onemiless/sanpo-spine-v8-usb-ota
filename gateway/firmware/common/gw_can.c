@@ -87,7 +87,11 @@ int GwCan_Transmit(gw_can_t *c, const gw_can_frame_t *f, uint8_t mode)
   hdr.ErrorStateIndicator = FDCAN_ESI_ACTIVE;
   hdr.BitRateSwitch = FDCAN_BRS_OFF;
   hdr.FDFormat = FDCAN_CLASSIC_CAN;
-  hdr.TxEventFifoControl = FDCAN_NO_TX_EVENTS;
+  if (c->port == GW_PORT_C3 && (f->flags & GW_FRAME_FLAG_TX))
+  {
+    hdr.TxEventFifoControl = FDCAN_STORE_TX_EVENTS;
+    hdr.MessageMarker = f->data[5] >> 7;
+  }
   if (HAL_FDCAN_AddMessageToTxFifoQ(&c->h, &hdr, (uint8_t *)f->data) != HAL_OK) return -1;
   c->tx++;
   return 0;

@@ -578,27 +578,16 @@ class ConfigV4Tests(unittest.TestCase):
         self.assertEqual(gp.validate_config(back), "OK")
 
     def test_hw4_rev5_bench_template(self):
-        """Opt-in bench template: rev 4 plus the five reverse exits the seven switches need."""
-        path = GW / "host/hw4_modely_2024_config_rev5_bench.json"
-        doc = json.loads(path.read_text())
+        doc = json.loads((GW / "host/hw4_modely_2024_config_rev5_bench.json").read_text())
         cfg = gp.config_from_json(doc)
         self.assertEqual(gp.validate_config(cfg), "OK")
-        self.assertEqual(doc["revision"], 5)
-        fwd = [r for r in cfg["rules"] if r["dir"] == 1]
-        rev = [r for r in cfg["rules"] if r["dir"] == 2]
-        # the 41 forward routes are identical to the shipped rev 4 template
-        self.assertEqual((len(fwd), len(rev)), (41, 8))
-        self.assertEqual([(r["src"], r["can_id"], r["dlc"], r["remap_id"]) for r in fwd],
-                         [(r["src"], r["can_id"], r["dlc"], r["remap_id"])
-                          for r in gp.config_from_json(json.loads(HW4.read_text()))["rules"] if r["dir"] == 1])
-        self.assertEqual(len(cfg["fingerprints"]), 24)
-        # the five new exits: FSD/TLSSC + Restore on Chassis, Service + both preheat frames on Vehicle
-        added = [(r["can_id"], r["dlc"], r["dst"], r["remap_id"]) for r in rev if r["can_id"] not in (0x249, 0x3C2, 0x679)]
-        self.assertEqual(sorted(added), [(0x082, 8, 0x12, 0), (0x331, 6, 0x11, 0), (0x339, 8, 0x12, 0),
-                                         (0x347, 8, 0x12, 0), (0x3FD, 8, 0x11, 0)])
-        # a reverse rule never remaps and never collides with a forwarded C3 ID
-        fwd_c3 = {gp.c3_id(r) for r in fwd}
-        self.assertFalse({gp.c3_id(r) for r in rev} & fwd_c3 - {0x249, 0x3C2, 0x679})
+        self.assertEqual(cfg["flags"], gp.CFG_FLAG_BENCH_CAN4)
+        self.assertTrue(gp.decode_config(gp.encode_config(cfg))["bench_can4"])
+        base = gp.config_from_json(json.loads(HW4.read_text()))
+        self.assertEqual(cfg["rules"][:-2], [r for r in base["rules"] if r["dir"] == 1])
+        self.assertEqual([(r["dir"], r["can_id"], r["dlc"]) for r in cfg["rules"][-2:]],
+                         [(1, 0x3FD, 8), (1, 0x331, 6)])
+        self.assertEqual(cfg["fingerprints"], base["fingerprints"])
 
     def test_validator_mirror(self):
         base = gp.config_from_json(base_config_json())
@@ -620,7 +609,7 @@ class ConfigV4Tests(unittest.TestCase):
         self.assertEqual(verdict((R, 4, 0x11, 8, 0, 0x100)), "RULE_ID")
         self.assertEqual(verdict((R, 4, 0x11, 0, 0x100, 0)), "RULE_DLC")
         self.assertEqual(gp.validate_config(dict(base, flags=1)), "OK")
-        self.assertEqual(gp.validate_config(dict(base, flags=2)), "RESERVED")
+        self.assertEqual(gp.validate_config(dict(base, flags=3)), "RESERVED")
         self.assertEqual(verdict((F, 0x11, 4, 8, 0x24A, 0), (R, 4, 0x11, 8, 0x24A, 0x64A)), "OK")
         self.assertEqual(verdict((F, 0x11, 4, 8, 0x24A, 0x800)), "REMAP_ID")
         self.assertEqual(verdict((F, 0x11, 1, 8, 0x24A, 0)), "RULE_BUS")  # forward never targets a car port
@@ -658,6 +647,19 @@ class ConfigV4Tests(unittest.TestCase):
 
 
 class NativeCSuite(unittest.TestCase):
+    @unittest.skipUnless(shutil.which("gcc"), "gcc not installed")
+    def test_rev5_without_c3(self):
+        hook = GW / "firmware/mcu1_gateway"
+        with tempfile.TemporaryDirectory() as temp:
+            exe = Path(temp) / "bench"
+            image = exe.with_suffix(".bin")
+            doc = json.loads((GW / "host/hw4_modely_2024_config_rev5_bench.json").read_text())
+            image.write_bytes(gp.encode_config(gp.config_from_json(doc)))
+            subprocess.run(["gcc", "-std=gnu11", "-Wall", "-Wextra", "-Werror", "-fsanitize=address,undefined",
+                            "-I", str(hook), "-I", str(GW / "protocol"), str(GW / "tests/test_rev5_bench.c"),
+                            str(hook / "gateway_hook.c"), *sorted((GW / "protocol").glob("*.c")), "-o", exe], check=True)
+            subprocess.run([exe, image], check=True, timeout=5)
+
     @unittest.skipUnless(shutil.which("gcc"), "gcc not installed")
     def test_c_unit_and_dual_mcu_simulation(self):
         build = tempfile.TemporaryDirectory()

@@ -171,7 +171,7 @@ static void test_config(void)
   REJECT(GW_CFG_E_PORT_MAP, (x.expected_port_map[0] = GW_PORT_CAN2, x.expected_port_map[1] = GW_PORT_CAN2));
   REJECT(GW_CFG_OK, (x.expected_port_map[0] = GW_PORT_CAN3, x.expected_port_map[1] = GW_PORT_CAN1));
   REJECT(GW_CFG_OK, x.flags = GW_CFG_FLAG_ENABLE_REVERSE_TX);
-  REJECT(GW_CFG_E_RESERVED, x.flags = 2);
+  REJECT(GW_CFG_E_RESERVED, x.flags = 3);
   REJECT(GW_CFG_E_RESERVED, x.flags = 0x8001);
   {
     gw_config_t x = base_config();
@@ -1745,46 +1745,42 @@ static void test_feature_rewrite(void)
   const uint8_t mux2[8] = {0x02, 0x00, 0x00, 0x20, 0x00, 0x00, 0x00, 0x80};
 
   /* FSD visualisation, mux 0: 0x3FD data[5] bit 6 only */
-  f = mkframe(GW_PORT_CAN1, GW_FEAT_ID_DAS_CTRL, 8, 0, 0);
+  f = mkframe(GW_PORT_C3, GW_FEAT_ID_DAS_CTRL, 8, 0, 0);
   memcpy(f.data, mux0, 8);
   s.enabled_mask = GW_FEAT_BIT_FSD;
-  CHECK_EQ(GwFeat_RewriteFrame(&f, GW_PORT_CAN1, &s, &st, GW_PORT_CAN1), 1);
+  GwFeat_RewriteFrame(&f, &s, &st);
   CHECK_EQ(f.data[5], 0x41);
   CHECK_EQ(f.data[4], mux0[4]); /* TLSSC bits untouched while that switch is clear */
   CHECK_EQ(f.data[0], mux0[0]);
 
   /* switch off: the frame is forwarded byte-for-byte */
-  f = mkframe(GW_PORT_CAN1, GW_FEAT_ID_DAS_CTRL, 8, 0, 0);
+  f = mkframe(GW_PORT_C3, GW_FEAT_ID_DAS_CTRL, 8, 0, 0);
   memcpy(f.data, mux0, 8);
   s.enabled_mask = 0;
-  CHECK_EQ(GwFeat_RewriteFrame(&f, GW_PORT_CAN1, &s, &st, GW_PORT_CAN1), 1);
+  GwFeat_RewriteFrame(&f, &s, &st);
   CHECK(!memcmp(f.data, mux0, 8));
 
   /* FSD visualisation, mux 2: 0x3FD data[7] bits 4..6 -> 1 (Normal) */
-  f = mkframe(GW_PORT_CAN1, GW_FEAT_ID_DAS_CTRL, 8, 0, 0);
+  f = mkframe(GW_PORT_C3, GW_FEAT_ID_DAS_CTRL, 8, 0, 0);
   memcpy(f.data, mux2, 8);
   s.enabled_mask = GW_FEAT_BIT_FSD;
-  CHECK_EQ(GwFeat_RewriteFrame(&f, GW_PORT_CAN1, &s, &st, GW_PORT_CAN1), 1);
+  GwFeat_RewriteFrame(&f, &s, &st);
   CHECK_EQ(f.data[7], 0x90);
 
-  /* the overlay is Chassis-only: another car port and the C3 port are left alone */
-  f = mkframe(GW_PORT_CAN2, GW_FEAT_ID_DAS_CTRL, 8, 0, 0);
-  memcpy(f.data, mux0, 8);
-  CHECK_EQ(GwFeat_RewriteFrame(&f, GW_PORT_CAN2, &s, &st, GW_PORT_CAN1), 1);
-  CHECK(!memcmp(f.data, mux0, 8));
-  f = mkframe(GW_PORT_C3, GW_FEAT_ID_DAS_CTRL, 8, 0, 0);
-  memcpy(f.data, mux0, 8);
-  CHECK_EQ(GwFeat_RewriteFrame(&f, GW_PORT_C3, &s, &st, GW_PORT_CAN1), 1);
-  CHECK(!memcmp(f.data, mux0, 8));
+  /* A physical car-port output is never modified. */
+  f.port = GW_PORT_CAN2;
+  memcpy(f.data, mux2, 8);
+  GwFeat_RewriteFrame(&f, &s, &st);
+  CHECK(!memcmp(f.data, mux2, 8));
 
   /* only classic data frames are rewritten */
-  f = mkframe(GW_PORT_CAN1, GW_FEAT_ID_DAS_CTRL, 8, GW_FRAME_FLAG_EXT, 0);
+  f = mkframe(GW_PORT_C3, GW_FEAT_ID_DAS_CTRL, 8, GW_FRAME_FLAG_EXT, 0);
   memcpy(f.data, mux0, 8);
-  CHECK_EQ(GwFeat_RewriteFrame(&f, GW_PORT_CAN1, &s, &st, GW_PORT_CAN1), 1);
+  GwFeat_RewriteFrame(&f, &s, &st);
   CHECK(!memcmp(f.data, mux0, 8));
-  f = mkframe(GW_PORT_CAN1, GW_FEAT_ID_DAS_CTRL, 7, 0, 0);
+  f = mkframe(GW_PORT_C3, GW_FEAT_ID_DAS_CTRL, 7, 0, 0);
   memcpy(f.data, mux0, 8);
-  CHECK_EQ(GwFeat_RewriteFrame(&f, GW_PORT_CAN1, &s, &st, GW_PORT_CAN1), 1);
+  GwFeat_RewriteFrame(&f, &s, &st);
   CHECK_EQ(f.data[5], mux0[5]);
 
   /* TLSSC overlay: 0x3FD mux0 data[4] bits 6/7, gated on AP and released only when owned */
@@ -1800,43 +1796,50 @@ static void test_feature_rewrite(void)
   das.data[0] = 5;
   GwFeat_ObserveState(&st, &das, 1200);
 
-  f = mkframe(GW_PORT_CAN1, GW_FEAT_ID_DAS_CTRL, 8, 0, 0);
+  f = mkframe(GW_PORT_C3, GW_FEAT_ID_DAS_CTRL, 8, 0, 0);
   memcpy(f.data, mux0, 8);
   s.enabled_mask = GW_FEAT_BIT_TLSSC;
-  CHECK_EQ(GwFeat_RewriteFrame(&f, GW_PORT_CAN1, &s, &st, GW_PORT_CAN1), 1);
+  GwFeat_RewriteFrame(&f, &s, &st);
   CHECK_EQ(f.data[4], (uint8_t)(mux0[4] | 0xC0));
-  CHECK_EQ(st.tlssc_owned, 1);
+
   /* already asserted: idempotent */
-  CHECK_EQ(GwFeat_RewriteFrame(&f, GW_PORT_CAN1, &s, &st, GW_PORT_CAN1), 1);
+  GwFeat_RewriteFrame(&f, &s, &st);
   CHECK_EQ(f.data[4], (uint8_t)(mux0[4] | 0xC0));
-  /* policy off: this gateway releases what it asserted */
+  /* Each incoming stock frame is independent, even after an earlier overlay. */
   s.enabled_mask = 0;
-  CHECK_EQ(GwFeat_RewriteFrame(&f, GW_PORT_CAN1, &s, &st, GW_PORT_CAN1), 1);
-  CHECK_EQ(f.data[4], mux0[4]);
-  CHECK_EQ(st.tlssc_owned, 0);
+  f.data[4] = 0x40;
+  GwFeat_RewriteFrame(&f, &s, &st);
+  CHECK_EQ(f.data[4], 0x40);
 
   /* a stock assertion is never stomped when this gateway never owned it */
-  f = mkframe(GW_PORT_CAN1, GW_FEAT_ID_DAS_CTRL, 8, 0, 0);
+  f = mkframe(GW_PORT_C3, GW_FEAT_ID_DAS_CTRL, 8, 0, 0);
   memcpy(f.data, mux0, 8);
   f.data[4] = (uint8_t)(mux0[4] | 0xC0);
-  CHECK_EQ(GwFeat_RewriteFrame(&f, GW_PORT_CAN1, &s, &st, GW_PORT_CAN1), 1);
+  GwFeat_RewriteFrame(&f, &s, &st);
   CHECK_EQ(f.data[4], (uint8_t)(mux0[4] | 0xC0));
 
   /* NOA pause veto: TLSSC requested, NOA active, pause bit set -> no assertion */
-  f = mkframe(GW_PORT_CAN1, GW_FEAT_ID_DAS_CTRL, 8, 0, 0);
+  f = mkframe(GW_PORT_C3, GW_FEAT_ID_DAS_CTRL, 8, 0, 0);
   memcpy(f.data, mux0, 8);
   s.enabled_mask = (uint8_t)(GW_FEAT_BIT_TLSSC | GW_FEAT_BIT_NOA);
-  CHECK_EQ(GwFeat_RewriteFrame(&f, GW_PORT_CAN1, &s, &st, GW_PORT_CAN1), 1);
+  GwFeat_RewriteFrame(&f, &s, &st);
   CHECK_EQ(f.data[4], mux0[4]);
   /* same switches with NOA inactive -> asserted */
   das.data[0] = 3; /* ACTIVE: AP without NOA */
   GwFeat_ObserveState(&st, &das, 1300);
   CHECK_EQ(st.ap_active, 1);
   CHECK_EQ(st.noa_active, 0);
-  f = mkframe(GW_PORT_CAN1, GW_FEAT_ID_DAS_CTRL, 8, 0, 0);
+  f = mkframe(GW_PORT_C3, GW_FEAT_ID_DAS_CTRL, 8, 0, 0);
   memcpy(f.data, mux0, 8);
-  CHECK_EQ(GwFeat_RewriteFrame(&f, GW_PORT_CAN1, &s, &st, GW_PORT_CAN1), 1);
+  GwFeat_RewriteFrame(&f, &s, &st);
   CHECK_EQ(f.data[4], (uint8_t)(mux0[4] | 0xC0));
+
+  GwFeat_ExpireState(&st, 1300 + GW_FEAT_DAS_FRESH_MS + 1);
+  CHECK_EQ(st.ap_active, 0);
+  CHECK_EQ(st.noa_active, 0);
+  f.data[4] = 0;
+  GwFeat_RewriteFrame(&f, &s, &st);
+  CHECK_EQ(f.data[4], 0);
 
   /* highway pause: 0x238 needs gpsRoadMatch + two consecutive controlledAccess frames */
   gw_feature_state_t hw;
@@ -1857,30 +1860,30 @@ static void test_feature_rewrite(void)
   CHECK_EQ(hw.highway_confirmed, 1);
   s.enabled_mask = (uint8_t)(GW_FEAT_BIT_TLSSC | GW_FEAT_BIT_HIGHWAY);
   hw.ap_active = 1;
-  f = mkframe(GW_PORT_CAN1, GW_FEAT_ID_DAS_CTRL, 8, 0, 0);
+  f = mkframe(GW_PORT_C3, GW_FEAT_ID_DAS_CTRL, 8, 0, 0);
   memcpy(f.data, mux0, 8);
-  CHECK_EQ(GwFeat_RewriteFrame(&f, GW_PORT_CAN1, &s, &hw, GW_PORT_CAN1), 1);
+  GwFeat_RewriteFrame(&f, &s, &hw);
   CHECK_EQ(f.data[4], mux0[4]);
   /* stale road context fails open: the overlay is asserted again */
   GwFeat_ExpireState(&hw, 2400 + GW_FEAT_ROAD_FRESH_MS + 1);
   CHECK_EQ(hw.highway_confirmed, 0);
-  CHECK_EQ(GwFeat_RewriteFrame(&f, GW_PORT_CAN1, &s, &hw, GW_PORT_CAN1), 1);
+  GwFeat_RewriteFrame(&f, &s, &hw);
   CHECK_EQ(f.data[4], (uint8_t)(mux0[4] | 0xC0));
 
   /* TLSSC Restore: byte0 high two bits kept, low six bits forced to 0x1B, other bytes verbatim */
   const uint8_t cfg331[6] = {0x24, 0x00, 0x00, 0x00, 0x00, 0x00};
-  f = mkframe(GW_PORT_CAN1, GW_FEAT_ID_DAS_CONFIG, 6, 0, 0);
+  f = mkframe(GW_PORT_C3, GW_FEAT_ID_DAS_CONFIG, 6, 0, 0);
   memcpy(f.data, cfg331, 6);
   s.enabled_mask = 0;
-  CHECK_EQ(GwFeat_RewriteFrame(&f, GW_PORT_CAN1, &s, &st, GW_PORT_CAN1), 1);
+  GwFeat_RewriteFrame(&f, &s, &st);
   CHECK_EQ(f.data[0], 0x24);
   s.enabled_mask = GW_FEAT_BIT_RESTORE;
-  CHECK_EQ(GwFeat_RewriteFrame(&f, GW_PORT_CAN1, &s, &st, GW_PORT_CAN1), 1);
+  GwFeat_RewriteFrame(&f, &s, &st);
   CHECK_EQ(f.data[0], 0x1B);
-  f = mkframe(GW_PORT_CAN1, GW_FEAT_ID_DAS_CONFIG, 6, 0, 0);
+  f = mkframe(GW_PORT_C3, GW_FEAT_ID_DAS_CONFIG, 6, 0, 0);
   memcpy(f.data, cfg331, 6);
   f.data[0] = 0xE4; /* high bits 0xC0 preserved */
-  CHECK_EQ(GwFeat_RewriteFrame(&f, GW_PORT_CAN1, &s, &st, GW_PORT_CAN1), 1);
+  GwFeat_RewriteFrame(&f, &s, &st);
   CHECK_EQ(f.data[0], 0xDB);
   CHECK(!memcmp(f.data + 1, cfg331 + 1, 5));
 
@@ -1903,6 +1906,9 @@ static void test_feature_rewrite(void)
   GwFeat_StateInit(&st);
   s.enabled_mask = GW_FEAT_BIT_HEAT;
   CHECK_EQ(GwFeat_PreheatDue(1000, 0, 0, &s, &st), 0);
+  CHECK_EQ(GwFeat_PreheatDue(15000, 0, 0, &s, &st), 0);
+  st.pack_temp_valid = 1;
+  st.pack_temp_ms = 15000;
   CHECK_EQ(GwFeat_PreheatDue(15000, 0, 0, &s, &st), 1);
   CHECK_EQ(GwFeat_PreheatDue(15100, 0, 15050, &s, &st), 0);
   CHECK_EQ(GwFeat_PreheatDue(15150, 0, 15050, &s, &st), 1);
@@ -1917,7 +1923,7 @@ static void test_feature_rewrite(void)
   CHECK_EQ(GwFeat_PreheatDue(20300, 0, 0, &s, &st), 0);
   GwFeat_ExpireState(&st, 20200 + GW_FEAT_PACK_TEMP_FRESH_MS + 1);
   CHECK_EQ(st.pack_temp_valid, 0);
-  CHECK_EQ(GwFeat_PreheatDue(20200 + GW_FEAT_PACK_TEMP_FRESH_MS + 2, 0, 0, &s, &st), 1);
+  CHECK_EQ(GwFeat_PreheatDue(20200 + GW_FEAT_PACK_TEMP_FRESH_MS + 2, 0, 0, &s, &st), 0);
   s.enabled_mask = 0;
   CHECK_EQ(GwFeat_PreheatDue(30000, 0, 0, &s, &st), 0);
 
@@ -1931,6 +1937,8 @@ static void test_feature_rewrite(void)
   GwFeat_ObserveState(&st, &trip, 20000);
   CHECK_EQ(st.trip_id_known, 1);
   CHECK_EQ(st.trip_hw4, 0);
+  pt.data[4] = 122;
+  GwFeat_ObserveState(&st, &pt, 20000);
   CHECK_EQ(GwFeat_PreheatDue(20000, 0, 0, &s, &st), 1);
 }
 

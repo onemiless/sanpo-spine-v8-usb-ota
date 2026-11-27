@@ -3,9 +3,7 @@
  *
  * The reference behaviour is T2CAN v3.30.2 (onemiless/t2can-universal-unlock, pinned in
  * T2CAN_INTEGRATION_CN.md). Only classic 11-bit data frames are touched. Nothing in this
- * module transmits: the caller decides whether the rewritten frame is queued, and every
- * frame it produces still passes the Phase 3 reverse-TX gates (GwTxGate_Allowed on MCU1,
- * GwRouter_VerifyCarTx on MCU2), because a rewrite never changes port / ID / DLC / flags.
+ * module transmits. Feature output belongs on the isolated CAN4 bench receiver.
  *
  * Counter and checksum: the reference rewrites and injects no frame that carries a rolling
  * counter or a checksum (preheat_pure.h: "the frame has no counter and no checksum"; the
@@ -47,6 +45,7 @@
 #define GW_FEAT_PREHEAT_PERIOD_MS      100U
 #define GW_FEAT_PREHEAT_BOOT_DELAY_MS  15000U
 #define GW_FEAT_PACK_TEMP_FRESH_MS     5000U
+#define GW_FEAT_DAS_FRESH_MS           1000U
 #define GW_FEAT_ROAD_FRESH_MS          2000U
 
 /* 0x3FD mux0 carries the TLSSC request on data[4] bits 6/7 (payload bits 38/39). */
@@ -61,6 +60,7 @@
 typedef struct
 {
   /* 0x399 DAS_status, byte0 low nibble. 0xFF until the first frame is seen. */
+  uint32_t das_ms;
   uint8_t das_state;
   uint8_t ap_active; /* raw state 3..6 */
   uint8_t noa_active; /* raw state 5 */
@@ -80,9 +80,6 @@ typedef struct
    * HW4 Model Y template and the pinned capture shows 0x347/8 on the Vehicle bus. */
   uint8_t trip_id_known;
   uint8_t trip_hw4;
-  /* 1 while this gateway is the one that asserted the TLSSC bits, so it is the one that
-   * releases them (a stock frame that already carries them is never stomped). */
-  uint8_t tlssc_owned;
 } gw_feature_state_t;
 
 void GwFeat_StateInit(gw_feature_state_t *st);
@@ -94,12 +91,8 @@ void GwFeat_ObserveState(gw_feature_state_t *st, const gw_can_frame_t *f, uint32
 /* Drop state that aged out (reference: 2 s road context, 5 s pack temperature). */
 void GwFeat_ExpireState(gw_feature_state_t *st, uint32_t now_ms);
 
-/* Rewrite one frame that is about to be queued to destination_port. Returns 1 to queue the
- * (possibly modified) frame, 0 to drop it. Only the data bytes are ever written; port, ID,
- * DLC, flags and ts_us are left untouched so the downstream TX gates stay authoritative.
- * chassis_port is the physical port mapped to LOGICAL_BUS_1 (0 when the line is unidentified). */
-int GwFeat_RewriteFrame(gw_can_frame_t *f, uint8_t destination_port, const gw_feature_settings_t *s,
-                        gw_feature_state_t *st, uint8_t chassis_port);
+/* Apply bench settings to the routed CAN4 copy of a Chassis frame. */
+void GwFeat_RewriteFrame(gw_can_frame_t *f, const gw_feature_settings_t *s, const gw_feature_state_t *st);
 
 /* 1 when the periodic preheat request is due. */
 int GwFeat_PreheatDue(uint32_t now_ms, uint32_t boot_ms, uint32_t last_tx_ms, const gw_feature_settings_t *s,

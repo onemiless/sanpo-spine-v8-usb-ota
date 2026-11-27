@@ -1,23 +1,10 @@
 {
  "_comment": [
-  "2024 HW4 Model Y OPT-IN BENCH TEMPLATE (rev 5). The shipped rev 4 file stays the default.",
-  "Adds exactly five Phase 3 reverse (C3 -> car) rules so the seven local feature switches in",
-  "gw_feature_settings_t.enabled_mask have an authorised car-side exit; without them the",
-  "rewrite hook never sees 0x3FD / 0x331 / 0x339 / 0x347 / 0x082 and cannot transmit.",
-  "Rule 42-46 are reverse-only: they have no forward pair, so nothing else about the 41",
-  "forward routes changes. Car side TX therefore opens CAN1 (Chassis) and CAN2 (Vehicle),",
-  "i.e. GwRouter_CarTxNeededMask becomes 0x06 instead of rev 4's 0x04, and MCU2 must hold the",
-  "same image (mirror hash) before BIDIR_ACTIVE starts.",
-  "0x3FD/8 -> LOGICAL_BUS_1 (Chassis): FSD visualisation + TLSSC overlay, matching the",
-  "reference, which rewrites the Chassis copy of 0x3FD mux 0/2.",
-  "0x331/6 -> LOGICAL_BUS_1 (Chassis): TLSSC Restore byte-0 patch. DLC 6 is what the pinned",
-  "HW4 capture carries; MatchReverse requires an exact DLC match.",
-  "0x339/8, 0x347/8, 0x082/8 -> LOGICAL_BUS_2 (Vehicle/Body): Service Mode and the periodic",
-  "battery-preheat request. These are gateway-originated frames; the reverse rule is the",
-  "authorisation MCU2 re-verifies, not a C3 stimulus requirement."
+  "Isolated bench only. CAN1..3 are listen-only. Connect CAN4 to the bench receiver, with C3 disconnected.",
+  "The Chassis source frames are forwarded once to CAN4. Local feature settings modify only these output copies."
  ],
  "revision": 5,
- "reverse_tx_enabled": true,
+ "reverse_tx_enabled": false,
  "expected_port_map": [
   "CAN1",
   "CAN2",
@@ -480,68 +467,19 @@
    "_note": "APP_alertLog: event-driven lane-change / blindspot alerts m329, m271, m272 (Chassis exclusive)"
   },
   {
-   "dir": "reverse",
-   "src": "C3",
-   "dst": "LOGICAL_BUS_2",
-   "can_id": "0x679",
-   "dlc": 7,
-   "_note": "dev-sp-npu Bus 1 TX: blindspot ambient lighting (same-bus pair with forward 0x679)"
-  },
-  {
-   "dir": "reverse",
-   "src": "C3",
-   "dst": "LOGICAL_BUS_2",
-   "can_id": "0x249",
-   "dlc": 4,
-   "_note": "dev-sp-npu Bus 1 TX: SCCM_leftStalk (same-bus pair with forward 0x249)"
-  },
-  {
-   "dir": "reverse",
-   "src": "C3",
-   "dst": "LOGICAL_BUS_2",
-   "can_id": "0x3C2",
-   "dlc": 8,
-   "_note": "dev-sp-npu Bus 1 TX: VCLEFT switch status (same-bus pair with forward 0x3C2)"
-  },
-  {
-   "dir": "reverse",
-   "src": "C3",
-   "dst": "LOGICAL_BUS_1",
+   "dir": "forward",
+   "src": "LOGICAL_BUS_1",
+   "dst": "C3",
    "can_id": "0x3FD",
-   "dlc": 8,
-   "_note": "FSD visualisation (mux0 bit46, mux2 bits60..62) and TLSSC overlay (mux0 bits38/39), Chassis only"
+   "dlc": 8
   },
   {
-   "dir": "reverse",
-   "src": "C3",
-   "dst": "LOGICAL_BUS_1",
+   "dir": "forward",
+   "src": "LOGICAL_BUS_1",
+   "dst": "C3",
    "can_id": "0x331",
-   "dlc": 6,
-   "_note": "TLSSC Restore: byte0 high two bits kept, low six bits forced to 0x1B"
-  },
-  {
-   "dir": "reverse",
-   "src": "C3",
-   "dst": "LOGICAL_BUS_2",
-   "can_id": "0x339",
-   "dlc": 8,
-   "_note": "Service Mode request: all-zero payload except data[5] = 0x80 enter / 0x00 exit"
-  },
-  {
-   "dir": "reverse",
-   "src": "C3",
-   "dst": "LOGICAL_BUS_2",
-   "can_id": "0x347",
-   "dlc": 8,
-   "_note": "HW4 battery preheat request, fixed payload AF 24 9D 1D FF 03 F2 07 every 100 ms"
-  },
-  {
-   "dir": "reverse",
-   "src": "C3",
-   "dst": "LOGICAL_BUS_2",
-   "can_id": "0x082",
-   "dlc": 8,
-   "_note": "Standard 3/Y battery preheat request, fixed payload AB 50 C8 13 FF 03 8E 14"
+   "dlc": 6
   }
- ]
+ ],
+ "bench_can4": true
 }

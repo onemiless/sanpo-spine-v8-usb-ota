@@ -2,7 +2,7 @@
  *
  *   0   magic u32 'GWC4'      4 version u16 = 4   6 rule_count u8   7 fp_count u8
  *   8   revision u32          12 flags u16        14 reserved u16 (0)
- *       flags bit 0 = ENABLE_REVERSE_TX (Phase 3 reverse TX opt-in), every other bit must be 0
+ *       flags bit 0 = ENABLE_REVERSE_TX (Phase 3 reverse TX opt-in), bit 1 = isolated CAN4 bench (mutually exclusive)
  *   16  expected_port_map[3] u8 (logical bus 1..3 -> CAN1..CAN3, 0 = unset) + pad u8
  *   20  rules[96] x 8 : dir u8, src u8, dst u8, dlc u8, can_id u16, remap_id u16
  *       forward: src LOGICAL_BUS_n -> dst CAN4 (C3); car can_id is sent on C3 as remap_id (0 = can_id)
@@ -26,6 +26,7 @@
 #define GW_RULE_REVERSE 2U /* CAN4 (C3) -> logical car bus (transmitted only in Phase 3 BIDIR_ACTIVE) */
 
 #define GW_CFG_FLAG_ENABLE_REVERSE_TX 0x0001U
+#define GW_CFG_FLAG_BENCH_CAN4 0x0002U
 
 typedef struct
 {

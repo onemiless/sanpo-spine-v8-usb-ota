@@ -357,7 +357,7 @@ tr.conflict td { background: rgba(255, 92, 92, .08); }
     <p id="benchStatus" role="status">未连接网关</p>
     <fieldset id="benchControls" disabled>
       <legend>Flash 配置</legend>
-      <p class="muted">每次更改后自动保存。七项开关由 MCU1 改写钩子生效：台架需刷入 rev5 模板（41 正向 + 8 反向授权），默认 rev4 模板下这些报文不经过转发路由，开关保持无动作。</p>
+      <p class="muted">每次更改后自动保存。离线台架使用 bench_can4 版 rev5。CAN1–3 只监听；CAN4 单独接台架接收器，输出改写结果，无需 C3。</p>
       <table><thead><tr><th>功能</th><th>已保存</th></tr></thead><tbody>
         <tr><th scope="row">电池预热</th><td><input type="checkbox" id="hilReq0" aria-label="电池预热 请求"></td></tr>
         <tr><th scope="row">FSD 可视化</th><td><input type="checkbox" id="hilReq1" aria-label="FSD 可视化 请求"></td></tr>
@@ -423,7 +423,7 @@ var GW = (function () {
   const CAR_PORTS = [1, 2, 3], C3_PORT = 4, LOGICAL_BUSES = [0x11, 0x12, 0x13];
   const CFG_MAGIC = 0x34435747, CFG_VERSION = 4, CFG_IMAGE_SIZE = 984, MAX_RULES = 96, MAX_FPS = 48;
   const OFF_MAP = 16, OFF_RULES = 20, OFF_FPS = 20 + 96 * 8, OFF_CRC = 20 + 96 * 8 + 48 * 4;
-  const CFG_FLAG_ENABLE_REVERSE_TX = 0x0001, STATUS_SIZE = 88, CFG_CHUNK = 256, RECORD_SIZE = 18;
+  const CFG_FLAG_ENABLE_REVERSE_TX = 0x0001, CFG_FLAG_BENCH_CAN4 = 2, STATUS_SIZE = 88, CFG_CHUNK = 256, RECORD_SIZE = 18;
   const FAULT_RECORD_SIZE = 184, FAULT_MAGIC = 0x31465747, TELEM_MAX = 24;
   const own = (o, k) => Object.prototype.hasOwnProperty.call(o, k);
 
@@ -569,13 +569,17 @@ var GW = (function () {
     }
     const revTx = own(doc, 'reverse_tx_enabled') ? doc.reverse_tx_enabled : false;
     if (typeof revTx !== 'boolean') throw new Error('reverse_tx_enabled must be true or false');
-    return { revision: int(doc.revision ?? 0), flags: revTx ? CFG_FLAG_ENABLE_REVERSE_TX : 0, rules, fingerprints: fps,
+    const bench = own(doc, 'bench_can4') ? doc.bench_can4 : false;
+    if (typeof bench !== 'boolean') throw new Error('bench_can4 must be true or false');
+    return { revision: int(doc.revision ?? 0), flags: Number(revTx) | (bench ? CFG_FLAG_BENCH_CAN4 : 0), rules, fingerprints: fps,
       expected_port_map: portMap, _extra: extras(doc) };
   }
   const busName = p => p === C3_PORT ? 'C3' : (BUS_NAMES[p] || p);
   function configToJson(cfg) {
     const doc = Object.assign({}, cfg._extra || {});
     doc.revision = cfg.revision;
+    if (cfg.flags & CFG_FLAG_BENCH_CAN4) doc.bench_can4 = true;
+    else delete doc.bench_can4;
     doc.reverse_tx_enabled = !!((cfg.flags || 0) & CFG_FLAG_ENABLE_REVERSE_TX);
     doc.expected_port_map = cfg.expected_port_map.map(p => p ? (BUS_NAMES[p] || p) : 'NONE');
     doc.fingerprints = cfg.fingerprints.map(f => ({ logical_bus: BUS_NAMES[f.logical_bus] || f.logical_bus, can_id: hexId(f.can_id), dlc: f.dlc }));
@@ -619,7 +623,7 @@ var GW = (function () {
   function validateConfig(cfg) {
     const rules = cfg.rules, fps = cfg.fingerprints, inr = (v, lo, hi) => lo <= v && v <= hi;
     if (rules.length > MAX_RULES || fps.length > MAX_FPS) return verdict('COUNT');
-    if ((cfg.flags || 0) & ~CFG_FLAG_ENABLE_REVERSE_TX) return verdict('RESERVED');
+    if (![0, CFG_FLAG_ENABLE_REVERSE_TX, CFG_FLAG_BENCH_CAN4].includes(cfg.flags || 0)) return verdict('RESERVED');
     for (let i = 0; i < rules.length; i++) {
       const r = rules[i], R = c => verdict(c, 'rule', i);
       if (r.dir === 1) {
@@ -692,7 +696,7 @@ var GW = (function () {
       fps.push({ logical_bus: img[o], dlc: img[o + 1], can_id: rd16(img, o + 2) });
     }
     const flags = rd16(img, 12);
-    return { revision: rd32(img, 8), flags, reverse_tx_enabled: !!(flags & CFG_FLAG_ENABLE_REVERSE_TX), rules, fingerprints: fps,
+    return { revision: rd32(img, 8), flags, bench_can4: !!(flags & CFG_FLAG_BENCH_CAN4), reverse_tx_enabled: !!(flags & CFG_FLAG_ENABLE_REVERSE_TX), rules, fingerprints: fps,
       expected_port_map: Array.from(img.subarray(OFF_MAP, OFF_MAP + 3)), hash: rd32(img, OFF_CRC) };
   }
   // Clean 11-bit C3-side ID that no rule uses yet: 0x600 | (carId & 0xFF), else 0x600..0x6FF, 0x700..0x7DF.
