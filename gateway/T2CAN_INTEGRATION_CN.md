@@ -152,7 +152,7 @@ Studio 的「软件仿真台架」面板分别显示 Web 请求、MCU1 计算的
 
 每次实际变更将当前路由镜像和设置写到非活动配置槽，并做读回校验。相同设置跳过擦写。新增的八字节扩展位于原记录之后，旧记录加载为全关、目标温度 40 °C。扩展先写并验证，原记录随后提交。路由镜像仍为 984 字节。旧固件可以读原路由；降级后通过旧固件重写路由配置，将不保留新增设置。
 
-观察入口位于 `gateway/firmware/mcu1_gateway/gateway_hook.c`。正向在路由匹配后、CAN4 入队前调用。反向在匹配和限速通过后、本地 CAN3 或远端 SPI 发送队列入队前调用。目标口为最终物理端口，远端目标仍使用 CAN1 或 CAN2 编号。每次调用表示一次准备入队的尝试；队列满、后续超时或硬件发送失败仍可能发生。帧及设置按值传入，默认观察函数为空。七个设置仅提供给观察入口，当前固件沿用既有转发规则。
+观察入口位于 `gateway/firmware/mcu1_gateway/gateway_hook.c`。正向在路由匹配后、CAN4 入队前调用。反向在匹配和限速通过后、本地 CAN3 或远端 SPI 发送队列入队前调用。目标口为最终物理端口，远端目标仍使用 CAN1 或 CAN2 编号。每次调用表示一次准备入队的尝试；队列满、后续超时或硬件发送失败仍可能发生。帧按指针传入（可原地改写 `data[0..7]`），钩子返回放行或丢弃；另提供额外帧发送接口。七项开关的改写实现见下节。
 
 macOS 本机编译与校验：
 
@@ -163,3 +163,47 @@ python3 gateway/tools/build_gw.py && python3 gateway/tools/verify_gw_elf.py
 ```
 
 原始产物在 `gateway/build/mcu1_gateway/mcu1_gateway.bin` 和 `gateway/build/mcu2_collector/mcu2_collector.bin`。
+
+## 七项开关的车侧改写接入
+
+上节的空观察函数已替换为可改写的钩子，并按 T2CAN v3.30.2（`onemiless/t2can-universal-unlock` 固定提交）移植七项开关的车侧报文改写。参考目录仍为 `/Users/mile/kimi/esp32`。
+
+### 接口
+
+`gateway_hook.c` 的入口改为指针并返回裁决：`int GwGateway_Observe(gw_can_frame_t *frame, uint8_t destination_port, const gw_gateway_ctx_t *ctx)`，返回 `GW_HOOK_PASS` 或 `GW_HOOK_DROP`；`GwGateway_Tick(ctx)` 负责输入老化、周期预热发送和 Service Mode 边沿。`gw_gateway_ctx_t` 携带设置、`port_of_bus`、`now_ms` 和 `gw_gateway_tx_t` 额外帧接口。`main.c` 的正向与反向调用点都把 `&out` 传进去，反向路径同时补上 `now_ms` 参数。
+
+钩子只写 `data[0..7]`。`port`、`id`、`dlc`、`flags`、`ts_us` 一律不动：反向侧 MCU2 的 `GwRouter_VerifyCarTx` 依据镜像 Config v4 复核端口/ID/DLC/时标/模式，正向侧 CAN4 队列固定走 CAN4，改这些字段只会被拒绝或让路由统计失真。
+
+`main.c` 提供的 `hook_emit` 只把帧压入 `s_rev_spi_ring` 或 `s_can3_tx_ring`，入队前仍要过 `GwTxGate_Allowed`。因此额外帧与 C3 反向帧走同一条授权链，没有旁路。额外帧不计入 `s_router.rev_forwarded`（该计数含义是「C3 帧被接受」，注入帧不是 C3 帧）。
+
+### 开关到报文的映射
+
+| 位 | 开关 | 报文与字节 | 触发方式 |
+| --- | --- | --- | --- |
+| 0 | 电池预热 | 周期 100 ms 发送固定载荷：HW4 `0x347` 为 `AF 24 9D 1D FF 03 F2 07`，标准 3/Y `0x082` 为 `AB 50 C8 13 FF 03 8E 14` | 钩子注入，`enabled_mask` 位 0 + 15 s 启动延时；包温达 `target_c` 自动停 |
+| 1 | FSD 可视化 | `0x3FD` mux0 `data[5]` 位 6 置 1；mux2 `data[7]` 位 4..6 置 1（Normal） | 原地改写，仅 Chassis 目标口 |
+| 2 | Service Mode | `0x339/8`，`data[5]` = `0x80` 进入 / `0x00` 退出，其余字节 0 | 钩子注入，位 2 边沿触发一次 |
+| 3 | TLSSC Enabled | `0x3FD` mux0 `data[4]` 位 6/7（载荷位 38/39）置 1 | 原地改写，需 AP 激活 |
+| 4 | 高速暂停 | 同上，`0x238` 的道路上下文（位 28 gpsRoadMatch、位 37 controlledAccess，两帧滞后确认）成立时释放位 38/39 | 原地改写，2 s 无帧即失效打开 |
+| 5 | NOA 期间暂停 | 同上，`0x399` 状态 5（NOA）时释放位 38/39 | 原地改写 |
+| 6 | TLSSC Restore | DAS 配置帧 `data[0]` 保留高 2 位、低 6 位强制 `0x1B`，其余字节原样 | 原地改写 |
+
+TLSSC 位只释放本机置起的位：被车自己置起而本机未改写的帧不会被清。代码里对该 ID 不写字面量，沿用 `gw_t2can.h` 已白名单的 `GW_T2CAN_DAS_CONFIG_ID`，`verify_gw_elf.py` 未改动。
+
+### Counter 与 Checksum
+
+七项功能涉及的报文都不带滚动计数或校验和，因此不需要重算：参考实现直接复制帧后只改固定位，预热/Service 使用常量载荷；`preheat_pure.h` 亦明示该帧无计数器与校验和。本机抓包 `SANPO_VEHICLE_CAPTURES/20261126-185329-hw4-modely` 佐证：`0x3FD` 三个 mux 各 30 帧逐字节相同，`0x331/6` 15 帧逐字节相同。所以改写保证未点名字节原样保留，不引入任何重算。带计数/校验的 `0x238`、`0x332` 等只做输入解码，不写。
+
+### 台架配置模板
+
+默认模板 `host/hw4_modely_2024_config.json` 与它的 41 正向 / 3 反向断言完全不动。七项功能的车侧出口需要授权规则，放在可选模板 `host/hw4_modely_2024_config_rev5_bench.json`（revision 5）：在原 41 条正向之后追加 5 条反向规则——Chassis 的 `0x3FD/8`、`0x331/6`，Vehicle 的 `0x339/8`、`0x347/8`、`0x082/8`。合计 49 条规则（41 正向 + 8 反向），24 指纹，镜像 CRC `0x08998D2A`。校验与编码通过 `gw_proto.validate_config` / `encode_config`。
+
+刷 rev5 后 `GwRouter_CarTxNeededMask` 由 `0x04` 变为 `0x06`（CAN1 Chassis 与 CAN2 Vehicle 都会离开监听进入正常模式），MCU2 必须同步同一镜像才开始 `BIDIR_ACTIVE` 反向发送。这是比 rev4 更大的车侧发送面，只应在离线台架使用。
+
+### 已知偏差与限制
+
+- 预热帧默认按 HW4 `0x347` 发送（模板与抓包均为 HW4 Model Y）；若钩子看到车辆自己的 `0x082`，按参考规则切到 `0x082`。
+- 高速暂停依赖 `0x238` 的 `gpsRoadMatch`。本机无 GPS 输入，该位来自车辆帧本身；若车辆不置该位，高速暂停不会生效，与参考一致。
+- 7 项功能都没有 AP/挡位/车速联锁（除 TLSSC 需 AP 外），与参考一致。
+- 本机只做了交叉编译、ELF 校验和主机侧单测；未刷机、未接车、未做 CAN 台架，实际报文接受度与总线时序仍需硬件验证。
+- `verify_gw_elf.py` 统计：MCU1 flash 40,372 B / RAM 67,080 B，MCU2 flash 32,156 B / RAM 51,200 B；native 11,274 断言、Gateway 主机测试 41 项通过。

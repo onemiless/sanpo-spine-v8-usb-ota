@@ -1,0 +1,547 @@
+{
+ "_comment": [
+  "2024 HW4 Model Y OPT-IN BENCH TEMPLATE (rev 5). The shipped rev 4 file stays the default.",
+  "Adds exactly five Phase 3 reverse (C3 -> car) rules so the seven local feature switches in",
+  "gw_feature_settings_t.enabled_mask have an authorised car-side exit; without them the",
+  "rewrite hook never sees 0x3FD / 0x331 / 0x339 / 0x347 / 0x082 and cannot transmit.",
+  "Rule 42-46 are reverse-only: they have no forward pair, so nothing else about the 41",
+  "forward routes changes. Car side TX therefore opens CAN1 (Chassis) and CAN2 (Vehicle),",
+  "i.e. GwRouter_CarTxNeededMask becomes 0x06 instead of rev 4's 0x04, and MCU2 must hold the",
+  "same image (mirror hash) before BIDIR_ACTIVE starts.",
+  "0x3FD/8 -> LOGICAL_BUS_1 (Chassis): FSD visualisation + TLSSC overlay, matching the",
+  "reference, which rewrites the Chassis copy of 0x3FD mux 0/2.",
+  "0x331/6 -> LOGICAL_BUS_1 (Chassis): TLSSC Restore byte-0 patch. DLC 6 is what the pinned",
+  "HW4 capture carries; MatchReverse requires an exact DLC match.",
+  "0x339/8, 0x347/8, 0x082/8 -> LOGICAL_BUS_2 (Vehicle/Body): Service Mode and the periodic",
+  "battery-preheat request. These are gateway-originated frames; the reverse rule is the",
+  "authorisation MCU2 re-verifies, not a C3 stimulus requirement."
+ ],
+ "revision": 5,
+ "reverse_tx_enabled": true,
+ "expected_port_map": [
+  "CAN1",
+  "CAN2",
+  "CAN3"
+ ],
+ "fingerprints": [
+  {
+   "logical_bus": "LOGICAL_BUS_1",
+   "can_id": "0x3FE",
+   "dlc": 8
+  },
+  {
+   "logical_bus": "LOGICAL_BUS_1",
+   "can_id": "0x28E",
+   "dlc": 8
+  },
+  {
+   "logical_bus": "LOGICAL_BUS_1",
+   "can_id": "0x28F",
+   "dlc": 8
+  },
+  {
+   "logical_bus": "LOGICAL_BUS_1",
+   "can_id": "0x239",
+   "dlc": 8
+  },
+  {
+   "logical_bus": "LOGICAL_BUS_1",
+   "can_id": "0x247",
+   "dlc": 8
+  },
+  {
+   "logical_bus": "LOGICAL_BUS_1",
+   "can_id": "0x258",
+   "dlc": 8
+  },
+  {
+   "logical_bus": "LOGICAL_BUS_1",
+   "can_id": "0x259",
+   "dlc": 8
+  },
+  {
+   "logical_bus": "LOGICAL_BUS_1",
+   "can_id": "0x2B5",
+   "dlc": 6
+  },
+  {
+   "logical_bus": "LOGICAL_BUS_2",
+   "can_id": "0x132",
+   "dlc": 6
+  },
+  {
+   "logical_bus": "LOGICAL_BUS_2",
+   "can_id": "0x243",
+   "dlc": 8
+  },
+  {
+   "logical_bus": "LOGICAL_BUS_2",
+   "can_id": "0x2C1",
+   "dlc": 8
+  },
+  {
+   "logical_bus": "LOGICAL_BUS_2",
+   "can_id": "0x201",
+   "dlc": 8
+  },
+  {
+   "logical_bus": "LOGICAL_BUS_2",
+   "can_id": "0x142",
+   "dlc": 8
+  },
+  {
+   "logical_bus": "LOGICAL_BUS_2",
+   "can_id": "0x22B",
+   "dlc": 8
+  },
+  {
+   "logical_bus": "LOGICAL_BUS_2",
+   "can_id": "0x3A1",
+   "dlc": 8
+  },
+  {
+   "logical_bus": "LOGICAL_BUS_2",
+   "can_id": "0x229",
+   "dlc": 3
+  },
+  {
+   "logical_bus": "LOGICAL_BUS_3",
+   "can_id": "0x38E",
+   "dlc": 6
+  },
+  {
+   "logical_bus": "LOGICAL_BUS_3",
+   "can_id": "0x299",
+   "dlc": 8
+  },
+  {
+   "logical_bus": "LOGICAL_BUS_3",
+   "can_id": "0x38F",
+   "dlc": 6
+  },
+  {
+   "logical_bus": "LOGICAL_BUS_3",
+   "can_id": "0x11B",
+   "dlc": 1
+  },
+  {
+   "logical_bus": "LOGICAL_BUS_3",
+   "can_id": "0x30A",
+   "dlc": 8
+  },
+  {
+   "logical_bus": "LOGICAL_BUS_3",
+   "can_id": "0x104",
+   "dlc": 7
+  },
+  {
+   "logical_bus": "LOGICAL_BUS_3",
+   "can_id": "0x222",
+   "dlc": 8
+  },
+  {
+   "logical_bus": "LOGICAL_BUS_3",
+   "can_id": "0x248",
+   "dlc": 3
+  }
+ ],
+ "rules": [
+  {
+   "dir": "forward",
+   "src": "LOGICAL_BUS_1",
+   "dst": "C3",
+   "can_id": "0x399",
+   "dlc": 8,
+   "_note": "R1 AP/DAS status; Chassis copy keeps 0x399"
+  },
+  {
+   "dir": "forward",
+   "src": "LOGICAL_BUS_2",
+   "dst": "C3",
+   "can_id": "0x399",
+   "dlc": 3,
+   "remap_id": "0x699",
+   "_note": "Vehicle 0x399/3 collides with Chassis 0x399/8 -> remapped to 0x699"
+  },
+  {
+   "dir": "forward",
+   "src": "LOGICAL_BUS_1",
+   "dst": "C3",
+   "can_id": "0x24A",
+   "dlc": 8,
+   "_note": "R1 DAS status; Chassis copy keeps 0x24A"
+  },
+  {
+   "dir": "forward",
+   "src": "LOGICAL_BUS_2",
+   "dst": "C3",
+   "can_id": "0x24A",
+   "dlc": 1,
+   "remap_id": "0x64A",
+   "_note": "Vehicle 0x24A/1 collides with Chassis 0x24A/8 -> remapped to 0x64A"
+  },
+  {
+   "dir": "forward",
+   "src": "LOGICAL_BUS_1",
+   "dst": "C3",
+   "can_id": "0x2B9",
+   "dlc": 8,
+   "_note": "R1 DAS_control (observed 25 Hz on Chassis & Party; sourced from Chassis)"
+  },
+  {
+   "dir": "forward",
+   "src": "LOGICAL_BUS_2",
+   "dst": "C3",
+   "can_id": "0x229",
+   "dlc": 3,
+   "_note": "R2/R3 SCCM left stalk (observed 10 Hz exclusive on Vehicle)"
+  },
+  {
+   "dir": "forward",
+   "src": "LOGICAL_BUS_2",
+   "dst": "C3",
+   "can_id": "0x3C2",
+   "dlc": 8,
+   "_note": "R2 VCLEFT switch status (observed 20 Hz on Vehicle & Chassis; sourced from Vehicle)"
+  },
+  {
+   "dir": "forward",
+   "src": "LOGICAL_BUS_2",
+   "dst": "C3",
+   "can_id": "0x3F5",
+   "dlc": 8,
+   "_note": "R3 VCFRONT lighting / turn signals (observed 10 Hz; sourced from Vehicle)"
+  },
+  {
+   "dir": "forward",
+   "src": "LOGICAL_BUS_1",
+   "dst": "C3",
+   "can_id": "0x239",
+   "dlc": 8,
+   "_note": "R4 Chassis status (observed 10 Hz exclusive on Chassis)"
+  },
+  {
+   "dir": "forward",
+   "src": "LOGICAL_BUS_1",
+   "dst": "C3",
+   "can_id": "0x247",
+   "dlc": 8,
+   "_note": "R4 Chassis status (observed 10 Hz exclusive on Chassis)"
+  },
+  {
+   "dir": "forward",
+   "src": "LOGICAL_BUS_2",
+   "dst": "C3",
+   "can_id": "0x132",
+   "dlc": 6,
+   "_note": "R4 HV battery 100 Hz (exclusive on Vehicle)"
+  },
+  {
+   "dir": "forward",
+   "src": "LOGICAL_BUS_2",
+   "dst": "C3",
+   "can_id": "0x292",
+   "dlc": 8,
+   "_note": "R4 BMS SOC (observed 10 Hz exclusive on Vehicle)"
+  },
+  {
+   "dir": "forward",
+   "src": "LOGICAL_BUS_1",
+   "dst": "C3",
+   "can_id": "0x3B8",
+   "dlc": 4,
+   "_note": "R4 Chassis state (observed 1 Hz exclusive on Chassis)"
+  },
+  {
+   "dir": "forward",
+   "src": "LOGICAL_BUS_3",
+   "dst": "C3",
+   "can_id": "0x34F",
+   "dlc": 7,
+   "_note": "R4 Party status (observed 5.8 Hz exclusive on Party)"
+  },
+  {
+   "dir": "forward",
+   "src": "LOGICAL_BUS_2",
+   "dst": "C3",
+   "can_id": "0x3DF",
+   "dlc": 8,
+   "_note": "dev-sp-npu Bus 1 RX: UI_status2 (HAS_VEHICLE_BUS detection, touch points, dark mode; 2 Hz)"
+  },
+  {
+   "dir": "forward",
+   "src": "LOGICAL_BUS_2",
+   "dst": "C3",
+   "can_id": "0x249",
+   "dlc": 4,
+   "_note": "dev-sp-npu Bus 1 RX: SCCM_leftStalk neutral template (20 Hz)"
+  },
+  {
+   "dir": "forward",
+   "src": "LOGICAL_BUS_2",
+   "dst": "C3",
+   "can_id": "0x679",
+   "dlc": 7,
+   "_note": "dev-sp-npu Bus 1 RX: blindspot ambient lighting template (2 Hz exclusive on Vehicle)"
+  },
+  {
+   "dir": "forward",
+   "src": "LOGICAL_BUS_2",
+   "dst": "C3",
+   "can_id": "0x238",
+   "dlc": 8,
+   "_note": "dev-sp-npu Bus 1 RX: STW_ACTN_RQ / Vehicle 2 Hz"
+  },
+  {
+   "dir": "forward",
+   "src": "LOGICAL_BUS_2",
+   "dst": "C3",
+   "can_id": "0x332",
+   "dlc": 6,
+   "_note": "dev-sp-npu Bus 1 RX: BMS cell thermistor/voltage extrema mux 0/1 (1 Hz exclusive on Vehicle)"
+  },
+  {
+   "dir": "forward",
+   "src": "LOGICAL_BUS_2",
+   "dst": "C3",
+   "can_id": "0x352",
+   "dlc": 8,
+   "_note": "dev-sp-npu Bus 1 RX: BMS capacity/remaining kWh mux 0 (1.5 Hz exclusive on Vehicle)"
+  },
+  {
+   "dir": "forward",
+   "src": "LOGICAL_BUS_2",
+   "dst": "C3",
+   "can_id": "0x3D2",
+   "dlc": 8,
+   "_note": "dev-sp-npu Bus 1 RX: BMS lifetime charge/discharge kWh (1 Hz exclusive on Vehicle)"
+  },
+  {
+   "dir": "forward",
+   "src": "LOGICAL_BUS_2",
+   "dst": "C3",
+   "can_id": "0x212",
+   "dlc": 8,
+   "_note": "dev-sp-npu Bus 1 RX: BMS low-power warnings & contactor (10 Hz exclusive on Vehicle)"
+  },
+  {
+   "dir": "forward",
+   "src": "LOGICAL_BUS_2",
+   "dst": "C3",
+   "can_id": "0x33A",
+   "dlc": 8,
+   "_note": "dev-sp-npu Bus 1 RX: BMS UI_SOC display % (1 Hz exclusive on Vehicle)"
+  },
+  {
+   "dir": "forward",
+   "src": "LOGICAL_BUS_1",
+   "dst": "C3",
+   "can_id": "0x219",
+   "dlc": 3,
+   "_note": "Chassis copy keeps 0x219"
+  },
+  {
+   "dir": "forward",
+   "src": "LOGICAL_BUS_2",
+   "dst": "C3",
+   "can_id": "0x219",
+   "dlc": 7,
+   "remap_id": "0x619",
+   "_note": "Vehicle 0x219/7 collides with Chassis 0x219/3 -> remapped to 0x619"
+  },
+  {
+   "dir": "forward",
+   "src": "LOGICAL_BUS_2",
+   "dst": "C3",
+   "can_id": "0x25D",
+   "dlc": 8,
+   "_note": "Vehicle copy keeps 0x25D"
+  },
+  {
+   "dir": "forward",
+   "src": "LOGICAL_BUS_1",
+   "dst": "C3",
+   "can_id": "0x25D",
+   "dlc": 6,
+   "remap_id": "0x65D",
+   "_note": "Chassis 0x25D/6 collides with Vehicle 0x25D/8 -> remapped to 0x65D"
+  },
+  {
+   "dir": "forward",
+   "src": "LOGICAL_BUS_3",
+   "dst": "C3",
+   "can_id": "0x32B",
+   "dlc": 5,
+   "_note": "Party copy keeps 0x32B"
+  },
+  {
+   "dir": "forward",
+   "src": "LOGICAL_BUS_1",
+   "dst": "C3",
+   "can_id": "0x32B",
+   "dlc": 8,
+   "remap_id": "0x62B",
+   "_note": "Chassis 0x32B/8 collides with Party 0x32B/5 -> remapped to 0x62B"
+  },
+  {
+   "dir": "forward",
+   "src": "LOGICAL_BUS_1",
+   "dst": "C3",
+   "can_id": "0x3FE",
+   "dlc": 8,
+   "_note": "Chassis 26.5 Hz exclusive"
+  },
+  {
+   "dir": "forward",
+   "src": "LOGICAL_BUS_1",
+   "dst": "C3",
+   "can_id": "0x129",
+   "dlc": 8,
+   "_note": "Steering angle 100 Hz (sourced from Chassis)"
+  },
+  {
+   "dir": "forward",
+   "src": "LOGICAL_BUS_2",
+   "dst": "C3",
+   "can_id": "0x221",
+   "dlc": 8,
+   "_note": "Vehicle LV/power 20 Hz (sourced from Vehicle)"
+  },
+  {
+   "dir": "forward",
+   "src": "LOGICAL_BUS_2",
+   "dst": "C3",
+   "can_id": "0x25A",
+   "dlc": 6,
+   "_note": "Vehicle 1 Hz (sourced from Vehicle)"
+  },
+  {
+   "dir": "forward",
+   "src": "LOGICAL_BUS_2",
+   "dst": "C3",
+   "can_id": "0x273",
+   "dlc": 8,
+   "_note": "Vehicle UI/settings 2 Hz exclusive"
+  },
+  {
+   "dir": "forward",
+   "src": "LOGICAL_BUS_2",
+   "dst": "C3",
+   "can_id": "0x286",
+   "dlc": 5,
+   "_note": "Vehicle 2 Hz exclusive"
+  },
+  {
+   "dir": "forward",
+   "src": "LOGICAL_BUS_2",
+   "dst": "C3",
+   "can_id": "0x293",
+   "dlc": 8,
+   "_note": "UI_chassisControl 2 Hz (sourced from Vehicle)"
+  },
+  {
+   "dir": "forward",
+   "src": "LOGICAL_BUS_2",
+   "dst": "C3",
+   "can_id": "0x318",
+   "dlc": 8,
+   "_note": "GTW_carState 10 Hz (sourced from Vehicle)"
+  },
+  {
+   "dir": "forward",
+   "src": "LOGICAL_BUS_2",
+   "dst": "C3",
+   "can_id": "0x3E9",
+   "dlc": 8,
+   "_note": "Vehicle 2 Hz (sourced from Vehicle)"
+  },
+  {
+   "dir": "forward",
+   "src": "LOGICAL_BUS_1",
+   "dst": "C3",
+   "can_id": "0x5D9",
+   "dlc": 8,
+   "_note": "DAS_carLog: mux 4 closest left/right lane target Dx, mux 0 ALC behavior/abort reason (Chassis exclusive)"
+  },
+  {
+   "dir": "forward",
+   "src": "LOGICAL_BUS_1",
+   "dst": "C3",
+   "can_id": "0x389",
+   "dlc": 8,
+   "_note": "DAS_status2: DAS_ppOffsetDesiredRamp + DAS_ACC_report (single-sourced from Chassis to avoid a Party duplicate)"
+  },
+  {
+   "dir": "forward",
+   "src": "LOGICAL_BUS_1",
+   "dst": "C3",
+   "can_id": "0x5E9",
+   "dlc": 8,
+   "_note": "APP_alertLog: event-driven lane-change / blindspot alerts m329, m271, m272 (Chassis exclusive)"
+  },
+  {
+   "dir": "reverse",
+   "src": "C3",
+   "dst": "LOGICAL_BUS_2",
+   "can_id": "0x679",
+   "dlc": 7,
+   "_note": "dev-sp-npu Bus 1 TX: blindspot ambient lighting (same-bus pair with forward 0x679)"
+  },
+  {
+   "dir": "reverse",
+   "src": "C3",
+   "dst": "LOGICAL_BUS_2",
+   "can_id": "0x249",
+   "dlc": 4,
+   "_note": "dev-sp-npu Bus 1 TX: SCCM_leftStalk (same-bus pair with forward 0x249)"
+  },
+  {
+   "dir": "reverse",
+   "src": "C3",
+   "dst": "LOGICAL_BUS_2",
+   "can_id": "0x3C2",
+   "dlc": 8,
+   "_note": "dev-sp-npu Bus 1 TX: VCLEFT switch status (same-bus pair with forward 0x3C2)"
+  },
+  {
+   "dir": "reverse",
+   "src": "C3",
+   "dst": "LOGICAL_BUS_1",
+   "can_id": "0x3FD",
+   "dlc": 8,
+   "_note": "FSD visualisation (mux0 bit46, mux2 bits60..62) and TLSSC overlay (mux0 bits38/39), Chassis only"
+  },
+  {
+   "dir": "reverse",
+   "src": "C3",
+   "dst": "LOGICAL_BUS_1",
+   "can_id": "0x331",
+   "dlc": 6,
+   "_note": "TLSSC Restore: byte0 high two bits kept, low six bits forced to 0x1B"
+  },
+  {
+   "dir": "reverse",
+   "src": "C3",
+   "dst": "LOGICAL_BUS_2",
+   "can_id": "0x339",
+   "dlc": 8,
+   "_note": "Service Mode request: all-zero payload except data[5] = 0x80 enter / 0x00 exit"
+  },
+  {
+   "dir": "reverse",
+   "src": "C3",
+   "dst": "LOGICAL_BUS_2",
+   "can_id": "0x347",
+   "dlc": 8,
+   "_note": "HW4 battery preheat request, fixed payload AF 24 9D 1D FF 03 F2 07 every 100 ms"
+  },
+  {
+   "dir": "reverse",
+   "src": "C3",
+   "dst": "LOGICAL_BUS_2",
+   "can_id": "0x082",
+   "dlc": 8,
+   "_note": "Standard 3/Y battery preheat request, fixed payload AB 50 C8 13 FF 03 8E 14"
+  }
+ ]
+}

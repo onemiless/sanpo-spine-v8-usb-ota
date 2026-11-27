@@ -357,7 +357,7 @@ tr.conflict td { background: rgba(255, 92, 92, .08); }
     <p id="benchStatus" role="status">未连接网关</p>
     <fieldset id="benchControls" disabled>
       <legend>Flash 配置</legend>
-      <p class="muted">每次更改后自动保存。当前固件仅向观察钩子提供设置，七项开关均未接入控制动作。</p>
+      <p class="muted">每次更改后自动保存。七项开关由 MCU1 改写钩子生效：台架需刷入 rev5 模板（41 正向 + 8 反向授权），默认 rev4 模板下这些报文不经过转发路由，开关保持无动作。</p>
       <table><thead><tr><th>功能</th><th>已保存</th></tr></thead><tbody>
         <tr><th scope="row">电池预热</th><td><input type="checkbox" id="hilReq0" aria-label="电池预热 请求"></td></tr>
         <tr><th scope="row">FSD 可视化</th><td><input type="checkbox" id="hilReq1" aria-label="FSD 可视化 请求"></td></tr>

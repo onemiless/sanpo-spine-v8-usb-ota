@@ -577,6 +577,29 @@ class ConfigV4Tests(unittest.TestCase):
         self.assertEqual([gp.c3_id(r) for r in back["rules"] if r["dir"] == 1], outs)
         self.assertEqual(gp.validate_config(back), "OK")
 
+    def test_hw4_rev5_bench_template(self):
+        """Opt-in bench template: rev 4 plus the five reverse exits the seven switches need."""
+        path = GW / "host/hw4_modely_2024_config_rev5_bench.json"
+        doc = json.loads(path.read_text())
+        cfg = gp.config_from_json(doc)
+        self.assertEqual(gp.validate_config(cfg), "OK")
+        self.assertEqual(doc["revision"], 5)
+        fwd = [r for r in cfg["rules"] if r["dir"] == 1]
+        rev = [r for r in cfg["rules"] if r["dir"] == 2]
+        # the 41 forward routes are identical to the shipped rev 4 template
+        self.assertEqual((len(fwd), len(rev)), (41, 8))
+        self.assertEqual([(r["src"], r["can_id"], r["dlc"], r["remap_id"]) for r in fwd],
+                         [(r["src"], r["can_id"], r["dlc"], r["remap_id"])
+                          for r in gp.config_from_json(json.loads(HW4.read_text()))["rules"] if r["dir"] == 1])
+        self.assertEqual(len(cfg["fingerprints"]), 24)
+        # the five new exits: FSD/TLSSC + Restore on Chassis, Service + both preheat frames on Vehicle
+        added = [(r["can_id"], r["dlc"], r["dst"], r["remap_id"]) for r in rev if r["can_id"] not in (0x249, 0x3C2, 0x679)]
+        self.assertEqual(sorted(added), [(0x082, 8, 0x12, 0), (0x331, 6, 0x11, 0), (0x339, 8, 0x12, 0),
+                                         (0x347, 8, 0x12, 0), (0x3FD, 8, 0x11, 0)])
+        # a reverse rule never remaps and never collides with a forwarded C3 ID
+        fwd_c3 = {gp.c3_id(r) for r in fwd}
+        self.assertFalse({gp.c3_id(r) for r in rev} & fwd_c3 - {0x249, 0x3C2, 0x679})
+
     def test_validator_mirror(self):
         base = gp.config_from_json(base_config_json())
 
