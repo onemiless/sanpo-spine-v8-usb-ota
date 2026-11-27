@@ -180,3 +180,13 @@ python3 gateway/host/sanpo_gw_studio.py --lan    # 监听 0.0.0.0 并打印局�
 - 车侧端口在 Normal 模式下会对总线上的帧发送 ACK，并参与错误帧；这是反向发送的必然代价，因此只对反向规则出口端口开启，且仅在 `BIDIR_ACTIVE` 期间。模式切换会重新初始化该 FDCAN，期间（微秒级）可能丢失该端口 RX FIFO 中的帧。
 - 反向停等协议每批次至少占两次 SPI 传输（约 2 ms），容量远高于 3 条规则 × 100 Hz 的上限。
 - 主从任一侧刚上电、SPI 尚未同步前，从机最多有 4 个批次可能丢失；选择性过滤生效前（MCU2 尚无配置镜像）转发全部帧。
+
+### 将底盘 GPS 转发到 C3
+
+`host/ch_gps_forward_rules.json` 包含两条 CH → C3 正向规则。`0x309/8` 携带经纬度与水平精度，`0x2F8/8` 携带 GPS 地速、航向和 HDOP。两条规则均从 Chassis 取原始载荷，使用原 ID。Vehicle 上重复的 `0x309` 不参与转发。
+
+从 Studio 导出当前配置为 `current.json`。若尚无这两条规则，在仓库根目录生成可导入 Studio 的完整配置：
+
+```sh
+jq --slurpfile gps gateway/host/ch_gps_forward_rules.json '.rules += $gps[0]' current.json > current-with-gps.json
+```

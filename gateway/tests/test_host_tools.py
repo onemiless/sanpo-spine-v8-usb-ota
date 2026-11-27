@@ -648,6 +648,23 @@ class ConfigV4Tests(unittest.TestCase):
 
 class NativeCSuite(unittest.TestCase):
     @unittest.skipUnless(shutil.which("gcc"), "gcc not installed")
+    def test_ch_gps_forward_rules(self):
+        doc = json.loads(HW4.read_text())
+        rules = json.loads((GW / "host/ch_gps_forward_rules.json").read_text())
+        self.assertEqual(len(rules), 2)
+        doc["rules"].extend(rules)
+        cfg = gp.config_from_json(doc)
+        self.assertEqual(gp.validate_config(cfg), "OK")
+        with tempfile.TemporaryDirectory() as temp:
+            exe = Path(temp) / "gps"
+            image = Path(temp) / "config.bin"
+            image.write_bytes(gp.encode_config(cfg))
+            subprocess.run(["gcc", "-std=gnu11", "-Wall", "-Wextra", "-Werror", "-I", str(GW / "protocol"),
+                            str(GW / "tests/test_ch_gps_forward.c"), *sorted((GW / "protocol").glob("*.c")),
+                            "-o", exe], check=True)
+            subprocess.run([exe, image], check=True)
+
+    @unittest.skipUnless(shutil.which("gcc"), "gcc not installed")
     def test_rev5_without_c3(self):
         hook = GW / "firmware/mcu1_gateway"
         with tempfile.TemporaryDirectory() as temp:

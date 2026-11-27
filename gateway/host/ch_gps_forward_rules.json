@@ -1,0 +1,18 @@
+[
+  {
+    "dir": "forward",
+    "src": "LOGICAL_BUS_1",
+    "dst": "C3",
+    "can_id": "0x309",
+    "dlc": 8,
+    "_note": "UI_locationStatus: use only the Chassis copy for C3."
+  },
+  {
+    "dir": "forward",
+    "src": "LOGICAL_BUS_1",
+    "dst": "C3",
+    "can_id": "0x2F8",
+    "dlc": 8,
+    "_note": "UI_gpsVehicleSpeed: forward original Chassis GPS motion to C3."
+  }
+]
