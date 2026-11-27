@@ -18,6 +18,17 @@
 /* slot = magic u32 | generation u32 | image[984] | reserved u32 | crc32 u32 (over first 996) */
 #define GW_SLOT_SIZE  (8U + GW_CFG_IMAGE_SIZE + 8U)
 
+/* Optional annotated slot: the original 1000 bytes remain readable by older firmware.
+ * The additional doubleword is programmed and checked before committing the base record. */
+#define GW_SLOT_RECORD_SIZE (GW_SLOT_SIZE + 8U)
+typedef struct
+{
+  uint8_t enabled_mask; /* bits 0..6: heat, visualization, service, TLSSC, highway, NOA, restore */
+  uint8_t target_c;
+} gw_feature_settings_t;
+
+#define GW_FEATURE_SETTINGS_DEFAULT ((gw_feature_settings_t){0U, 40U})
+
 /* 1 iff [addr, addr+len) lies entirely inside the writable window 0x0801A000..0x0801BFFF. */
 int GwFlash_RangeWritable(uint32_t addr, uint32_t len);
 
@@ -36,8 +47,9 @@ typedef struct
   const gw_flash_ops_t *ops;
   int8_t active_slot; /* -1 none, 0 = A, 1 = B */
   uint32_t generation;
-  uint8_t slot_buf[GW_SLOT_SIZE];
-  uint8_t verify_buf[GW_SLOT_SIZE];
+  gw_feature_settings_t settings;
+  uint8_t slot_buf[GW_SLOT_RECORD_SIZE];
+  uint8_t verify_buf[GW_SLOT_RECORD_SIZE];
 } gw_flash_store_t;
 
 /* Loads the newest valid slot into cfg/image. GW_STORE_EMPTY => fail closed (SAFE_UNCONFIGURED). */
@@ -45,5 +57,7 @@ int GwFlashStore_Load(gw_flash_store_t *st, const gw_flash_ops_t *ops, gw_config
                       uint8_t image[GW_CFG_IMAGE_SIZE]);
 /* Writes a validated image to the inactive slot, reads back, then makes it active. */
 int GwFlashStore_Save(gw_flash_store_t *st, const uint8_t image[GW_CFG_IMAGE_SIZE]);
+
+int GwFlashStore_SaveSettings(gw_flash_store_t *st, const uint8_t image[GW_CFG_IMAGE_SIZE], gw_feature_settings_t settings);
 
 #endif

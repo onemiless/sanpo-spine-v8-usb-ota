@@ -1254,6 +1254,27 @@ static void test_flash_store(void)
   CHECK_EQ(GwConfig_ImageHash(out), h1);
   CHECK_EQ(st.generation, 1);
 
+  /* Old firmware leaves the trailer erased. Reboot loads the legacy image and defaults. */
+  memset(flash_ptr(GW_FLASH_CFG_SLOT_A + GW_SLOT_SIZE), 0xff, 8);
+  CHECK_EQ(GwFlashStore_Load(&st, &ops, &cfg, out), GW_STORE_OK);
+  CHECK(st.settings.enabled_mask == 0 && st.settings.target_c == 40);
+  gw_feature_settings_t selected = {0x55, 45};
+  g_fail_program_after = 512;
+  CHECK_EQ(GwFlashStore_SaveSettings(&st, img, selected), GW_STORE_E_IO);
+  g_fail_program_after = -1;
+  CHECK_EQ(GwFlashStore_Load(&st, &ops, &cfg, out), GW_STORE_OK);
+  CHECK(st.settings.enabled_mask == 0 && st.active_slot == 0);
+  CHECK_EQ(GwFlashStore_SaveSettings(&st, img, selected), GW_STORE_OK);
+  memset(&st, 0, sizeof(st));
+  CHECK_EQ(GwFlashStore_Load(&st, &ops, &cfg, out), GW_STORE_OK);
+  CHECK(st.settings.enabled_mask == 0x55 && st.settings.target_c == 45 && !memcmp(img,out,sizeof(img)));
+  CHECK_EQ(GwFlashStore_SaveSettings(&st, img, selected), GW_STORE_OK);
+  CHECK(st.generation == 2 && st.active_slot == 1);
+  /* An invalid trailer cannot displace the old slot. */
+  flash_ptr(GW_FLASH_CFG_SLOT_B + GW_SLOT_SIZE)[3] ^= 1;
+  CHECK_EQ(GwFlashStore_Load(&st, &ops, &cfg, out), GW_STORE_OK);
+  CHECK(st.active_slot == 0 && st.settings.enabled_mask == 0);
+
   c.revision = 2;
   uint32_t h2 = GwConfig_Serialize(&c, img);
   CHECK_EQ(GwFlashStore_Save(&st, img), GW_STORE_OK);
@@ -1419,24 +1440,24 @@ static void test_t2can(const gw_config_t *cfg, const uint8_t *img)
   {
     gw_can_frame_t f = inputs[i];
     f.ts_us = 99000U;
-    CHECK(GwT2can_Wants(&f));
+    CHECK(GwT2can_Wants(&f, 0));
     CHECK_EQ(GwSpiSlave_Offer(&sim.slave, &f), 1);
     f.port = f.port == GW_PORT_CAN1 ? GW_PORT_CAN2 : GW_PORT_CAN1;
-    CHECK(!GwT2can_Wants(&f));
+    CHECK(!GwT2can_Wants(&f, 0));
     f = inputs[i]; f.dlc--;
-    CHECK(!GwT2can_Wants(&f));
+    CHECK(!GwT2can_Wants(&f, 0));
     f = inputs[i]; f.flags = GW_FRAME_FLAG_EXT;
-    CHECK(!GwT2can_Wants(&f));
+    CHECK(!GwT2can_Wants(&f, 0));
     f.flags = GW_FRAME_FLAG_RTR;
-    CHECK(!GwT2can_Wants(&f));
+    CHECK(!GwT2can_Wants(&f, 0));
     f.flags = GW_FRAME_FLAG_TX;
-    CHECK(!GwT2can_Wants(&f));
+    CHECK(!GwT2can_Wants(&f, 0));
   }
   gw_can_frame_t f = inputs[1], out;
   f.data[0] = 1;
   CHECK_EQ(GwSpiSlave_Offer(&sim.slave, &f), 0); /* wrong visualization mux */
   f = inputs[4]; f.data[0] = 1;
-  CHECK(!GwT2can_Wants(&f)); /* still eligible for the independent Config v4 route */
+  CHECK(!GwT2can_Wants(&f, 0)); /* still eligible for the independent Config v4 route */
   f = inputs[2]; f.port = GW_PORT_CAN2;
   CHECK_EQ(GwSpiSlave_Offer(&sim.slave, &f), 0); /* wrong bus, internal-only ID */
   for (uint32_t t = 100000; t < 110000; t += 1000) sim_transfer(&sim, t, 0, 0);
@@ -1476,6 +1497,56 @@ static void test_t2can(const gw_config_t *cfg, const uint8_t *img)
   f.ts_us = 2110000U;
   GwT2can_Observe(&ctx, &f, 2110U, 2110000U);
   CHECK(ctx.samples[0].valid);
+  const gw_can_frame_t thermal[] = {
+    {.port = GW_PORT_CAN2, .id = 0x212, .dlc = 8, .data = {8}},
+    {.port = GW_PORT_CAN2, .id = 0x2E1, .dlc = 8, .data = {[7] = 128}},
+    {.port = GW_PORT_CAN2, .id = 0x252, .dlc = 8, .data = {[4] = 0x22, 0x03}},
+    {.port = GW_PORT_CAN2, .id = 0x241, .dlc = 7, .data = {42, 1}},
+    {.port = GW_PORT_CAN2, .id = 0x2E5, .dlc = 8, .data = {[4] = 10}},
+    {.port = GW_PORT_CAN2, .id = 0x266, .dlc = 8, .data = {[4] = 20}},
+  };
+  const uint32_t expected[] = {1, 1, 8020, 298, 800, 1600};
+  uint8_t obs[4 + GW_THERMAL_SIGNALS * 8], enable = 1, disable = 0, bad = 2;
+  CHECK_EQ(GwT2can_Thermal(&ctx, &bad, 1, 2110, 1, obs), 1);
+  CHECK_EQ(obs[0], GW_ST_BAD_LEN);
+  CHECK(!GwT2can_Wants(&thermal[2], ctx.thermal_enabled));
+  CHECK_EQ(GwSpiSlave_Offer(&sim.slave, &thermal[2]), 0);
+  CHECK_EQ(GwT2can_Thermal(&ctx, &enable, 1, 2110, 1, obs), sizeof(obs));
+  sim.master.thermal_enabled = ctx.thermal_enabled;
+  for (uint32_t t = 2110000; t < 2114000; t += 1000) sim_transfer(&sim, t, 0, 0);
+  CHECK(sim.slave.thermal_enabled);
+  for (unsigned i = 0; i < GW_THERMAL_SIGNALS; i++)
+  {
+    f = thermal[i];
+    f.ts_us = 2114000;
+    CHECK(GwT2can_Wants(&f, ctx.thermal_enabled));
+    CHECK_EQ(GwSpiSlave_Offer(&sim.slave, &f), 1);
+    int route = GwRouter_Forward(cfg, buses, &f, &out, NULL);
+    if (i == 0) CHECK(route >= 0 && out.id == f.id && out.port == GW_PORT_C3);
+    else CHECK_EQ(route, -1);
+    f.flags = GW_FRAME_FLAG_TX;
+    CHECK(!GwT2can_Wants(&f, 1));
+    f = thermal[i]; f.port = GW_PORT_CAN1;
+    CHECK(!GwT2can_Wants(&f, 1));
+  }
+  f = thermal[1]; f.data[0] = 1;
+  CHECK(!GwT2can_Wants(&f, 1));
+  for (uint32_t t = 2114000; t < 2120000; t += 1000) sim_transfer(&sim, t, 0, 0);
+  while (GwRing_Pop(&sim.mcu1_rx, &f) == 0) GwT2can_Observe(&ctx, &f, 2120, 2120000);
+  GwT2can_Thermal(&ctx, NULL, 0, 2120, 1, obs);
+  CHECK(obs[0] == GW_ST_OK && obs[2] == 1 && obs[3] == 1);
+  for (unsigned i = 0; i < GW_THERMAL_SIGNALS; i++)
+  {
+    CHECK_EQ(gw_get_u16(obs + 4 + i * 8), 6);
+    CHECK_EQ(gw_get_u32(obs + 6 + i * 8), expected[i]);
+  }
+  GwT2can_Thermal(&ctx, NULL, 0, 4114, 1, obs);
+  CHECK_EQ(gw_get_u16(obs + 4), UINT16_MAX);
+  GwT2can_Thermal(&ctx, &disable, 1, 2121, 1, obs);
+  CHECK(obs[3] == 0 && gw_get_u16(obs + 4) == UINT16_MAX);
+  GwT2can_Thermal(&ctx, &enable, 1, 2122, 1, obs);
+  CHECK_EQ(gw_get_u16(obs + 4), UINT16_MAX);
+
   GwSpiMaster_TransportError(&sim.master);
   GwT2can_Tick(&ctx, 2110U, GwSpiMaster_CfgSynced(&sim.master));
   GwT2can_Encode(&ctx, 2110U, 0, reply);

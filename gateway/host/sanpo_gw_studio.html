@@ -343,7 +343,36 @@ tr.conflict td { background: rgba(255, 92, 92, .08); }
     <dl id="t2canValues" class="kv"></dl>
   </div>
   <div class="card" style="margin-top:12px">
-    <h3>不可用功能</h3>
+    <h3>电池热管理</h3>
+    <div class="row">
+      <label class="chk"><span class="switch"><input type="checkbox" id="thermalEnabled" disabled><span></span></span>监测热管理数据</label>
+      <label>刷新 <select id="thermalRate" style="width:auto"><option value="0">手动</option><option value="250">250 ms</option><option value="500">500 ms</option><option value="1000">1 s</option></select></label>
+      <button id="thermalRead" disabled>读取热管理状态</button>
+    </div>
+    <p id="thermalStatus" class="muted" role="status">未连接网关</p>
+    <dl id="thermalValues" class="kv"></dl>
+  </div>
+  <div class="card">
+    <h3>网关本地设置 <span class="sp"><button id="benchRead" disabled>读取已保存设置</button></span></h3>
+    <p id="benchStatus" role="status">未连接网关</p>
+    <fieldset id="benchControls" disabled>
+      <legend>Flash 配置</legend>
+      <p class="muted">每次更改后自动保存。当前固件仅向观察钩子提供设置，七项开关均未接入控制动作。</p>
+      <table><thead><tr><th>功能</th><th>已保存</th></tr></thead><tbody>
+        <tr><th scope="row">电池预热</th><td><input type="checkbox" id="hilReq0" aria-label="电池预热 请求"></td></tr>
+        <tr><th scope="row">FSD 可视化</th><td><input type="checkbox" id="hilReq1" aria-label="FSD 可视化 请求"></td></tr>
+        <tr><th scope="row">Service Mode</th><td><input type="checkbox" id="hilReq2" aria-label="Service Mode 请求"></td></tr>
+        <tr><th scope="row">TLSSC Enabled</th><td><input type="checkbox" id="hilReq3" aria-label="TLSSC Enabled 请求"></td></tr>
+        <tr><th scope="row">Block on Highways</th><td><input type="checkbox" id="hilReq4" aria-label="Block on Highways 请求"></td></tr>
+        <tr><th scope="row">Pause TLSSC During NOA</th><td><input type="checkbox" id="hilReq5" aria-label="Pause TLSSC During NOA 请求"></td></tr>
+        <tr><th scope="row">TLSSC Restore</th><td><input type="checkbox" id="hilReq6" aria-label="TLSSC Restore 请求"></td></tr>
+      </tbody></table>
+      <label>预热停止温度 °C <input type="number" id="benchTarget" min="20" max="50" value="40" step="1" required></label>
+      <button id="hilTargetSave">设置温度</button>
+    </fieldset>
+  </div>
+  <div class="card">
+    <h3>实车主动控制功能</h3>
     <dl class="kv">
       <dt>自动转向灯</dt><dd>缺少 NOA、驾驶员优先和同 ID 控制冲突的验证。</dd>
       <dt>电池预热</dt><dd>可读电池包平均温度。缺少当前车型的热管理请求和 BMS 命令响应验证。</dd>
@@ -375,7 +404,7 @@ tr.conflict td { background: rgba(255, 92, 92, .08); }
 var GW = (function () {
   'use strict';
   const CMD = { GET_IDENTITY: 0x01, GET_STATUS: 0x02, SET_CAPTURE: 0x03, GET_TELEMETRY: 0x04, BLACKBOX_CTRL: 0x05,
-    BLACKBOX_READ: 0x06, GET_FAULTS: 0x07, GET_T2CAN: 0x08, CFG_BEGIN: 0x10, CFG_WRITE_CHUNK: 0x11, CFG_COMMIT: 0x12,
+    BLACKBOX_READ: 0x06, GET_FAULTS: 0x07, GET_T2CAN: 0x08, T2CAN_THERMAL: 0x09, FEATURE_SETTINGS: 0x0C, CFG_BEGIN: 0x10, CFG_WRITE_CHUNK: 0x11, CFG_COMMIT: 0x12,
     CFG_ABORT: 0x13, CFG_READ_CHUNK: 0x14 };
   const EVT_CAN_FRAME = 0x40, RSP_ERROR = 0x7F, RSP_FLAG = 0x80, MAX_PAYLOAD = 480;
   const STATUS_NAMES = ['OK', 'BAD_LEN', 'BAD_CRC', 'UNKNOWN_CMD', 'BAD_MAGIC', 'WRONG_ROLE', 'NOT_SUPPORTED', 'BUSY',
@@ -823,7 +852,7 @@ const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': 
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 const DRAFT_KEY = 'sanpo-gw-studio-draft-v1', TAB_KEY = 'sanpo-gw-studio-tab';
 const VID = 0x1209, PID = 0x2324;
-const S = { cfg: null, api: null, identity: null, status: null, statusAt: 0, bridge: null, filter: 'all', q: '', scan: null, busy: false, polling: false, t2canBusy: false };
+const S = { cfg: null, api: null, identity: null, status: null, statusAt: 0, bridge: null, filter: 'all', q: '', scan: null, busy: false, polling: false, thermalBusy: false, t2canBusy: false };
 
 function toast(msg, kind = 'info', ms = 3600) {
   const el = document.createElement('div');
@@ -900,6 +929,8 @@ class DirectApi {
   async identity() { return GW.decodeIdentity(await this.req('GET_IDENTITY')); }
   async status() { return GW.decodeStatus(await this.req('GET_STATUS')); }
   async t2can() { return GW.decodeT2can(await this.req('GET_T2CAN')); }
+  features(inputs = []) { return this.req('FEATURE_SETTINGS', inputs); }
+  thermal(enabled) { return this.req('T2CAN_THERMAL', enabled === undefined ? [] : [Number(enabled)]); }
   async readConfig() {
     let img = new Uint8Array(0), total = GW.CFG_IMAGE_SIZE;
     while (img.length < total) {
@@ -989,6 +1020,14 @@ class BridgeApi { // sanpo_gw_studio.py over HTTP (desktop / iPhone / any LAN br
   identity() { return this.j('/api/identity'); }
   status() { return this.j('/api/status'); }
   t2can() { return this.j('/api/t2can'); }
+  async features(inputs) {
+    const reply = await this.j('/api/features', inputs === undefined ? undefined : {bit: inputs[0], value: inputs[1]});
+    return GW.fromHex(reply.payload);
+  }
+  async thermal(enabled) {
+    const reply = await this.j('/api/t2can/thermal', enabled === undefined ? undefined : {enabled});
+    return GW.fromHex(reply.payload);
+  }
   async readConfig() { return GW.fromHex((await this.j('/api/config')).image); }
   async writeConfig(img, step = () => {}) {
     step('桥接：CFG_BEGIN → CFG_WRITE_CHUNK × 4 → CFG_COMMIT → CFG_READ_CHUNK 逐字节核验');
@@ -1089,9 +1128,18 @@ async function connectBridge() {
 
 async function attach(api) {
   S.t2canBusy = false;
+  S.thermalBusy = false;
   S.api = api;
+  S.benchBusy = false;
+  clearFeatures();
+  $('#benchStatus').textContent = '请读取已保存设置';
+  $('#thermalEnabled').disabled = true;
+  $('#thermalEnabled').checked = false;
+  $('#thermalValues').replaceChildren();
+  $('#thermalStatus').textContent = '请读取热管理状态';
   updateConn();
   await refreshStatus(true);
+  if (S.api === api && !$('#tab-t2can').hidden) { await refreshThermal(); if (S.api === api) await refreshFeatures(); }
   if (S.identity) toast(`已连接 ${S.identity.role} · V${S.identity.version} · PHASE${S.identity.phase}`, 'ok');
   if (S.identity && S.identity.role !== 'MCU1') toast('当前为 MCU2（采集端）：写配置与 R1–R6 诊断只在 MCU1 上可用', 'info', 6000);
 }
@@ -1147,11 +1195,21 @@ function updateConn() {
   $('#capNote').innerHTML = note;
   if (!c) {
     S.t2canBusy = false;
+    S.thermalBusy = false;
+    S.benchBusy = false;
+    clearFeatures();
+    $('#benchStatus').textContent = '未连接网关';
+    $('#thermalEnabled').disabled = true;
+    $('#thermalEnabled').checked = false;
+    $('#thermalStatus').textContent = '未连接网关';
+    $('#thermalValues').replaceChildren();
     $('#t2canStatus').textContent = '未连接网关';
     $('#t2canValues').replaceChildren();
   } else if ($('#t2canStatus').textContent === '未连接网关') {
     $('#t2canStatus').textContent = '已连接，点击「读取状态」获取快照';
   }
+  $('#benchRead').disabled = !c || !!S.benchBusy;
+  $('#thermalRead').disabled = !c || !!S.thermalBusy;
   $('#btnT2can').disabled = !c || S.t2canBusy;
   $('#btnCfgWrite').title = c ? '' : '未连接网关';
   $('#btnCfgWrite').disabled = !c || !(S.verdict && S.verdict.ok);
@@ -1579,10 +1637,95 @@ async function refreshT2can() {
   }
 }
 
+async function refreshThermal(enabled) {
+  const api = S.api, toggle = $('#thermalEnabled'), status = $('#thermalStatus'), values = $('#thermalValues');
+  if (!api || S.thermalBusy) return;
+  S.thermalBusy = true;
+  toggle.disabled = true;
+  $('#thermalRead').disabled = true;
+  try {
+    const p = await api.thermal(enabled);
+    if (api !== S.api) return;
+    if (p.length === 1 && p[0] === 6) throw new Error('请连接 MCU1');
+    if (p.length !== 52 || p[0] !== 0 || p[1] !== 1 || p[2] > 1 || p[3] > 1) throw new Error('热管理回包格式错误');
+    toggle.checked = !!p[3];
+    toggle.disabled = false;
+    values.replaceChildren();
+    status.textContent = !toggle.checked ? '监测已关闭' : p[2] ? '监测已开启' : '监测已开启，等待 HW4 线路和配置同步';
+    if (!toggle.checked || !p[2]) return;
+    const rows = [
+      ['BMS 允许预热', n => n ? '是' : '否'], ['电池正在加热', n => n ? '是' : '否'],
+      ['驻车加热功率上限', n => n + ' W'], ['电池冷却液流量', n => (n / 10).toFixed(1) + ' L/min'],
+      ['前电机实际加热功率', n => n + ' W'], ['后电机实际加热功率', n => n + ' W'],
+    ];
+    rows.forEach(([label, fmt], i) => {
+      const offset = 4 + i * 8, age = GW.rd16(p, offset);
+      const dt = document.createElement('dt'), dd = document.createElement('dd');
+      dt.textContent = label;
+      dd.textContent = age === 65535 ? '无新鲜样本' : fmt(GW.rd32(p, offset + 2)) + ' · ' + age + ' ms 前';
+      values.append(dt, dd);
+    });
+  } catch (e) {
+    if (api === S.api) {
+      values.replaceChildren();
+      toggle.checked = false;
+      toggle.indeterminate = true;
+      status.textContent = e.message.includes('UNKNOWN_CMD') ? '当前固件不支持热管理监测' : '状态未确认：' + e.message;
+    }
+  } finally {
+    if (api === S.api) {
+      toggle.indeterminate = toggle.disabled;
+      S.thermalBusy = false;
+      $('#thermalRead').disabled = false;
+    }
+  }
+}
+
+function clearFeatures() {
+  $('#benchControls').disabled = true;
+  for (let i = 0; i < 7; i++) {
+    $('#hilReq' + i).indeterminate = true;
+  }
+}
+
+async function refreshFeatures(inputs) {
+  const api = S.api, controls = $('#benchControls'), status = $('#benchStatus');
+  if (!api || S.benchBusy) return;
+  S.benchBusy = true;
+  controls.disabled = true;
+  $('#benchRead').disabled = true;
+  try {
+    const p = await api.features(inputs);
+    if (api !== S.api) return;
+    if (p.length === 1 && p[0] === 6) throw new Error('请连接 MCU1');
+    if (p.length === 1) throw new Error(GW.statusName(p[0]));
+    if (p.length !== 7 || p[0] !== 0 || p[1] > 127 || p[2] < 20 || p[2] > 50)
+      throw new Error('配置回包格式错误');
+    for (let i = 0; i < 7; i++) {
+      $('#hilReq' + i).indeterminate = false;
+      $('#hilReq' + i).checked = !!(p[1] & (1 << i));
+    }
+    $('#benchTarget').value = String(p[2]);
+    status.textContent = 'Flash 已保存 · 代次 ' + GW.rd32(p, 3);
+    controls.disabled = false;
+  } catch (e) {
+    if (api === S.api) {
+      clearFeatures();
+      status.textContent = e.message.includes('UNKNOWN_CMD') ? '当前固件不支持独立设置' : '状态未确认：' + e.message;
+    }
+  } finally {
+    if (api === S.api) {
+      S.benchBusy = false;
+      $('#benchRead').disabled = false;
+    }
+  }
+}
+
 // ============================================================ tabs + wiring
 function showTab(t) {
   $$('#tabs button').forEach(b => b.classList.toggle('on', b.dataset.tab === t));
   $$('main > section').forEach(s => { s.hidden = s.id !== 'tab-' + t; });
+  if (t === 't2can') { refreshThermal(); refreshFeatures(); }
   try { localStorage.setItem(TAB_KEY, t); } catch (e) { /* storage unavailable */ }
 }
 function on(sel, ev, fn) { const el = typeof sel === 'string' ? $(sel) : sel; el.addEventListener(ev, fn); }
@@ -1594,6 +1737,24 @@ act('#btnUsb', '连接', connectWebUsb);
 act('#btnBridge', '连接', connectBridge);
 act('#btnDisconnect', '断开', disconnect);
 act('#btnT2can', '读取 T2CAN', refreshT2can);
+on('#benchRead', 'click', () => refreshFeatures());
+for (let i = 0; i < 7; i++) {
+  on('#hilReq' + i, 'change', e => refreshFeatures([1 << i, Number(e.target.checked)]));
+}
+on('#hilTargetSave', 'click', () => {
+  const target = $('#benchTarget');
+  if (target.reportValidity()) refreshFeatures([0, target.valueAsNumber]);
+});
+on('#thermalEnabled', 'change', e => refreshThermal(e.target.checked));
+on('#thermalRead', 'click', () => refreshThermal());
+let thermalTimer;
+on('#thermalRate', 'change', e => {
+  clearInterval(thermalTimer);
+  const ms = Number(e.target.value);
+  if ([250, 500, 1000].includes(ms)) thermalTimer = setInterval(() => {
+    if (!S.busy && !$('#tab-t2can').hidden && document.visibilityState === 'visible') refreshThermal();
+  }, ms);
+});
 act('#btnRefresh', '刷新', () => refreshStatus(true));
 act('#btnCfgRead', '读取配置', cfgRead);
 act('#btnCfgWrite', '写入配置', cfgWrite);

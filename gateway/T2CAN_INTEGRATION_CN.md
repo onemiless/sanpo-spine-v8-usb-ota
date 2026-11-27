@@ -30,7 +30,7 @@ T2CAN 参考目录为 `/Users/mile/kimi/esp32`。该目录无 Git 元数据。�
 | Advanced EAP 自动转向灯，`can_runtime.h`、`vehicle_logic.h` | 标准 3/Y 的 Body+Chassis、Y L 的 Party+VH。行为码来自 Chassis `0x24A/8` 或相应 profile 的 Party 请求。依赖 NOA 新鲜度与稳定期、方向请求、取消暂停、驾驶员输入和发送载体。带拨杆路径涉及 `0x249/4`，另有按车型的拨杆替代路线。会生成或修改车侧帧。 | 启停、响应延迟、NOA 稳定期、取消暂停、发送模式、状态和计数。 | CAN1 只解码 `0x24A/8` 行为码。主动部分不可用。缺少在当前车型对 NOA、驾驶员优先、按键/拨杆变体以及与 C3 现有 CAN2 `0x249/4` 的仲裁、计数器和校验验证。 |
 | 电池预热，`preheat_runtime.h`、`preheat_pure.h` | 标准 3/Y Vehicle/Body A，Y L VH B。原车 `0x082/8` 或 HW4 `0x347/8` 用于识别请求类型。依赖 `0x332/6` mux0 包温、`0x212` BMS、`0x241` 冷却液、`0x252` 功率、`0x2E1` 加热状态等。原实现会周期发送，基本间隔 100 ms，还使用启动等待、冲突及关停条件。 | 功能入口、会话启停、目标温度、BMS/热管理、请求年龄和 TX 统计。 | CAN2 只解码 `0x332/6` mux0 原车平均包温。预热不可用。现有档案能看到 `0x347` 等原帧，需要当前车型可核验的请求/响应、功率与停机信号、原车帧仲裁及独立复核证据。 |
 | TLSSC Restore `0x331`，`vehicle_logic.h`、`web_api.h` | 标准 3/Y 的 Chassis B，当前参考另有 S/X profile 的 A 路径并要求 DLC8。标准分支 RX 检查标准数据帧和有效负载，随原帧改写并补发，依赖车型、独立 Restore 设置和 TX 门控。 | `bannedCar` 和 Restore 分开的设置。当前快照的 Restore 入口及 RX 函数未把 `bannedCar` 当作直接前置条件。 | CAN1 只观测 `0x331/6` 原车低六位，DLC6 来自档案。主动修改不可用。缺少当前车型的字节定义证据、目标 ECU 接受/共存实证和授权。 |
-| TLSSC 控制与道路限制，`vehicle_logic.h` | `0x3FD/8` mux0 的控制帧，依赖 AP、NOA、道路上下文 `0x238` 等。会随原帧合成车侧输出。 | TLSSC 启停、强制、快速路限制、NOA 限制、阻断及统计。 | 不可用。缺少按车型的道路/AP 有效性和控制帧冲突证据。FSD 位观测独立。 |
+| TLSSC 控制与道路限制，`vehicle_logic.h` | `0x3FD/8` mux0 的控制帧，依赖 AP、NOA、道路上下文 `0x238` 等。会随原帧合成车侧输出。 | 指定 fork 的 TLSSC 面板含 Enabled、Block on Highways、Pause TLSSC During NOA 三项，另有道路上下文状态。 | 不可用。缺少按车型的道路/AP 有效性和控制帧冲突证据。FSD 位观测独立。 |
 | FSD 可视化与环境模式，`fsdLabObserveStock` | 支持有 Chassis B 的非 S/X profile。`0x3FD/8` mux0 的可视化状态位，mux2 的环境模式；LAB、可选 AP 暂停、原帧新鲜度和共享发送路径决定回显。 | 可视化开关和值、环境值、AP 暂停、原值/年龄、成功和失败计数。 | CAN1 只解码 mux0 原位。主动回显和 mux2 编辑不可用。档案在两个端口都有此 ID，缺少车型级 AP 新鲜度、原车帧共存和实际显示效果验证。 |
 | Service Mode，`httpServiceModeSend` | 依赖 LAB 模式、可达的 Vehicle/Body 总线及 TX 门控。标准布局 A、Y L VH B。发一次 `0x339/8` 请求。 | 可用状态、总线、进入与退出。 | 不可用。CAN2 历史有原车 `0x339/8`，缺少有权限的车辆状态、原帧冲突、接收端响应及退出验证。 |
 | GPS 与道路上下文，`gps_pure.h`、`gpsStatsToJson` | CAN B 原车 `0x04F/8` 位置及 `0x2F8/8` 运动，GPS 页面本身只读。BLE 白名单还可带 `0x309`、`0x3D9` 原始记录。 | 位置、精度、速度、航向、年龄、NMEA/天线状态，另有 CH BLE 白名单。 | CAN1 解码 `0x2F8/8` 运动数据和有效性。`0x04F/8` 无样本，定位需要验证数据源或成对验证 `0x309/0x3D9` 定义。C3 定位消费未验证。 |
@@ -102,3 +102,64 @@ USB 按原 CDC 会话读每个字节并提交回复，在重枚举期间阻止�
 | `mcu2_collector.bin` | 31,956 B | 51,200 B | `da02f532b209708d648ce2431b4ab7d75adf5fba0d56620cc4f06ecbc625a05b` |
 
 FDCAN 中止是向控制器提交取消请求。物理故障中断可能落在 FIFO 提交期间。取消完成时间、总线上最后一帧以及满负载下的 SPI 延迟仍需台架测量。本次未刷机或连接设备。
+
+## v1.2.4 热管理监测与台架控制
+
+本版以 [onemiless/t2can-universal-unlock 的固定提交](https://github.com/onemiless/t2can-universal-unlock/tree/76fbaee0731edaadb501c7729ea3007a784a3a5b) 为移植基准（main，v3.30.3）。Studio 的「T2CAN」页提供两组独立操作。
+
+- 「监测热管理数据」使 MCU1 通过 SPI 选择 MCU2 CAN2 观测，显示 BMS 预热许可、加热状态、驻车加热功率上限、冷却液流量、前后电机加热功率。开关初始关闭，存于 MCU1 RAM。USB 命令 `T2CAN_THERMAL` 空载荷读取状态，一字节 0 或 1 设置监测。采样要求原 HW4 映射、镜像同步、车侧无 Bus-Off；样本 2 秒过期。网页支持手动及 250、500、1000 ms 刷新。基本快照沿用 43 字节版本 1。
+- 「MCU1 台架模拟」用 Web 输入驱动 MCU1 RAM 中的虚拟输出。模拟转向灯按两路方向输入处理同一会话：C3 同向接管只更新来源；异向接管改变方向；取消持续到两路均空闲。此仲裁仅适用于明确输入同一会话的模拟面板。模拟预热需要有效包温与 BMS 许可，达到目标或许可撤销即停，重新启动需要新的开启请求。模拟 FSD 可视化可设置 AP 激活期间暂停，模拟维修模式可切换进入与退出。所有模拟状态复位后清除。
+- Web Serial、WebUSB 和 Python 桥接共用 MCU1 回包。台架命令没有 CAN 发送调用，也不订阅实际 C3 请求。设备已有 Config v4、转发规则及逆向放行条件独立生效。升级需要两颗 MCU 均使用 v1.2.4 才能取得新增 SPI 观测。GPS 和变道意图没有单独页面。
+
+### 原版 TLSSC 需求（v1.2.4 基线）
+
+以同一固定提交的标准 HW4 Model Y 为目标。原版 v3.30.3 更新记录中另列的 Model YL 属于不同车型配置。
+
+| 原版 Web 选项 | 要确认的设备行为 |
+| --- | --- |
+| TLSSC Enabled | AP 条件满足时能区分开关设定与设备报告的 TLSSC 工作状态。 |
+| Block on Highways | 道路被确认为受控通行道路时可确认暂停，并显示道路判定是否有效。 |
+| Pause TLSSC During NOA | 可区分 Autosteer 和 NOA，在两者切换时确认暂停条件。 |
+| TLSSC Restore | 独立于进入或退出 Service Mode；需要目标设备对恢复结果的反馈。 |
+
+v1.2.4 的 CAN1 原车配置字段属于观测数据。v1.2.5 软件台架的请求和接收端回执见下节。
+
+## v1.2.5 软件仿真器接口（历史版本）
+
+Studio 的「软件仿真台架」面板分别显示 Web 请求、MCU1 计算的输出目标和接收进程最后报告的实际状态。MCU1 使用 USB 管理命令 `T2CAN_HIL`（0x0B），不占用四个车辆 CAN 端口。设备复位后设置全关、目标包温 40 °C。v1.2.4 的内部虚拟动作面板已由此接口取代。原有 CAN 观测、热管理监测和 Config v4 路由独立运行。
+
+| 输出键 | 仿真器收到的目标 |
+| --- | --- |
+| `preheat` | BMS 已许可且包温已知并低于目标时开启；达到目标、运行中丢失许可或温度就停止，恢复后需要重新请求 |
+| `visualization` | 请求开启且已知 AP 未激活时开启；AP 激活或状态未知时暂停 |
+| `service` | 仿真维修模式请求 |
+| `tlssc` | AP 已激活，且所选高速、NOA 暂停条件均明确未触发时开启 |
+| `block_highways`、`pause_noa` | 两个独立策略开关，参与 MCU1 的 TLSSC 输出计算 |
+| `restore` | 单独的仿真 Restore 请求，与 `service` 独立 |
+
+在连接 MCU1 的主机上运行随固件提供的 Studio 桥接（`python3 sanpo_gw_studio.py --port 8766`）。接收端可导入同目录的 `sanpo_gw_hil.SimulatorLink`，也可用 `python3 sanpo_gw_hil.py --studio-url http://127.0.0.1:8766` 进行逐行 JSON 交换。每行输入一次采样，每行输出一次完整目标。仿真器需实现以下接收循环，原有仅消费 CAN 的程序需接入此接口。
+
+1. 首次输入包含 `generation: 0`、`observed: {}`、`facts` 和 `temperature_c`。事实键为 `bms_permitted`、`ap_active`、`controlled_highway`、`noa_active`。未知事实省略或填 null，温度可为 −40 至 80 的整数或 null。
+2. 响应含 `generation`、`outputs`、`target_c` 和 `lease_ms`。将各输出作为仿真设备的**目标状态**，仅在状态改变时触发对应动作。
+3. 下一次交换带上已处理的版本号和仿真器**自行读取**的 `observed`。例如维修模式接受失败时回报 `{"service":false}`，没有测量来源时省略。不要用 `outputs` 填充 `observed`。Web 允许同时显示目标“开”和回报“关”。
+4. 同一进程串行交换，建议周期 250–500 ms。仿真器必须在距最近一次有效响应满 2000 ms 时自行撤销输出。MCU1 在下次处理请求时检查超时，撤销请求并清除回执。过期版本的回执不会确认新的设置。复位或断线重连后适配器重新握手。
+
+直接 HTTP 对接使用本机桥接的 `POST /api/t2can/simulator`，在上述输入中额外提供每轮运行唯一的非零 uint32 `session`。一个在线会话独占回报入口。网页的设置接口仅允许写单项请求或目标温度。
+
+## v1.2.6 独立网关框架
+
+接通板卡独立电源后，MCU1 在 USB 初始化之前从 Flash 加载路由及七项设置。用配套 Studio 连接 MCU1，在 T2CAN 页的「网关本地设置」逐项更改。Web 确认保存成功后可以拔掉 USB。版本 1.2.6 已移除模拟器回报和租约路径。
+
+每次实际变更将当前路由镜像和设置写到非活动配置槽，并做读回校验。相同设置跳过擦写。新增的八字节扩展位于原记录之后，旧记录加载为全关、目标温度 40 °C。扩展先写并验证，原记录随后提交。路由镜像仍为 984 字节。旧固件可以读原路由；降级后通过旧固件重写路由配置，将不保留新增设置。
+
+观察入口位于 `gateway/firmware/mcu1_gateway/gateway_hook.c`。正向在路由匹配后、CAN4 入队前调用。反向在匹配和限速通过后、本地 CAN3 或远端 SPI 发送队列入队前调用。目标口为最终物理端口，远端目标仍使用 CAN1 或 CAN2 编号。每次调用表示一次准备入队的尝试；队列满、后续超时或硬件发送失败仍可能发生。帧及设置按值传入，默认观察函数为空。七个设置仅提供给观察入口，当前固件沿用既有转发规则。
+
+macOS 本机编译与校验：
+
+```sh
+cd /Users/mile/Documents/ChatGPT/SMT32
+export PATH="/Applications/ArmGNUToolchain/15.2.rel1/arm-none-eabi/bin:$PATH"
+python3 gateway/tools/build_gw.py && python3 gateway/tools/verify_gw_elf.py
+```
+
+原始产物在 `gateway/build/mcu1_gateway/mcu1_gateway.bin` 和 `gateway/build/mcu2_collector/mcu2_collector.bin`。

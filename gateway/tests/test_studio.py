@@ -339,6 +339,23 @@ const link = new FrameLink(packet => {
     assert.match(status.textContent, expected);
     assert.equal(values.children.length, 0);
   }
+  S.api = {features: async inputs => {assert.deepEqual(inputs, [4, 1]); return [0, 4, 40, 2, 0, 0, 0];}};
+  await refreshFeatures([4, 1]);
+  assert.equal($('#hilReq2').checked, true);
+  assert.equal($('#benchTarget').value, '40');
+  assert.match($('#benchStatus').textContent, /Flash 已保存.*2/);
+  const payload = new Uint8Array(52);
+  payload.set([0, 1, 1, 1]);
+  S.api = {thermal: async enabled => { assert.equal(enabled, true); return payload; }};
+  await refreshThermal(true);
+  assert.equal($('#thermalEnabled').checked, true);
+  assert.equal($('#thermalValues').children.length, 12);
+  assert.match($('#thermalValues').children[5].textContent, /0 W/);
+  S.api = {thermal: async () => {throw new Error('UNKNOWN_CMD');}};
+  await refreshThermal();
+  assert.equal($('#thermalEnabled').disabled, true);
+  assert.equal($('#thermalValues').children.length, 0);
+  S.api = new DirectApi(link, 'USB');
   const image = new Uint8Array(984).fill(1);
   mode = 'commit-error';
   await assert.rejects(S.api.writeConfig(image), /CFG_COMMIT 失败/);
@@ -502,6 +519,17 @@ class BridgeTests(unittest.TestCase):
         self.assertEqual(status["signals"]["behavior"], {"age_ms": 25, "raw": 2, "detail": 0})
         self.assertIsNone(status["signals"]["visualization"])
         self.assertEqual(self.call("/api/t2can", {"enabled": True})[0], 404)
+        bench = "/api/features"
+        self.assertEqual(self.call(bench, {"inputs": [7, True]})[0], 400)
+        code, state = self.call(bench, {"bit": 4, "value": 1})
+        self.assertEqual((code, bytes.fromhex(state["payload"])[1]), (200, 4))
+        self.assertEqual(self.call(bench), (200, state))
+        path = "/api/t2can/thermal"
+        self.assertEqual(self.call(path, {"enabled": 1})[0], 400)
+        code, result = self.call(path, {"enabled": True})
+        self.assertEqual((code, bytes.fromhex(result["payload"])[3]), (200, 1))
+        self.assertEqual(self.call(path), (200, result))
+        self.assertEqual(self.call(path, {"enabled": False})[1]["payload"][6:8], "00")
         self.dev.t2can = None
         self.assertIn("UNKNOWN_CMD", self.call("/api/t2can")[1]["detail"])
         self.dev.t2can = bytes([0, 2, 1])

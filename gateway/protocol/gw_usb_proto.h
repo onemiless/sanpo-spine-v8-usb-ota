@@ -25,6 +25,8 @@ enum
   GW_CMD_BLACKBOX_READ = 0x06,  /* MCU1: start u16 -> GwBlackbox_EncodePage */
   GW_CMD_GET_FAULTS = 0x07,     /* MCU1: no payload -> GwFaultStore_EncodeReport */
   GW_CMD_GET_T2CAN = 0x08,      /* MCU1: no payload -> read-only GwT2can_Encode v1 */
+  GW_CMD_T2CAN_THERMAL = 0x09, /* MCU1: empty = read; [0/1] = disable/enable thermal monitoring in RAM */
+  GW_CMD_FEATURE_SETTINGS = 0x0C,     /* MCU1: local persistent feature preferences */
   GW_CMD_CFG_BEGIN = 0x10, GW_CMD_CFG_WRITE_CHUNK = 0x11, GW_CMD_CFG_COMMIT = 0x12,
   GW_CMD_CFG_ABORT = 0x13, GW_CMD_CFG_READ_CHUNK = 0x14,
   GW_CMD_ENTER_OTA = 0x20,

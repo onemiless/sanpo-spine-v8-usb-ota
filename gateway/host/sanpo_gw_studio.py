@@ -275,6 +275,8 @@ class Handler(BaseHTTPRequestHandler):
             "/api/status": lambda: s.run(lambda d: gp.decode_status(d.request("GET_STATUS"))),
             "/api/config": lambda: s.run(op_read_config),
             "/api/telemetry": lambda: s.run(op_telemetry),
+            "/api/features": lambda: s.run(lambda d: {"payload": d.request("FEATURE_SETTINGS").hex()}),
+            "/api/t2can/thermal": lambda: s.run(lambda d: {"payload": d.request("T2CAN_THERMAL").hex()}),
             "/api/t2can": lambda: s.run(lambda d: gp.decode_t2can(d.request("GET_T2CAN"))),
             "/api/faults": lambda: s.run(lambda d: gp.decode_faults(d.request("GET_FAULTS"))),
         })
@@ -304,10 +306,25 @@ class Handler(BaseHTTPRequestHandler):
         self.dispatch({
             "/api/connect": lambda b: {"ok": True, "port": s.connect(b.get("port", ""))},
             "/api/disconnect": lambda b: (s.disconnect(), {"ok": True})[1],
+            "/api/features": self.post_features,
+            "/api/t2can/thermal": self.post_thermal,
             "/api/config": lambda b: s.run(op_write_config(parse_config_body(b))),
             "/api/blackbox": self.post_blackbox,
             "/api/capture": self.post_capture,
         }, body)
+
+    def post_features(self, b):
+        if set(b) != {"bit", "value"} or any(type(v) is not int for v in b.values()):
+            raise ApiError(400, "expected integer bit and value")
+        bit, value = b["bit"], b["value"]
+        if not ((bit == 0 and 20 <= value <= 50) or (bit in (1, 2, 4, 8, 16, 32, 64) and value in (0, 1))):
+            raise ApiError(400, "invalid feature setting")
+        return self.server.session.run(lambda d: {"payload": d.request("FEATURE_SETTINGS", bytes([bit, value])).hex()})
+
+    def post_thermal(self, b):
+        if set(b) != {"enabled"} or type(b["enabled"]) is not bool:
+            raise ApiError(400, "expected boolean enabled")
+        return self.server.session.run(lambda d: {"payload": d.request("T2CAN_THERMAL", bytes([b["enabled"]])).hex()})
 
     def post_blackbox(self, b):
         op = b.get("op", "read")

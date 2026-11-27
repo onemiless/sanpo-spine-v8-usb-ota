@@ -18,6 +18,7 @@
 #include "gw_spi_link.h"
 #include "gw_telemetry.h"
 #include "gw_t2can.h"
+#include "gateway_hook.h"
 #include "usb_device.h"
 #include <string.h>
 
@@ -169,6 +170,33 @@ static uint16_t diag(uint8_t type, const uint8_t *p, uint16_t len, uint8_t *out)
     case GW_CMD_BLACKBOX_READ:
       if (len != 2U) break;
       return GwBlackbox_EncodePage(&s_bb, gw_get_u16(p), out);
+    case GW_CMD_FEATURE_SETTINGS:
+    {
+      if (!s_have_cfg) { out[0] = GW_ST_NO_CONFIG; return 1U; }
+      if (len)
+      {
+        if (len != 2U) break;
+        gw_feature_settings_t next = s_store.settings;
+        if (p[0] == 0U && p[1] >= 20U && p[1] <= 50U) next.target_c = p[1];
+        else if (p[0] && p[0] <= 64U && !(p[0] & (p[0] - 1U)) && p[1] <= 1U)
+          next.enabled_mask = p[1] ? next.enabled_mask | p[0] : next.enabled_mask & (uint8_t)~p[0];
+        else break;
+        if (GwFlashStore_SaveSettings(&s_store, s_image, next) != GW_STORE_OK)
+        {
+          s_have_cfg = GwFlashStore_Load(&s_store, &g_gw_flash_stm32_ops, &s_cfg, s_image) == GW_STORE_OK;
+          apply_config();
+          out[0] = GW_ST_FLASH_ERROR;
+          return 1U;
+        }
+      }
+      out[0] = GW_ST_OK;
+      out[1] = s_store.settings.enabled_mask;
+      out[2] = s_store.settings.target_c;
+      gw_put_u32(out + 3, s_store.generation);
+      return 7U;
+    }
+    case GW_CMD_T2CAN_THERMAL:
+      return GwT2can_Thermal(&s_t2can, p, len, HAL_GetTick(), t2can_available(), out);
     case GW_CMD_GET_T2CAN:
       if (len) break;
       GwT2can_Encode(&s_t2can, HAL_GetTick(), t2can_available(), out);
@@ -196,7 +224,7 @@ static void process_car(const gw_can_frame_t *f, uint32_t now_ms)
     s_map_epoch++;
     GwT2can_Tick(&s_t2can, now_ms, 0);
   }
-  if (GwT2can_Wants(f) && t2can_available()) GwT2can_Observe(&s_t2can, f, now_ms, GwBoard_Micros());
+  if (GwT2can_Wants(f, s_t2can.thermal_enabled) && t2can_available()) GwT2can_Observe(&s_t2can, f, now_ms, GwBoard_Micros());
   if (!s_have_cfg || !GwIdFilter_Has(s_id_filter, f)) return;
   GwBlackbox_Record(&s_bb, f);
   if (s_line.state != GW_LINE_IDENTIFIED) return;
@@ -205,6 +233,7 @@ static void process_car(const gw_can_frame_t *f, uint32_t now_ms)
   if (m != GW_MODE_FORWARD_ACTIVE && m != GW_MODE_BIDIR_ACTIVE) return;
   gw_can_frame_t out;
   if (GwRouter_Forward(&s_cfg, s_line.bus_of_port, f, &out, &s_router) < 0) return;
+  GwGateway_Observe(out, out.port, s_store.settings);
   if (GwRing_Push(&s_tx_ring, &out) != 0) s_router.tx_drops++;
 }
 
@@ -218,6 +247,7 @@ static void process_c3(const gw_can_frame_t *f)
   if (ri == GW_REV_NO_MATCH) return;
   if (ri < 0) { s_router.rev_rejected++; return; }
   if (!GwRevLimiter_Allow(&s_rev_lim, (unsigned)ri, f->ts_us)) { s_router.rev_drops++; return; }
+  GwGateway_Observe(out, out.port, s_store.settings);
   if (GwRing_Push(out.port == GW_PORT_CAN3 ? &s_can3_tx_ring : &s_rev_spi_ring, &out) != 0)
   {
     s_router.rev_drops++;
@@ -340,6 +370,7 @@ int main(void)
       if (s_line.state == GW_LINE_IDENTIFIED) memcpy(s_spi.port_of_bus, s_line.port_of_bus, 3);
       else memset(s_spi.port_of_bus, 0, 3);
       s_spi.drops = s_can3_ring.drops + s_c3rx_ring.drops + s_spi_ring.drops;
+      s_spi.thermal_enabled = s_t2can.thermal_enabled;
       s_spi.capture_all = (GwMgmt_CaptureMask() & ((1U << GW_PORT_CAN1) | (1U << GW_PORT_CAN2))) ? 1U : 0U;
       s_spi.health = (uint8_t)((s_can3.bus_off ? GW_HEALTH_BUSOFF_A : 0U) | (s_c3.bus_off ? GW_HEALTH_BUSOFF_B : 0U) |
                                (s_have_cfg ? GW_HEALTH_CFG_VALID : 0U));

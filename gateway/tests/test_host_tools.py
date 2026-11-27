@@ -38,6 +38,8 @@ class MockDevice(threading.Thread):
         self.role, self.serial, self.v83, self.state_dir = role, serial, v83, state_dir
         self.streamed = list(streamed)
         self.image, self.session, self.readback_override = None, None, None
+        self.bench = bytearray([0, 0, 40, 1, 0, 0, 0])
+        self.thermal = False
         self.t2can = bytes([0, 1, 1]) + struct.pack("<HIH", 25, 2, 0) + struct.pack("<HIH", 0xFFFF, 0, 0) * 4
         self.capture = False
         self.ota_requested = False
@@ -80,6 +82,18 @@ class MockDevice(threading.Thread):
             if self.role != 1:
                 return self.reply(cmd, seq, bytes([6]))
             self.reply(cmd, seq, self.diag(cmd, p))
+        elif cmd == gp.CMD["FEATURE_SETTINGS"]:
+            if self.role != 1:
+                return self.reply(cmd, seq, bytes([6]))
+            if p == bytes([4, 1]):
+                self.bench[1] = 4
+            self.reply(cmd, seq, bytes(self.bench))
+        elif cmd == gp.CMD["T2CAN_THERMAL"]:
+            if self.role != 1:
+                return self.reply(cmd, seq, bytes([6]))
+            if p:
+                self.thermal = bool(p[0])
+            self.reply(cmd, seq, bytes([0, 1, 1, self.thermal]) + struct.pack("<HIH", 0xffff, 0, 0) * 6)
         elif cmd == gp.CMD["GET_T2CAN"]:
             if self.t2can is None:
                 self.send(gp.encode_frame(gp.RSP_ERROR, seq, bytes([3, cmd])))

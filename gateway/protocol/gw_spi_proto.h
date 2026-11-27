@@ -43,6 +43,7 @@ enum { GW_SPI_OK = 0, GW_SPI_E_MAGIC = -1, GW_SPI_E_VERSION = -2, GW_SPI_E_CRC =
 #define GW_HEALTH_DROPPED    0x10U /* at least one frame dropped since boot */
 #define GW_HEALTH_CFG_VALID  0x20U
 #define GW_HEALTH_BACKLOG    0x40U /* slave has more frames queued: master should poll sooner */
+#define GW_SPI_FLAG_THERMAL     0x04U /* master requests thermal observations from CAN2 */
 #define GW_SPI_FLAG_SYNCED      0x01U /* master: ack_seq is meaningful */
 #define GW_SPI_FLAG_CAPTURE_ALL 0x02U /* master: USB capture includes CAN1/CAN2 -> slave sends every frame */
 #define GW_SPI_SLAVE_FLAG_TX_A  0x01U /* slave: FDCAN1 (CAN1) in normal (TX-capable) mode */
@@ -83,6 +84,7 @@ typedef struct
   uint8_t mirror_image[GW_CFG_IMAGE_SIZE];
   uint8_t mirror_valid, send_cfg_ack;
   uint32_t mirror_hash, master_map_epoch;
+  uint8_t thermal_enabled;
   uint8_t capture_all; /* last GW_SPI_FLAG_CAPTURE_ALL seen from the master */
   /* Selective filter (built from the mirror on first use after every config change) */
   uint8_t id_filter[GW_ID_FILTER_BYTES];
@@ -114,7 +116,7 @@ typedef struct
   uint16_t expect_seq, tx_seq;
   const uint8_t *cfg_image; /* active config image to mirror to MCU2, NULL = none */
   uint32_t cfg_hash, sync_hash, map_epoch, drops;
-  uint8_t mode, health, capture_all;
+  uint8_t mode, health, capture_all, thermal_enabled;
   /* Last valid slave status */
   uint8_t slave_seen, slave_health, slave_mode;
   uint16_t slave_cfg_progress, err_streak;

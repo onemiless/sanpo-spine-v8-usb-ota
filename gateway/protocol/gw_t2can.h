@@ -6,6 +6,7 @@
 
 #define GW_T2CAN_DAS_CONFIG_ID 0x331U
 #define GW_T2CAN_SIGNALS 5U
+#define GW_THERMAL_SIGNALS 6U
 #define GW_T2CAN_STATUS_SIZE (3U + GW_T2CAN_SIGNALS * 8U)
 
 typedef struct
@@ -17,10 +18,12 @@ typedef struct
 
 typedef struct
 {
-  gw_t2can_sample_t samples[GW_T2CAN_SIGNALS];
+  gw_t2can_sample_t samples[GW_T2CAN_SIGNALS + GW_THERMAL_SIGNALS];
+  uint8_t thermal_enabled;
 } gw_t2can_t;
 
-int GwT2can_Wants(const gw_can_frame_t *f);
+int GwT2can_Wants(const gw_can_frame_t *f, uint8_t thermal_enabled);
+uint16_t GwT2can_Thermal(gw_t2can_t *ctx, const uint8_t *payload, uint16_t len, uint32_t now_ms, int available, uint8_t *out);
 void GwT2can_Observe(gw_t2can_t *ctx, const gw_can_frame_t *f, uint32_t now_ms, uint32_t now_us);
 void GwT2can_Tick(gw_t2can_t *ctx, uint32_t now_ms, int available);
 void GwT2can_Encode(const gw_t2can_t *ctx, uint32_t now_ms, int available, uint8_t *out);

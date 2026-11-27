@@ -163,6 +163,8 @@ static void handle_frame(const gw_usb_msg_t *m)
     case GW_CMD_BLACKBOX_CTRL:
     case GW_CMD_BLACKBOX_READ:
     case GW_CMD_GET_FAULTS:
+    case GW_CMD_FEATURE_SETTINGS:
+    case GW_CMD_T2CAN_THERMAL:
     case GW_CMD_GET_T2CAN:
       if (!s_hooks->diag) { reply_status(m->type, m->seq, GW_ST_NOT_SUPPORTED); break; }
       reply((uint8_t)(m->type | GW_RSP_FLAG), m->seq, s_payload, s_hooks->diag(m->type, p, m->len, s_payload));

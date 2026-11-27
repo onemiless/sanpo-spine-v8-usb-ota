@@ -3,7 +3,7 @@
 #include "gw_crc.h"
 #include <string.h>
 
-#if (GW_SLOT_SIZE % 8U) != 0U || GW_SLOT_SIZE > GW_FLASH_PAGE_SIZE
+#if (GW_SLOT_SIZE % 8U) != 0U || GW_SLOT_RECORD_SIZE > GW_FLASH_PAGE_SIZE
 #error "Config slot must be doubleword aligned and fit one 2 KiB page"
 #endif
 
@@ -17,6 +17,10 @@ int GwFlash_RangeWritable(uint32_t addr, uint32_t len)
 
 static int slot_valid(const uint8_t *s, gw_config_t *cfg)
 {
+  const uint8_t *ext = s + GW_SLOT_SIZE;
+  int legacy = gw_get_u32(ext) == UINT32_MAX && gw_get_u32(ext + 4) == UINT32_MAX;
+  if (!legacy && (gw_get_u16(ext) != 0x5301U || ext[2] > 127U || ext[3] < 20U || ext[3] > 50U ||
+                  gw_get_u32(ext + 4) != GwCrc32(s, GW_SLOT_SIZE + 4U))) return 0;
   return gw_get_u32(s) == GW_SLOT_MAGIC && gw_get_u32(s + 8U + GW_CFG_IMAGE_SIZE) == 0U &&
          GwCrc32(s, GW_SLOT_SIZE - 4U) == gw_get_u32(s + GW_SLOT_SIZE - 4U) &&
          GwConfig_Parse(s + 8, GW_CFG_IMAGE_SIZE, cfg) == GW_CFG_OK;
@@ -31,23 +35,26 @@ int GwFlashStore_Load(gw_flash_store_t *st, const gw_flash_ops_t *ops, gw_config
   st->ops = ops;
   st->active_slot = -1;
   st->generation = 0U;
+  st->settings = GW_FEATURE_SETTINGS_DEFAULT;
   for (int i = 0; i < 2; i++)
   {
-    if (ops->read(ops->ctx, slot_addr[i], st->slot_buf, GW_SLOT_SIZE) != 0) continue;
+    if (ops->read(ops->ctx, slot_addr[i], st->slot_buf, GW_SLOT_RECORD_SIZE) != 0) continue;
     valid[i] = slot_valid(st->slot_buf, &parsed);
     gen[i] = gw_get_u32(st->slot_buf + 4);
   }
   int pick = (valid[0] && valid[1]) ? ((int32_t)(gen[1] - gen[0]) > 0 ? 1 : 0) : (valid[1] ? 1 : (valid[0] ? 0 : -1));
   if (pick < 0) return GW_STORE_EMPTY;
-  if (ops->read(ops->ctx, slot_addr[pick], st->slot_buf, GW_SLOT_SIZE) != 0 || !slot_valid(st->slot_buf, cfg))
+  if (ops->read(ops->ctx, slot_addr[pick], st->slot_buf, GW_SLOT_RECORD_SIZE) != 0 || !slot_valid(st->slot_buf, cfg))
     return GW_STORE_EMPTY;
   memcpy(image, st->slot_buf + 8, GW_CFG_IMAGE_SIZE);
+  const uint8_t *ext = st->slot_buf + GW_SLOT_SIZE;
+  if (gw_get_u16(ext) == 0x5301U) st->settings = (gw_feature_settings_t){ext[2], ext[3]};
   st->active_slot = (int8_t)pick;
   st->generation = gen[pick];
   return GW_STORE_OK;
 }
 
-int GwFlashStore_Save(gw_flash_store_t *st, const uint8_t image[GW_CFG_IMAGE_SIZE])
+static int save(gw_flash_store_t *st, const uint8_t image[GW_CFG_IMAGE_SIZE], gw_feature_settings_t settings)
 {
   static gw_config_t check;
   if (!st->ops || GwConfig_Parse(image, GW_CFG_IMAGE_SIZE, &check) != GW_CFG_OK) return GW_STORE_E_CONFIG;
@@ -62,12 +69,37 @@ int GwFlashStore_Save(gw_flash_store_t *st, const uint8_t image[GW_CFG_IMAGE_SIZ
   memcpy(st->slot_buf + 8, image, GW_CFG_IMAGE_SIZE);
   gw_put_u32(st->slot_buf + GW_SLOT_SIZE - 4U, GwCrc32(st->slot_buf, GW_SLOT_SIZE - 4U));
 
+  uint8_t *ext = st->slot_buf + GW_SLOT_SIZE;
+  gw_put_u16(ext, 0x5301U);
+  ext[2] = settings.enabled_mask;
+  ext[3] = settings.target_c;
+  gw_put_u32(ext + 4, GwCrc32(st->slot_buf, GW_SLOT_SIZE + 4U));
+
   if (st->ops->erase_page(st->ops->ctx, addr) != 0) return GW_STORE_E_IO;
+  /* A torn update cannot masquerade as a legacy slot with an erased extension. */
+  if (st->ops->program(st->ops->ctx, addr + GW_SLOT_SIZE, ext, 8U) != 0) return GW_STORE_E_IO;
+  if (st->ops->read(st->ops->ctx, addr + GW_SLOT_SIZE, st->verify_buf, 8U) != 0 ||
+      memcmp(ext, st->verify_buf, 8U) != 0) return GW_STORE_E_VERIFY;
   if (st->ops->program(st->ops->ctx, addr, st->slot_buf, GW_SLOT_SIZE) != 0) return GW_STORE_E_IO;
-  if (st->ops->read(st->ops->ctx, addr, st->verify_buf, GW_SLOT_SIZE) != 0 ||
-      memcmp(st->verify_buf, st->slot_buf, GW_SLOT_SIZE) != 0)
+  if (st->ops->read(st->ops->ctx, addr, st->verify_buf, GW_SLOT_RECORD_SIZE) != 0 ||
+      memcmp(st->verify_buf, st->slot_buf, GW_SLOT_RECORD_SIZE) != 0)
     return GW_STORE_E_VERIFY;
   st->active_slot = (int8_t)target;
   st->generation = generation;
+  st->settings = settings;
   return GW_STORE_OK;
+}
+
+int GwFlashStore_Save(gw_flash_store_t *st, const uint8_t image[GW_CFG_IMAGE_SIZE])
+{
+  return save(st, image, st->settings);
+}
+
+int GwFlashStore_SaveSettings(gw_flash_store_t *st, const uint8_t image[GW_CFG_IMAGE_SIZE], gw_feature_settings_t settings)
+{
+  if (st->active_slot < 0 || settings.enabled_mask > 127U || settings.target_c < 20U || settings.target_c > 50U)
+    return GW_STORE_E_CONFIG;
+  if (settings.enabled_mask == st->settings.enabled_mask && settings.target_c == st->settings.target_c)
+    return GW_STORE_OK;
+  return save(st, image, settings);
 }

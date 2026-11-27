@@ -116,6 +116,7 @@ static void slave_invalidate_rev(gw_spi_slave_t *s)
 void GwSpiSlave_TransportError(gw_spi_slave_t *s)
 {
   s->rx_err++;
+  s->thermal_enabled = 0U;
   s->master_mode = GW_MODE_SAFE_LISTEN;
   s->master_hash = 0U;
   s->master_map_epoch = 0U;
@@ -142,6 +143,7 @@ void GwSpiSlave_Receive(gw_spi_slave_t *s, const uint8_t in[GW_SPI_XFER_SIZE], u
   s->master_mode = h.mode;
   s->master_hash = h.config_hash;
   memcpy(s->master_port_of_bus, map, sizeof(map));
+  s->thermal_enabled = (h.flags & GW_SPI_FLAG_THERMAL) != 0U;
   s->capture_all = (h.flags & GW_SPI_FLAG_CAPTURE_ALL) ? 1U : 0U;
   if (h.msg_type == GW_SPI_MSG_CFG_SYNC) slave_cfg_chunk(s, in + GW_SPI_HDR_SIZE);
   if (h.msg_type == GW_SPI_MSG_REV_TX) slave_rev_tx(s, &h, in + GW_SPI_HDR_SIZE);
@@ -212,7 +214,7 @@ int GwSpiSlave_Offer(gw_spi_slave_t *s, const gw_can_frame_t *f)
       GwConfig_BuildIdFilter(&s->mirror, s->id_filter);
       s->filter_hash = s->mirror_hash;
     }
-    if (!GwIdFilter_Has(s->id_filter, f) && !GwT2can_Wants(f)) { s->filtered++; return 0; }
+    if (!GwIdFilter_Has(s->id_filter, f) && !GwT2can_Wants(f, s->thermal_enabled)) { s->filtered++; return 0; }
   }
   return GwRing_Push(s->tx_ring, f) == 0 ? 1 : -1;
 }
@@ -299,7 +301,7 @@ void GwSpiMaster_Build(gw_spi_master_t *m, uint8_t out[GW_SPI_XFER_SIZE], uint32
   h.health = m->health;
   h.mode = m->mode;
   h.ack_seq = (uint16_t)(m->expect_seq - 1U);
-  h.flags = (uint8_t)((m->synced ? GW_SPI_FLAG_SYNCED : 0U) | (m->capture_all ? GW_SPI_FLAG_CAPTURE_ALL : 0U));
+  h.flags = (uint8_t)((m->thermal_enabled ? GW_SPI_FLAG_THERMAL : 0U) | (m->synced ? GW_SPI_FLAG_SYNCED : 0U) | (m->capture_all ? GW_SPI_FLAG_CAPTURE_ALL : 0U));
   h.aux = GwSpi_PackMap(m->port_of_bus);
   int rev = master_rev_prepare(m, now_us);
   if (m->cfg_image && m->slave_seen && m->slave_hash != m->cfg_hash)
