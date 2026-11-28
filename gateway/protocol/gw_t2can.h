@@ -5,6 +5,10 @@
 #include "gw_types.h"
 
 #define GW_T2CAN_DAS_CONFIG_ID 0x331U
+static inline int GwT2can_IsRestoreFrame(const gw_can_frame_t *f)
+{
+  return f->port == GW_PORT_CAN1 && f->id == GW_T2CAN_DAS_CONFIG_ID && f->dlc == 6U && f->flags == 0;
+}
 #define GW_T2CAN_SIGNALS 5U
 #define GW_THERMAL_SIGNALS 6U
 #define GW_T2CAN_STATUS_SIZE (3U + GW_T2CAN_SIGNALS * 8U)

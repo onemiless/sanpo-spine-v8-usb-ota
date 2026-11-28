@@ -20,6 +20,7 @@ enum
   GW_LINE_IDENTIFIED = 2,
   GW_LINE_AMBIGUOUS = 3,    /* cross-bus hits on a port, or two ports claim one logical bus */
   GW_LINE_INCOMPLETE = 4,   /* at least one car port silent or not (yet) qualified */
+  GW_LINE_CAN1_ISOLATED = 6, /* previous map retained only for CAN2 and CAN3 forward traffic */
   GW_LINE_MISMATCH = 5      /* bijection found but differs from configured expected_port_map */
 };
 
@@ -39,6 +40,7 @@ typedef struct
 
 void GwLineId_Init(gw_line_id_t *ctx, const gw_config_t *cfg, uint32_t now_ms); /* cfg may be NULL */
 void GwLineId_Restart(gw_line_id_t *ctx, uint32_t now_ms);
+void GwLineId_IsolateCan1(gw_line_id_t *ctx, uint32_t now_ms);
 void GwLineId_Observe(gw_line_id_t *ctx, const gw_can_frame_t *f, uint32_t now_ms);
 uint8_t GwLineId_Tick(gw_line_id_t *ctx, uint32_t now_ms);
 

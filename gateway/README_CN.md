@@ -95,6 +95,16 @@ gcc -std=gnu11 -Wall -Wextra -Werror -fsanitize=address,undefined -Igateway/prot
 python3 -m unittest discover -s gateway/tests -v
 ```
 
+### CAN1 故障诊断与隔离
+
+MCU2 在 RAM 中各保留本次上电首次 error-passive 和首次 bus-off 的时间、PSR、ECR 和当时仍待发的硬件槽位 ID。读取不会清除记录，重启会清除。待发 ID 只能说明该帧在队列中。
+
+```sh
+python3 gateway/host/sanpo_gw_cli.py --serial 206C387F4B4B can1-errors
+```
+
+MCU1 已确认映射且 SPI 配置同步时，单独 CAN1 bus-off 进入 `CAN1_ISOLATED`。清掉原 CAN4 待发队列后，只允许 CAN2、CAN3 的现有正向路由。CAN1 退出 bus-off 后需在两秒识别窗口内重新满足原指纹条件，才重新开放 CAN1 和反向发送。出现相矛盾的指纹、第二个故障端口或失去配置同步时，撤销保留映射。
+
 ## Phase 0：标定与 USB OTA（Mac，Route A）
 
 1. 标定，每颗 MCU 执行一次。工具会把 12 位序列号与角色绑定写入 `gateway/host/devices.json`，与已有绑定冲突时拒绝写入。V83 管理口为 `…2`，网关固件的单 CDC 口为 `…1`。
@@ -120,6 +130,8 @@ python3 -m unittest discover -s gateway/tests -v
    python3 gateway/host/sanpo_gw_ota.py flash --role mcu1 --bin gateway/build/mcu1_gateway/mcu1_gateway.bin
    python3 gateway/host/sanpo_gw_ota.py flash --role mcu2 --bin gateway/build/mcu2_collector/mcu2_collector.bin
    ```
+
+   若 MCU2 应答后 DFU 不枚举，已校准的双网关可在 MCU2 的 flash 命令后附加 `--park-mcu1`。先释放 Studio 的管理口。工具临时让 MCU1 进入 ROM，验证 MCU2 上 SPI 已静默，再按序列号刷 MCU2；结束或刷写报错时让 MCU1 返回原应用。此过程会短暂停止网关转发，请在隔离台架使用。
 
    工具按以下顺序执行：
    1. 校验 `.bin` 不超过 106496 字节且向量表有效，并拒绝角色不符的镜像。

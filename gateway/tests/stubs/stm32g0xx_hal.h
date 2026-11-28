@@ -3,8 +3,12 @@
 
 #include <stdint.h>
 
-typedef struct {uint32_t dummy;} FDCAN_GlobalTypeDef;
-typedef struct {uint32_t dummy;} FDCAN_HandleTypeDef;
+typedef struct {uint32_t TXEFS;} FDCAN_GlobalTypeDef;
+typedef struct {FDCAN_GlobalTypeDef *Instance;} FDCAN_HandleTypeDef;
+typedef struct {uint32_t MessageMarker;} FDCAN_TxEventFifoTypeDef;
+#define FDCAN_TXEFS_EFFL 1U
+#define HAL_OK 0
+int HAL_FDCAN_GetTxEvent(FDCAN_HandleTypeDef *, FDCAN_TxEventFifoTypeDef *);
 #define FDCAN1 ((FDCAN_GlobalTypeDef *)0)
 #define FDCAN2 ((FDCAN_GlobalTypeDef *)0)
 

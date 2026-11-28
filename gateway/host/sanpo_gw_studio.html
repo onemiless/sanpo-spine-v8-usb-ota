@@ -357,15 +357,22 @@ tr.conflict td { background: rgba(255, 92, 92, .08); }
     <p id="benchStatus" role="status">未连接网关</p>
     <fieldset id="benchControls" disabled>
       <legend>Flash 配置</legend>
-      <p class="muted">每次更改后自动保存。离线台架使用 bench_can4 版 rev5。CAN1–3 只监听；CAN4 单独接台架接收器，输出改写结果，无需 C3。</p>
+      <p class="muted">每次更改后自动保存。实车与 C3 共存请刷入 rev5_car_tx（CAN1 Chassis / CAN2 Vehicle 车侧发送，CAN3 只听，C3 正反向规则保持不变）；离线台架仍可使用 bench_can4 版 rev5。</p>
       <table><thead><tr><th>功能</th><th>已保存</th></tr></thead><tbody>
-        <tr><th scope="row">电池预热</th><td><input type="checkbox" id="hilReq0" aria-label="电池预热 请求"></td></tr>
+        <tr><th scope="row">电池预热（BMS 联锁）</th><td><input type="checkbox" id="hilReq0" aria-label="电池预热 请求"></td></tr>
         <tr><th scope="row">FSD 可视化</th><td><input type="checkbox" id="hilReq1" aria-label="FSD 可视化 请求"></td></tr>
         <tr><th scope="row">Service Mode</th><td><input type="checkbox" id="hilReq2" aria-label="Service Mode 请求"></td></tr>
         <tr><th scope="row">TLSSC Enabled</th><td><input type="checkbox" id="hilReq3" aria-label="TLSSC Enabled 请求"></td></tr>
         <tr><th scope="row">Block on Highways</th><td><input type="checkbox" id="hilReq4" aria-label="Block on Highways 请求"></td></tr>
         <tr><th scope="row">Pause TLSSC During NOA</th><td><input type="checkbox" id="hilReq5" aria-label="Pause TLSSC During NOA 请求"></td></tr>
         <tr><th scope="row">TLSSC Restore</th><td><input type="checkbox" id="hilReq6" aria-label="TLSSC Restore 请求"></td></tr>
+        <tr><th scope="row">EU Unlock / R79 + Summon ±85 m</th><td><input type="checkbox" id="hilReq7" aria-label="R79 解锁 请求"></td></tr>
+        <tr><th scope="row">SmartSummonOnly Force 0</th><td><input type="checkbox" id="hilReq8" aria-label="Summon Force 0 请求"></td></tr>
+        <tr><th scope="row">FSD 可视化 AP 自动暂停</th><td><input type="checkbox" id="hilReq9" aria-label="FSD AP 暂停 请求"></td></tr>
+        <tr><th scope="row">Auto Lane Change Enable (0x293)</th><td><input type="checkbox" id="hilReq10" aria-label="自动变道启用 请求"></td></tr>
+        <tr><th scope="row">Confirm-Free 免确认变道 (0x3F8)</th><td><input type="checkbox" id="hilReq11" aria-label="免确认变道 请求"></td></tr>
+        <tr><th scope="row">Off-Highway ALC 非高速变道 (0x3F8)</th><td><input type="checkbox" id="hilReq12" aria-label="非高速变道 请求"></td></tr>
+        <tr><th scope="row">ULC 盲区模式 (0x3F8)</th><td><select id="hilBlindSpot" aria-label="ULC 盲区模式"><option value="0">原厂 (STOCK)</option><option value="1">Standard (raw 0)</option><option value="2">Aggressive (raw 1)</option><option value="3">Mad Max (raw 2)</option></select></td></tr>
       </tbody></table>
       <label>预热停止温度 °C <input type="number" id="benchTarget" min="20" max="50" value="40" step="1" required></label>
       <button id="hilTargetSave">设置温度</button>
@@ -415,7 +422,7 @@ var GW = (function () {
   const MODES = { 0: 'SAFE_UNCONFIGURED', 1: 'SAFE_LISTEN', 2: 'FORWARD_ACTIVE', 3: 'BIDIR_ACTIVE' };
   const FAULT_REASONS = { 0: 'NONE', 1: 'BUS_OFF', 2: 'LINE_AMBIGUOUS', 3: 'LINE_MISMATCH', 0x10: 'MANUAL' };
   const BB_OPS = { freeze: 1, resume: 2, clear: 3 };
-  const LINE_STATES = { 0: 'UNCONFIGURED', 1: 'PENDING', 2: 'IDENTIFIED', 3: 'AMBIGUOUS', 4: 'INCOMPLETE', 5: 'MISMATCH' };
+  const LINE_STATES = { 0: 'UNCONFIGURED', 1: 'PENDING', 2: 'IDENTIFIED', 3: 'AMBIGUOUS', 4: 'INCOMPLETE', 5: 'MISMATCH', 6: 'CAN1_ISOLATED' };
   const BUSES = { CAN1: 1, CAN2: 2, CAN3: 3, CAN4: 4, LOGICAL_BUS_1: 0x11, LOGICAL_BUS_2: 0x12, LOGICAL_BUS_3: 0x13 };
   const BUS_NAMES = {};
   for (const k of Object.keys(BUSES)) BUS_NAMES[BUSES[k]] = k;
@@ -733,6 +740,12 @@ var GW = (function () {
     if (p.length >= 71) Object.assign(st, { forwarded: rd32(p, 59), remapped: rd32(p, 63), tx_drops: rd32(p, 67) });
     if (p.length >= STATUS_SIZE) Object.assign(st, { rev_forwarded: rd32(p, 71), rev_remapped: rd32(p, 75), rev_drops: rd32(p, 79),
       rev_rejected: rd32(p, 83), car_tx_ports: portList(p[87], 3) });
+    if (p.length >= 124) {
+      const keys = ['rx','blocked','unchanged','required','queued','expired','full','hw_submit','hw_done'];
+      if (p.length >= 132) keys.push('lat_last_us', 'lat_max_us');
+      if (p.length >= 148) keys.push('spi_unconfirmed','abort_requested','hw_cancelled','abort_unknown');
+      st.restore = Object.fromEntries(keys.map((name, i) => [name, rd32(p, 88 + 4 * i)]));
+    }
     return st;
   }
   function decodeT2can(p) {
@@ -933,7 +946,10 @@ class DirectApi {
   async identity() { return GW.decodeIdentity(await this.req('GET_IDENTITY')); }
   async status() { return GW.decodeStatus(await this.req('GET_STATUS')); }
   async t2can() { return GW.decodeT2can(await this.req('GET_T2CAN')); }
-  features(inputs = []) { return this.req('FEATURE_SETTINGS', inputs); }
+  features(inputs = []) {
+    const p = inputs.length === 2 && inputs[0] > 128 ? [inputs[0] & 0xFF, inputs[0] >> 8, inputs[1]] : inputs;
+    return this.req('FEATURE_SETTINGS', p);
+  }
   thermal(enabled) { return this.req('T2CAN_THERMAL', enabled === undefined ? [] : [Number(enabled)]); }
   async readConfig() {
     let img = new Uint8Array(0), total = GW.CFG_IMAGE_SIZE;
@@ -1685,11 +1701,13 @@ async function refreshThermal(enabled) {
   }
 }
 
+const FEAT_COUNT = 13;
 function clearFeatures() {
   $('#benchControls').disabled = true;
-  for (let i = 0; i < 7; i++) {
+  for (let i = 0; i < FEAT_COUNT; i++) {
     $('#hilReq' + i).indeterminate = true;
   }
+  $('#hilBlindSpot').value = '0';
 }
 
 async function refreshFeatures(inputs) {
@@ -1703,12 +1721,15 @@ async function refreshFeatures(inputs) {
     if (api !== S.api) return;
     if (p.length === 1 && p[0] === 6) throw new Error('请连接 MCU1');
     if (p.length === 1) throw new Error(GW.statusName(p[0]));
-    if (p.length !== 7 || p[0] !== 0 || p[1] > 127 || p[2] < 20 || p[2] > 50)
+    if ((p.length !== 7 && p.length !== 8) || p[0] !== 0 || p[2] < 20 || p[2] > 50)
       throw new Error('配置回包格式错误');
-    for (let i = 0; i < 7; i++) {
+    const mask = p[1] | ((p.length === 8 ? p[7] : 0) << 8);
+    if (mask > 0x7FFF) throw new Error('配置回包格式错误');
+    for (let i = 0; i < FEAT_COUNT; i++) {
       $('#hilReq' + i).indeterminate = false;
-      $('#hilReq' + i).checked = !!(p[1] & (1 << i));
+      $('#hilReq' + i).checked = !!(mask & (1 << i));
     }
+    $('#hilBlindSpot').value = String((mask >> 13) & 3);
     $('#benchTarget').value = String(p[2]);
     status.textContent = 'Flash 已保存 · 代次 ' + GW.rd32(p, 3);
     controls.disabled = false;
@@ -1742,9 +1763,10 @@ act('#btnBridge', '连接', connectBridge);
 act('#btnDisconnect', '断开', disconnect);
 act('#btnT2can', '读取 T2CAN', refreshT2can);
 on('#benchRead', 'click', () => refreshFeatures());
-for (let i = 0; i < 7; i++) {
+for (let i = 0; i < FEAT_COUNT; i++) {
   on('#hilReq' + i, 'change', e => refreshFeatures([1 << i, Number(e.target.checked)]));
 }
+on('#hilBlindSpot', 'change', e => refreshFeatures([0x6000, Number(e.target.value)]));
 on('#hilTargetSave', 'click', () => {
   const target = $('#benchTarget');
   if (target.reportValidity()) refreshFeatures([0, target.valueAsNumber]);

@@ -13,6 +13,8 @@ Moving a board away from its Phase 1 provisional role needs --allow-role-change 
 serial, 104 KiB ceiling, backup, readback, factory SHA-256 and post-flash role checks still apply.
 """
 import argparse
+from contextlib import contextmanager, nullcontext
+from copy import copy
 import hashlib
 import json
 import os
@@ -145,6 +147,61 @@ def check_bin(data, role):
     return "gateway" if b"SANPO-GW" in data else ("v83" if b"V83" in data else "unknown")
 
 
+def enter_gateway_ota(port, role):
+    role_id = 1 if role == "mcu1" else 2
+    dev = gp.Device(str(port), timeout=2.0)
+    try:
+        body = dev.request("ENTER_OTA", bytes([0xA5, 0x5A, role_id]))
+        if not body or body[0] != 0:
+            raise OtaError(f"ENTER_OTA rejected by firmware: {gp.status_name(body[0]) if body else 'empty'}")
+    finally:
+        dev.close()
+
+
+@contextmanager
+def parked_spi_master(args, devices, collector_port):
+    masters = [serial for serial, role in devices.items() if role == "mcu1"]
+    if len(masters) != 1 or masters[0] == args._serial:
+        raise OtaError("MCU2 isolated entry needs a separately calibrated MCU1")
+    master = copy(args)
+    master._serial = masters[0]
+    port = find_port(args.dev_dir, master._serial)
+    if not port or identify(port)[:3] != ("gateway", "mcu1", master._serial):
+        raise OtaError("MCU1 management identity does not match the manifest")
+    parked = False
+    try:
+        enter_gateway_ota(port, "mcu1")
+        wait_for_dfu(master)
+        parked = True
+        dev = gp.Device(str(collector_port), timeout=2.0)
+        try:
+            first = gp.decode_status(dev.request("GET_STATUS"))
+            time.sleep(0.5)  # MCU2 expires the SPI peer after 250 ms
+            second = gp.decode_status(dev.request("GET_STATUS"))
+        finally:
+            dev.close()
+        if second["peer_seen"] or first["spi_ok"] != second["spi_ok"]:
+            raise OtaError("MCU2 still sees SPI traffic; refused MCU2 OTA entry")
+        print(f"MCU1 {master._serial} parked in ROM; MCU2 reports SPI idle")
+        yield
+    finally:
+        if not parked:
+            port = find_port(args.dev_dir, master._serial)
+            try:
+                running = port and identify(port)[:3] == ("gateway", "mcu1", master._serial)
+            except OSError:  # CDC can disappear between discovery and the identity read.
+                running = False
+            if not running:
+                wait_for_dfu(master)
+                parked = True
+        if parked:
+            run_dfu(master, "-s", "0x08000000:leave", allow_leave_rc=True)
+        port = find_port(args.dev_dir, master._serial, timeout=10.0)
+        if not port or identify(port)[:3] != ("gateway", "mcu1", master._serial):
+            raise OtaError("MCU1 application did not return after isolated MCU2 entry")
+        print(f"MCU1 {master._serial} returned to its original application")
+
+
 def cmd_flash(args):
     data = Path(args.bin).read_bytes()
     image_kind = check_bin(data, args.role)
@@ -174,15 +231,18 @@ def cmd_flash(args):
     backup.mkdir(parents=True, exist_ok=False)  # fresh directory: dfu-util -U never overwrites
     print(f"{serial} ({args.role.upper()}, {kind}) -> {image_kind} image {len(data)} bytes; backup in {backup}")
 
+    isolation = nullcontext()
+    if args.park_mcu1:
+        if args.role != "mcu2" or kind != "gateway" or fw_role != "mcu2":
+            raise OtaError("--park-mcu1 requires an identified MCU2 gateway target")
+        isolation = parked_spi_master(args, manifest["devices"], port)
+    with isolation:
+        flash_target(args, port, serial, kind, fw_role, image_kind, data, backup)
+
+
+def flash_target(args, port, serial, kind, fw_role, image_kind, data, backup):
     if kind == "gateway":
-        role_id = 1 if fw_role == "mcu1" else 2  # the running firmware checks ENTER_OTA against its own role
-        dev = gp.Device(str(port), timeout=2.0)
-        try:
-            body = dev.request("ENTER_OTA", bytes([0xA5, 0x5A, role_id]))
-            if not body or body[0] != 0:
-                raise OtaError(f"ENTER_OTA rejected by firmware: {gp.status_name(body[0]) if body else 'empty'}")
-        finally:
-            dev.close()
+        enter_gateway_ota(port, fw_role)
         print("OTA ACK (binary ENTER_OTA OK); waiting for ROM DFU")
     else:
         fd = gp.open_port(str(port))
@@ -251,6 +311,7 @@ def main(argv=None):
     f.add_argument("--role", required=True, choices=["mcu1", "mcu2"])
     f.add_argument("--bin", required=True)
     f.add_argument("--port")
+    f.add_argument("--park-mcu1", action="store_true", help="keep the SPI master in ROM while updating gateway MCU2")
     f.add_argument("--backup-dir")
     f.add_argument("--allow-role-change", action="store_true",
                    help="allow flashing a board whose running gateway firmware reports the other role")

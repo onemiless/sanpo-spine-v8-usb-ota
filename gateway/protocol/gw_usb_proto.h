@@ -26,6 +26,7 @@ enum
   GW_CMD_GET_FAULTS = 0x07,     /* MCU1: no payload -> GwFaultStore_EncodeReport */
   GW_CMD_GET_T2CAN = 0x08,      /* MCU1: no payload -> read-only GwT2can_Encode v1 */
   GW_CMD_T2CAN_THERMAL = 0x09, /* MCU1: empty = read; [0/1] = disable/enable thermal monitoring in RAM */
+  GW_CMD_GET_CAN1_ERRORS = 0x0A, /* MCU2: first passive and bus-off snapshots in RAM */
   GW_CMD_FEATURE_SETTINGS = 0x0C,     /* MCU1: local persistent feature preferences */
   GW_CMD_CFG_BEGIN = 0x10, GW_CMD_CFG_WRITE_CHUNK = 0x11, GW_CMD_CFG_COMMIT = 0x12,
   GW_CMD_CFG_ABORT = 0x13, GW_CMD_CFG_READ_CHUNK = 0x14,
@@ -77,7 +78,13 @@ size_t GwUsb_Encode(uint8_t *out, size_t cap, uint8_t type, uint8_t seq, const u
  * 55 hw_lost u32 (FDCAN RX FIFO overruns) | 59 forwarded u32 | 63 remapped u32 | 67 tx_drops u32 |
  * 71 rev_forwarded u32 | 75 rev_remapped u32 | 79 rev_drops u32 | 83 rev_rejected u32 |
  * 87 car_tx_mask u8 (bit n = CANn in normal / TX-capable mode; MCU1 reports CAN1..CAN3 combined) */
-#define GW_STATUS_SIZE 88U
+/* Restore stage counters + per-frame RX->HW_DONE latency (us) are cumulative since boot, local to each MCU. */
+enum { GW_RS_RX, GW_RS_BLOCKED, GW_RS_UNCHANGED, GW_RS_REQUIRED, GW_RS_QUEUED,
+       GW_RS_EXPIRED, GW_RS_FULL, GW_RS_HW_SUBMIT, GW_RS_HW_DONE,
+       GW_RS_LAT_LAST_US, GW_RS_LAT_MAX_US, GW_RS_SPI_UNCONFIRMED,
+       GW_RS_ABORT_REQUESTED, GW_RS_HW_CANCELLED, GW_RS_ABORT_UNKNOWN, GW_RS_COUNT };
+extern uint32_t gw_restore_counts[GW_RS_COUNT];
+#define GW_STATUS_SIZE (88U + 4U * GW_RS_COUNT)
 typedef struct
 {
   uint8_t role, mode, line_state, port_of_bus[3];

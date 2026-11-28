@@ -317,9 +317,12 @@ class Handler(BaseHTTPRequestHandler):
         if set(b) != {"bit", "value"} or any(type(v) is not int for v in b.values()):
             raise ApiError(400, "expected integer bit and value")
         bit, value = b["bit"], b["value"]
-        if not ((bit == 0 and 20 <= value <= 50) or (bit in (1, 2, 4, 8, 16, 32, 64) and value in (0, 1))):
+        valid_bits = tuple(1 << i for i in range(15))
+        if not ((bit == 0 and 20 <= value <= 50) or (bit == 0x6000 and value in (0, 1, 2, 3)) or
+                (bit in valid_bits and value in (0, 1))):
             raise ApiError(400, "invalid feature setting")
-        return self.server.session.run(lambda d: {"payload": d.request("FEATURE_SETTINGS", bytes([bit, value])).hex()})
+        req = bytes([bit, value]) if bit <= 128 else struct.pack("<HB", bit, value)
+        return self.server.session.run(lambda d: {"payload": d.request("FEATURE_SETTINGS", req).hex()})
 
     def post_thermal(self, b):
         if set(b) != {"enabled"} or type(b["enabled"]) is not bool:

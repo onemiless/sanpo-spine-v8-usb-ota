@@ -66,6 +66,9 @@ static uint8_t car_bus_off_mask(void)
 static uint8_t mode(void)
 {
   if (!s_have_cfg) return GW_MODE_SAFE_UNCONFIGURED;
+  if (s_line.state == GW_LINE_CAN1_ISOLATED && !s_c3.bus_off &&
+      !(car_bus_off_mask() & ~(1U << GW_PORT_CAN1)) && GwSpiMaster_CfgSynced(&s_spi))
+    return GW_MODE_FORWARD_ACTIVE;
   if (s_line.state != GW_LINE_IDENTIFIED || s_c3.bus_off || car_bus_off_mask()) return GW_MODE_SAFE_LISTEN;
   /* Reverse TX needs the Config opt-in AND MCU2 holding the identical config (it re-verifies every frame). */
   if ((s_cfg.flags & GW_CFG_FLAG_ENABLE_REVERSE_TX) && GwSpiMaster_CfgSynced(&s_spi)) return GW_MODE_BIDIR_ACTIVE;
@@ -169,6 +172,15 @@ static void fill_status(gw_status_t *st)
   st->car_tx_mask = car_tx_mask();
 }
 
+static void withdraw_can3_tlssc(uint32_t now_ms)
+{
+  if (GwGateway_WithdrawTlssc(&s_store.settings, now_ms))
+  {
+    (void)GwCan_TxAbortMask(&s_can3, s_can3.tlssc_slots);
+    s_router.rev_drops += GwRing_DiscardTlssc(&s_can3_tx_ring);
+  }
+}
+
 static uint16_t diag(uint8_t type, const uint8_t *p, uint16_t len, uint8_t *out)
 {
   switch (type)
@@ -189,11 +201,18 @@ static uint16_t diag(uint8_t type, const uint8_t *p, uint16_t len, uint8_t *out)
       if (!s_have_cfg) { out[0] = GW_ST_NO_CONFIG; return 1U; }
       if (len)
       {
-        if (len != 2U) break;
+        uint16_t mask;
+        uint8_t val;
+        if (len == 2U) { mask = p[0]; val = p[1]; }
+        else if (len == 3U) { mask = gw_get_u16(p); val = p[2]; }
+        else break;
         gw_feature_settings_t next = s_store.settings;
-        if (p[0] == 0U && p[1] >= 20U && p[1] <= 50U) next.target_c = p[1];
-        else if (p[0] && p[0] <= 64U && !(p[0] & (p[0] - 1U)) && p[1] <= 1U)
-          next.enabled_mask = p[1] ? next.enabled_mask | p[0] : next.enabled_mask & (uint8_t)~p[0];
+        if (mask == 0U && val >= 20U && val <= 50U) next.target_c = val;
+        else if (mask == GW_FEAT_BLIND_SPOT_MASK && val <= 3U)
+          next.enabled_mask = (uint16_t)((next.enabled_mask & (uint16_t)~GW_FEAT_BLIND_SPOT_MASK) |
+                                         (uint16_t)((uint16_t)val << GW_FEAT_BLIND_SPOT_SHIFT));
+        else if (mask && mask <= GW_FEATURE_MASK_MAX && !(mask & (mask - 1U)) && val <= 1U)
+          next.enabled_mask = val ? (uint16_t)(next.enabled_mask | mask) : (uint16_t)(next.enabled_mask & (uint16_t)~mask);
         else break;
         /* Live in RAM now; Flash follows once every bus is quiet (main loop, GwQuiet_Due). */
         if (GwFlashStore_SetSettings(&s_store, next) != GW_STORE_OK)
@@ -201,12 +220,14 @@ static uint16_t diag(uint8_t type, const uint8_t *p, uint16_t len, uint8_t *out)
           out[0] = GW_ST_FLASH_ERROR;
           return 1U;
         }
+        withdraw_can3_tlssc(HAL_GetTick());
       }
       out[0] = GW_ST_OK;
-      out[1] = s_store.settings.enabled_mask;
+      out[1] = (uint8_t)(s_store.settings.enabled_mask & 0xFFU);
       out[2] = s_store.settings.target_c;
       gw_put_u32(out + 3, s_store.generation);
-      return 7U;
+      out[7] = (uint8_t)(s_store.settings.enabled_mask >> 8);
+      return 8U;
     }
     case GW_CMD_T2CAN_THERMAL:
       return GwT2can_Thermal(&s_t2can, p, len, HAL_GetTick(), t2can_available(), out);
@@ -230,13 +251,17 @@ static void process_car(const gw_can_frame_t *f, uint32_t now_ms)
 {
   if (f->port == GW_PORT_CAN1) s_rx_remote[0]++;
   if (f->port == GW_PORT_CAN2) s_rx_remote[1]++;
+  uint8_t isolated = s_line.state == GW_LINE_CAN1_ISOLATED;
+  if (isolated && f->port == GW_PORT_CAN1 &&
+      (car_bus_off_mask() || (uint32_t)(now_ms - s_line.started_ms) <= TX_STALL_MS ||
+       (uint32_t)(GwBoard_Micros() - f->ts_us) > TX_STALL_MS * 1000U)) return;
   /* Every fingerprint ID is in s_id_filter, so line-ID only needs the frames that pass it. */
   const int wanted = s_have_cfg && GwIdFilter_Has(s_id_filter, f);
   if (wanted)
   {
-    uint8_t was_identified = s_line.state == GW_LINE_IDENTIFIED;
+    uint8_t was_identified = s_line.state == GW_LINE_IDENTIFIED || isolated;
     GwLineId_Observe(&s_line, f, now_ms);
-    if (was_identified && s_line.state != GW_LINE_IDENTIFIED)
+    if (was_identified && s_line.state != GW_LINE_IDENTIFIED && s_line.state != GW_LINE_CAN1_ISOLATED)
     {
       GwGateway_ResetInputs();
       s_map_epoch++;
@@ -244,17 +269,27 @@ static void process_car(const gw_can_frame_t *f, uint32_t now_ms)
     }
   }
   if (GwT2can_Wants(f, s_t2can.thermal_enabled) && t2can_available()) GwT2can_Observe(&s_t2can, f, now_ms, GwBoard_Micros());
-  if (!wanted) return;
+  /* CAN3 TLSSC state inputs (0x2B9/0x399/0x238) are observed even without a forward rule. */
+  if (!wanted && !(s_have_cfg && mode() == GW_MODE_BIDIR_ACTIVE && GwFeat_Can3TlsscInput(s_line.port_of_bus, f)))
+    return;
   GwBlackbox_Record(&s_bb, f);
-  if (s_line.state != GW_LINE_IDENTIFIED) return;
+  if (s_line.state != GW_LINE_IDENTIFIED &&
+      (s_line.state != GW_LINE_CAN1_ISOLATED || f->port == GW_PORT_CAN1)) return;
   const int rule = GwRouter_LookupForward(&s_cfg, &s_fwd_ix, s_line.bus_of_port, f); /* O(1) */
   GwTelemetry_ObserveRule(&s_telem, rule, f, now_ms);
   uint8_t m = mode();
   if (m != GW_MODE_FORWARD_ACTIVE && m != GW_MODE_BIDIR_ACTIVE) return;
   if (s_cfg.flags == GW_CFG_FLAG_BENCH_CAN4 && !GwSpiMaster_CfgSynced(&s_spi)) return;
+  uint32_t now_us = GwBoard_Micros();
+  if (m == GW_MODE_BIDIR_ACTIVE && (s_cfg.flags & GW_CFG_FLAG_ENABLE_REVERSE_TX))
+  {
+    GwGateway_CarProcess(&s_cfg, s_line.bus_of_port, s_line.port_of_bus, f, &s_store.settings,
+                         now_ms, now_us, &s_rev_spi_ring, &s_can3_tx_ring);
+    withdraw_can3_tlssc(now_ms);
+  }
   gw_can_frame_t out;
   if (GwGateway_Forward(&s_cfg, s_line.bus_of_port, rule, f, &out, &s_router, &s_store.settings,
-                        now_ms, GwBoard_Micros()) < 0) return;
+                        now_ms, now_us) < 0) return;
   if (GwRing_Push(&s_tx_ring, &out) != 0) s_router.tx_drops++;
 }
 
@@ -301,6 +336,7 @@ static void feed_c3(uint8_t m, uint32_t now_ms, uint32_t now_us)
 static void service_tx(uint32_t now_ms, uint32_t now_us)
 {
   uint8_t m = mode();
+  withdraw_can3_tlssc(now_ms);
   if (m != GW_MODE_BIDIR_ACTIVE) GwSpiMaster_FlushRev(&s_spi);
   feed_c3(m, now_ms, now_us);
   uint8_t need = s_line.state == GW_LINE_IDENTIFIED ? GwRouter_CarTxNeededMask(&s_cfg, s_line.port_of_bus, m) : 0U;
@@ -317,7 +353,19 @@ static void check_car_bus_off(uint32_t now_ms)
     GwGateway_ResetInputs();
     s_map_epoch++;
     GwSpiMaster_FlushRev(&s_spi);
-    GwLineId_Restart(&s_line, now_ms);
+    /* Queued CAN4 frames no longer carry their source port after routing. */
+    s_tx_ring.tail = s_tx_ring.head;
+    (void)GwCan_TxAbort(&s_c3);
+    if (car_bo == (1U << GW_PORT_CAN1) && !s_c3.bus_off && GwSpiMaster_CfgSynced(&s_spi) &&
+        (s_line.state == GW_LINE_IDENTIFIED || s_line.state == GW_LINE_CAN1_ISOLATED))
+      GwLineId_IsolateCan1(&s_line, now_ms);
+    else
+      GwLineId_Restart(&s_line, now_ms);
+  }
+  if (s_line.state == GW_LINE_CAN1_ISOLATED)
+  {
+    if (s_c3.bus_off || !GwSpiMaster_CfgSynced(&s_spi)) GwLineId_Restart(&s_line, now_ms);
+    else if (!car_bo && s_prev_car_bo) GwLineId_IsolateCan1(&s_line, now_ms);
   }
   s_prev_car_bo = car_bo;
 }
@@ -331,6 +379,12 @@ static void on_fault(uint8_t reason) { GwBlackbox_Freeze(&s_bb, reason); }
 static void service_settings(uint32_t now_ms)
 {
   uint32_t activity = s_can3.rx + s_c3.rx + s_spi.frames_rx + s_spi.slave_act_bumps + s_can3.tx + s_c3.tx;
+  if (!s_spi.slave_seen || s_spi.err_streak != 0U)
+  {
+    s_quiet.activity = activity;
+    s_quiet.since_ms = now_ms;
+    return;
+  }
   if (GwQuiet_Due(&s_quiet, activity, now_ms) && s_store.settings_dirty)
     (void)GwFlashStore_FlushSettings(&s_store, s_image); /* on failure RAM settings stay live */
 }
@@ -375,10 +429,10 @@ int main(void)
       else GwSpiMaster_TransportError(&s_spi);
     }
     check_car_bus_off(now_ms); /* invalidate mapping before draining or queuing any CAN4 TX */
-    if (s_cfg.flags == GW_CFG_FLAG_BENCH_CAN4) GwGateway_Expire(now_ms);
-    drain(&s_can3_ring, now_ms);
-    drain(&s_spi_ring, now_ms);
+    if (s_have_cfg) GwGateway_Expire(now_ms); /* bench rewrite and car-side CarProcess state, once per pass */
+    drain(&s_spi_ring, now_ms); /* CAN1/CAN2 from MCU2 first so Chassis Restore is handled before Party frames */
     feed_c3(mode(), now_ms, GwBoard_Micros()); /* keep the 3-deep CAN4 FIFO busy between drains */
+    drain(&s_can3_ring, now_ms);
     drain(&s_c3rx_ring, now_ms); /* C3 side: reverse path in BIDIR_ACTIVE + capture */
     now_us = GwBoard_Micros();
 
@@ -392,6 +446,7 @@ int main(void)
       else memset(s_spi.port_of_bus, 0, 3);
       s_spi.drops = s_can3_ring.drops + s_c3rx_ring.drops + s_spi_ring.drops;
       s_spi.thermal_enabled = s_t2can.thermal_enabled;
+      s_spi.feat_settings = s_have_cfg ? s_store.settings : (gw_feature_settings_t){0, 40};
       s_spi.capture_all = (GwMgmt_CaptureMask() & ((1U << GW_PORT_CAN1) | (1U << GW_PORT_CAN2))) ? 1U : 0U;
       s_spi.health = (uint8_t)((s_can3.bus_off ? GW_HEALTH_BUSOFF_A : 0U) | (s_c3.bus_off ? GW_HEALTH_BUSOFF_B : 0U) |
                                (s_have_cfg ? GW_HEALTH_CFG_VALID : 0U));
@@ -410,9 +465,12 @@ int main(void)
     while ((s_c3.h.Instance->TXEFS & FDCAN_TXEFS_EFFL) != 0U &&
            HAL_FDCAN_GetTxEvent(&s_c3.h, &event) == HAL_OK)
       GwGateway_ServiceSent((uint8_t)event.MessageMarker);
-    if (s_cfg.flags == GW_CFG_FLAG_BENCH_CAN4 && mode() == GW_MODE_FORWARD_ACTIVE &&
+    if (s_line.state == GW_LINE_IDENTIFIED && s_cfg.flags == GW_CFG_FLAG_BENCH_CAN4 && mode() == GW_MODE_FORWARD_ACTIVE &&
         GwSpiMaster_CfgSynced(&s_spi))
       GwGateway_Tick(&s_store.settings, now_ms, GwBoard_Micros(), &s_tx_ring);
+    else if ((s_cfg.flags & GW_CFG_FLAG_ENABLE_REVERSE_TX) && mode() == GW_MODE_BIDIR_ACTIVE)
+      GwGateway_TickCar(&s_cfg, s_line.port_of_bus, &s_store.settings, now_ms, GwBoard_Micros(),
+                        &s_rev_spi_ring, &s_can3_tx_ring, &s_can3.service_tx);
 
     uint8_t fault = fault_reason();
     if (fault != GW_FAULT_NONE && prev_fault == GW_FAULT_NONE) on_fault(fault);

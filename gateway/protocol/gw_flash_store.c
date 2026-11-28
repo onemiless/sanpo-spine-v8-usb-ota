@@ -15,12 +15,28 @@ int GwFlash_RangeWritable(uint32_t addr, uint32_t len)
          len <= GW_FLASH_FACTORY_START - addr;
 }
 
+static int ext_v1_valid(const uint8_t *s)
+{
+  const uint8_t *ext = s + GW_SLOT_SIZE;
+  return gw_get_u16(ext) == 0x5301U && ext[2] <= 127U && ext[3] >= 20U && ext[3] <= 50U &&
+         gw_get_u32(ext + 4) == GwCrc32(s, GW_SLOT_SIZE + 4U);
+}
+
+static int ext_v2_valid(const uint8_t *s)
+{
+  const uint8_t *ext = s + GW_SLOT_SIZE;
+  if (gw_get_u16(ext) != 0x5302U || gw_get_u16(ext + 2) > GW_FEATURE_MASK_MAX || ext[4] < 20U || ext[4] > 50U)
+    return 0;
+  for (unsigned i = 5U; i < 12U; i++)
+    if (ext[i] != 0U) return 0;
+  return gw_get_u32(ext + 12) == GwCrc32(s, GW_SLOT_SIZE + 12U);
+}
+
 static int slot_valid(const uint8_t *s, gw_config_t *cfg)
 {
   const uint8_t *ext = s + GW_SLOT_SIZE;
   int legacy = gw_get_u32(ext) == UINT32_MAX && gw_get_u32(ext + 4) == UINT32_MAX;
-  if (!legacy && (gw_get_u16(ext) != 0x5301U || ext[2] > 127U || ext[3] < 20U || ext[3] > 50U ||
-                  gw_get_u32(ext + 4) != GwCrc32(s, GW_SLOT_SIZE + 4U))) return 0;
+  if (!legacy && !ext_v1_valid(s) && !ext_v2_valid(s)) return 0;
   return gw_get_u32(s) == GW_SLOT_MAGIC && gw_get_u32(s + 8U + GW_CFG_IMAGE_SIZE) == 0U &&
          GwCrc32(s, GW_SLOT_SIZE - 4U) == gw_get_u32(s + GW_SLOT_SIZE - 4U) &&
          GwConfig_Parse(s + 8, GW_CFG_IMAGE_SIZE, cfg) == GW_CFG_OK;
@@ -49,7 +65,8 @@ int GwFlashStore_Load(gw_flash_store_t *st, const gw_flash_ops_t *ops, gw_config
     return GW_STORE_EMPTY;
   memcpy(image, st->slot_buf + 8, GW_CFG_IMAGE_SIZE);
   const uint8_t *ext = st->slot_buf + GW_SLOT_SIZE;
-  if (gw_get_u16(ext) == 0x5301U) st->settings = (gw_feature_settings_t){ext[2], ext[3]};
+  if (ext_v2_valid(st->slot_buf)) st->settings = (gw_feature_settings_t){gw_get_u16(ext + 2), ext[4]};
+  else if (ext_v1_valid(st->slot_buf)) st->settings = (gw_feature_settings_t){ext[2], ext[3]};
   st->active_slot = (int8_t)pick;
   st->generation = gen[pick];
   return GW_STORE_OK;
@@ -57,7 +74,7 @@ int GwFlashStore_Load(gw_flash_store_t *st, const gw_flash_ops_t *ops, gw_config
 
 static int settings_valid(gw_feature_settings_t s)
 {
-  return s.enabled_mask <= 127U && s.target_c >= 20U && s.target_c <= 50U;
+  return s.enabled_mask <= GW_FEATURE_MASK_MAX && s.target_c >= 20U && s.target_c <= 50U;
 }
 
 static int save(gw_flash_store_t *st, const uint8_t image[GW_CFG_IMAGE_SIZE], gw_feature_settings_t settings)
@@ -69,23 +86,23 @@ static int save(gw_flash_store_t *st, const uint8_t image[GW_CFG_IMAGE_SIZE], gw
   if (!GwFlash_RangeWritable(addr, GW_FLASH_PAGE_SIZE)) return GW_STORE_E_BOUNDS;
 
   uint32_t generation = st->generation + 1U;
-  memset(st->slot_buf, 0, GW_SLOT_SIZE);
+  memset(st->slot_buf, 0, GW_SLOT_RECORD_SIZE);
   gw_put_u32(st->slot_buf, GW_SLOT_MAGIC);
   gw_put_u32(st->slot_buf + 4, generation);
   memcpy(st->slot_buf + 8, image, GW_CFG_IMAGE_SIZE);
   gw_put_u32(st->slot_buf + GW_SLOT_SIZE - 4U, GwCrc32(st->slot_buf, GW_SLOT_SIZE - 4U));
 
   uint8_t *ext = st->slot_buf + GW_SLOT_SIZE;
-  gw_put_u16(ext, 0x5301U);
-  ext[2] = settings.enabled_mask;
-  ext[3] = settings.target_c;
-  gw_put_u32(ext + 4, GwCrc32(st->slot_buf, GW_SLOT_SIZE + 4U));
+  gw_put_u16(ext, 0x5302U);
+  gw_put_u16(ext + 2, settings.enabled_mask);
+  ext[4] = settings.target_c;
+  gw_put_u32(ext + 12, GwCrc32(st->slot_buf, GW_SLOT_SIZE + 12U));
 
   if (st->ops->erase_page(st->ops->ctx, addr) != 0) return GW_STORE_E_IO;
   /* A torn update cannot masquerade as a legacy slot with an erased extension. */
-  if (st->ops->program(st->ops->ctx, addr + GW_SLOT_SIZE, ext, 8U) != 0) return GW_STORE_E_IO;
-  if (st->ops->read(st->ops->ctx, addr + GW_SLOT_SIZE, st->verify_buf, 8U) != 0 ||
-      memcmp(ext, st->verify_buf, 8U) != 0) return GW_STORE_E_VERIFY;
+  if (st->ops->program(st->ops->ctx, addr + GW_SLOT_SIZE, ext, GW_SLOT_EXT_V2_SIZE) != 0) return GW_STORE_E_IO;
+  if (st->ops->read(st->ops->ctx, addr + GW_SLOT_SIZE, st->verify_buf, GW_SLOT_EXT_V2_SIZE) != 0 ||
+      memcmp(ext, st->verify_buf, GW_SLOT_EXT_V2_SIZE) != 0) return GW_STORE_E_VERIFY;
   if (st->ops->program(st->ops->ctx, addr, st->slot_buf, GW_SLOT_SIZE) != 0) return GW_STORE_E_IO;
   if (st->ops->read(st->ops->ctx, addr, st->verify_buf, GW_SLOT_RECORD_SIZE) != 0 ||
       memcmp(st->verify_buf, st->slot_buf, GW_SLOT_RECORD_SIZE) != 0)

@@ -25,6 +25,13 @@ void GwLineId_Restart(gw_line_id_t *ctx, uint32_t now_ms)
   ctx->state = ctx->fp_count ? GW_LINE_PENDING : GW_LINE_UNCONFIGURED;
 }
 
+void GwLineId_IsolateCan1(gw_line_id_t *ctx, uint32_t now_ms)
+{
+  memset(ctx->fp_hits[0], 0, sizeof(ctx->fp_hits[0]));
+  ctx->started_ms = now_ms;
+  ctx->state = GW_LINE_CAN1_ISOLATED;
+}
+
 void GwLineId_Observe(gw_line_id_t *ctx, const gw_can_frame_t *f, uint32_t now_ms)
 {
   if (ctx->state == GW_LINE_UNCONFIGURED) return;
@@ -40,9 +47,14 @@ void GwLineId_Observe(gw_line_id_t *ctx, const gw_can_frame_t *f, uint32_t now_m
     const gw_fingerprint_t *fp = &ctx->fps[i];
     if (fp->can_id == f->id && fp->dlc == f->dlc)
     {
-      if (ctx->state == GW_LINE_IDENTIFIED)
+      if (ctx->state == GW_LINE_IDENTIFIED || ctx->state == GW_LINE_CAN1_ISOLATED)
       {
-        if (ctx->bus_of_port[p] == fp->logical_bus) return;
+        if (ctx->bus_of_port[p] == fp->logical_bus)
+        {
+          if (ctx->state == GW_LINE_CAN1_ISOLATED && p == 0 && ctx->fp_hits[p][i] != UINT8_MAX)
+            ctx->fp_hits[p][i]++;
+          return;
+        }
         /* Silence is normal when parked. Only positive contradictory evidence revokes a live map. */
         GwLineId_Restart(ctx, now_ms);
       }
@@ -68,6 +80,15 @@ uint8_t GwLineId_Tick(gw_line_id_t *ctx, uint32_t now_ms)
 {
   if (ctx->state == GW_LINE_UNCONFIGURED || ctx->state == GW_LINE_IDENTIFIED) return ctx->state;
   if ((uint32_t)(now_ms - ctx->started_ms) < GW_LINE_DETECT_MS) return ctx->state; /* wrap-safe */
+
+  if (ctx->state == GW_LINE_CAN1_ISOLATED)
+  {
+    if (port_qualifies(ctx, 0, ctx->bus_of_port[0] - GW_LOGICAL_BUS_1))
+      ctx->state = GW_LINE_IDENTIFIED;
+    else
+      GwLineId_IsolateCan1(ctx, now_ms);
+    return ctx->state;
+  }
 
   uint8_t bus_of_port[GW_CAR_PORT_COUNT] = {0};
   uint8_t has_bus[GW_CAR_PORT_COUNT] = {0};

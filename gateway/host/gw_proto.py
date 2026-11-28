@@ -13,7 +13,7 @@ import tty
 
 SOF = b"\xAA\x55"
 CMD = {"GET_IDENTITY": 0x01, "GET_STATUS": 0x02, "SET_CAPTURE": 0x03, "GET_TELEMETRY": 0x04, "BLACKBOX_CTRL": 0x05,
-       "BLACKBOX_READ": 0x06, "GET_FAULTS": 0x07, "GET_T2CAN": 0x08, "T2CAN_THERMAL": 0x09, "FEATURE_SETTINGS": 0x0C, "CFG_BEGIN": 0x10, "CFG_WRITE_CHUNK": 0x11,
+       "BLACKBOX_READ": 0x06, "GET_FAULTS": 0x07, "GET_T2CAN": 0x08, "T2CAN_THERMAL": 0x09, "GET_CAN1_ERRORS": 0x0A, "FEATURE_SETTINGS": 0x0C, "CFG_BEGIN": 0x10, "CFG_WRITE_CHUNK": 0x11,
        "CFG_COMMIT": 0x12, "CFG_ABORT": 0x13, "CFG_READ_CHUNK": 0x14, "ENTER_OTA": 0x20}
 EVT_CAN_FRAME, RSP_ERROR, RSP_FLAG = 0x40, 0x7F, 0x80
 STATUS_NAMES = ["OK", "BAD_LEN", "BAD_CRC", "UNKNOWN_CMD", "BAD_MAGIC", "WRONG_ROLE", "NOT_SUPPORTED", "BUSY",
@@ -24,7 +24,7 @@ CFG_ERRORS = ["OK", "LEN", "MAGIC", "VERSION", "COUNT", "CRC", "RESERVED", "RULE
 MODES = {0: "SAFE_UNCONFIGURED", 1: "SAFE_LISTEN", 2: "FORWARD_ACTIVE", 3: "BIDIR_ACTIVE"}
 FAULT_REASONS = {0: "NONE", 1: "BUS_OFF", 2: "LINE_AMBIGUOUS", 3: "LINE_MISMATCH", 0x10: "MANUAL"}
 BB_OPS = {"freeze": 1, "resume": 2, "clear": 3}
-LINE_STATES = {0: "UNCONFIGURED", 1: "PENDING", 2: "IDENTIFIED", 3: "AMBIGUOUS", 4: "INCOMPLETE", 5: "MISMATCH"}
+LINE_STATES = {0: "UNCONFIGURED", 1: "PENDING", 2: "IDENTIFIED", 3: "AMBIGUOUS", 4: "INCOMPLETE", 5: "MISMATCH", 6: "CAN1_ISOLATED"}
 # CAN1..CAN3 = car-side ports (TX only as Phase 3 reverse exits), CAN4 = fixed C3 bus1 (alias "C3").
 BUSES = {"CAN1": 1, "CAN2": 2, "CAN3": 3, "CAN4": 4, "LOGICAL_BUS_1": 0x11, "LOGICAL_BUS_2": 0x12, "LOGICAL_BUS_3": 0x13}
 BUS_NAMES = {v: k for k, v in BUSES.items()}
@@ -293,7 +293,12 @@ def decode_status(p):
             "capture_ports": [f"CAN{i}" for i in range(1, 5) if p[50] & (1 << i)], "tx_frames": tx, "hw_lost": lost,
             **(dict(zip(("forwarded", "remapped", "tx_drops"), struct.unpack_from("<3I", p, 59))) if len(p) >= 71 else {}),
             **(dict(zip(("rev_forwarded", "rev_remapped", "rev_drops", "rev_rejected"), struct.unpack_from("<4I", p, 71)),
-                    car_tx_ports=[f"CAN{i}" for i in range(1, 4) if p[87] & (1 << i)]) if len(p) >= STATUS_SIZE else {})}
+                    car_tx_ports=[f"CAN{i}" for i in range(1, 4) if p[87] & (1 << i)]) if len(p) >= STATUS_SIZE else {}),
+            **({"restore": dict(zip(
+                ("rx", "blocked", "unchanged", "required", "queued", "expired", "full",
+                 "hw_submit", "hw_done", "lat_last_us", "lat_max_us",
+                 "spi_unconfirmed", "abort_requested", "hw_cancelled", "abort_unknown"),
+                struct.unpack_from("<15I" if len(p) >= 148 else "<11I" if len(p) >= 132 else "<9I", p, 88)))} if len(p) >= 124 else {})}
 
 
 def decode_t2can(p):

@@ -5,6 +5,8 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "gw_crc.h"
+
 #if GW_MCU_ROLE == 2
 #include "main_2.inc"
 
@@ -46,6 +48,13 @@ static struct {
 #define GPIO_MODER_MODE12 (3U << 24)
 #define GPIO_PIN_12 (1U << 12)
 #define MODIFY_REG(reg, clear, set) ((reg) = ((reg) & ~(clear)) | (set))
+/* gw_can.c's GwCan_ServiceTxQueue submits through its static transmit_frame(): route to the simulated FIFO. */
+static int transmit_frame(gw_can_t *c, const gw_can_frame_t *f, uint8_t m, uint32_t rx_us, uint8_t has_rx_us)
+{
+  (void)rx_us;
+  (void)has_rx_us;
+  return GwCan_Transmit(c, f, m);
+}
 #include "services.inc"
 
 typedef struct {
@@ -152,10 +161,32 @@ int GwCan_Transmit(gw_can_t *c, const gw_can_frame_t *f, uint8_t m)
   simulated_can_t *bus = &can[c->port];
   assert(bus->nt < TX_DEPTH);
   if (!bus->nt) bus->tx_due = elapsed + frame_us;
+  c->tx_id[bus->nt] = f->id;
   bus->tx[bus->nt++] = *f;
   if (bus->nt > bus->tx_max) bus->tx_max = bus->nt;
   c->tx++;
   return 0;
+}
+int GwCan_TransmitTimed(gw_can_t *c, const gw_can_frame_t *f, uint8_t m, uint32_t rx_us)
+{
+  (void)rx_us;
+  return GwCan_Transmit(c, f, m);
+}
+/* Slot i of the simulated FIFO is bus->tx[i]; aborted slots leave, the rest keep their order. */
+uint32_t GwCan_TxAbortMask(gw_can_t *c, uint32_t mask)
+{
+  simulated_can_t *bus = &can[c->port];
+  unsigned kept = 0, n = 0;
+  for (unsigned i = 0; i < bus->nt; i++)
+    if (mask & (1U << i)) n++;
+    else
+    {
+      c->tx_id[kept] = bus->tx[i].id;
+      bus->tx[kept++] = bus->tx[i];
+    }
+  bus->nt = kept;
+  bus->aborted += n;
+  return n;
 }
 
 static void hardware_can(void)
@@ -175,6 +206,7 @@ static void hardware_can(void)
     bus->delivered++;
     bus->nt--;
     memmove(bus->tx, bus->tx + 1, bus->nt * sizeof(f));
+    memmove(c->tx_id, c->tx_id + 1, bus->nt * sizeof(c->tx_id[0]));
     if (bus->nt) bus->tx_due += frame_us;
     else if (p == GW_PORT_C3 && measure && GwRing_Count(&s_tx_ring))
     {
@@ -291,7 +323,8 @@ static void identify(void)
   for (unsigned i = 0; i < s_cfg.fp_count; i++)
   {
     const gw_fingerprint_t *fp = &s_cfg.fps[i];
-    const uint8_t port = (uint8_t)(fp->logical_bus - GW_LOGICAL_BUS_1 + GW_PORT_CAN1);
+    const unsigned bus = fp->logical_bus - GW_LOGICAL_BUS_1;
+    const uint8_t port = s_cfg.expected_port_map[bus] ? s_cfg.expected_port_map[bus] : (uint8_t)(bus + GW_PORT_CAN1);
     for (unsigned repeat = 0; repeat < 2; repeat++)
     {
       frame_in(port, fp->can_id, fp->dlc, 0);
@@ -665,7 +698,7 @@ static void load(const uint8_t *image, unsigned duration)
 static void set_feature(uint8_t key, uint8_t value)
 {
   uint8_t p[] = {key, value}, reply[64];
-  CHECK(diag(GW_CMD_FEATURE_SETTINGS, p, sizeof(p), reply) == 7 && reply[0] == GW_ST_OK);
+  CHECK(diag(GW_CMD_FEATURE_SETTINGS, p, sizeof(p), reply) == 8 && reply[0] == GW_ST_OK);
   CHECK(key ? !!(reply[1] & key) == value : reply[2] == value);
 }
 static uint8_t reboot_target(void)
@@ -676,6 +709,127 @@ static uint8_t reboot_target(void)
   CHECK(GwFlashStore_Load(&reloaded, &g_gw_flash_stm32_ops, &cfg, image) == GW_STORE_OK);
   return reloaded.settings.target_c;
 }
+/* The car's existing 0x5302 slot (16-bit mask 0x3858, 40 C) loads as-is after a firmware update: no
+ * migration write, the mask reaches MCU2 over SPI, and 16-bit edits still wait for the quiet window. */
+static int car_slot(const uint8_t *image, const char *scenario, int car_profile)
+{
+  memset(flash, 0xFF, sizeof(flash));
+  static gw_config_t parsed;
+  static uint8_t scratch[GW_CFG_IMAGE_SIZE];
+  uint8_t *slot = flash_ptr(GW_FLASH_CFG_SLOT_A, GW_SLOT_RECORD_SIZE);
+  const uint8_t ext[] = {0x02, 0x53, 0x58, 0x38, 40, 0, 0, 0, 0, 0, 0, 0};
+  memset(slot, 0, GW_SLOT_RECORD_SIZE);
+  gw_put_u32(slot, GW_SLOT_MAGIC);
+  gw_put_u32(slot + 4, 7U);
+  memcpy(slot + 8, image, GW_CFG_IMAGE_SIZE);
+  gw_put_u32(slot + GW_SLOT_SIZE - 4, GwCrc32(slot, GW_SLOT_SIZE - 4));
+  memcpy(slot + GW_SLOT_SIZE, ext, sizeof(ext));
+  gw_put_u32(slot + GW_SLOT_SIZE + sizeof(ext), GwCrc32(slot, GW_SLOT_SIZE + sizeof(ext)));
+  const unsigned base = erases, programmed = programs;
+  roles = 1;
+  init_1();
+  roles = 2;
+  init_2();
+  CHECK(s_have_cfg && !s_store.settings_dirty && s_store.settings.enabled_mask == 0x3858U &&
+        s_store.settings.target_c == 40U && s_store.generation == 7U && s_store.active_slot == 0 &&
+        !memcmp(s_image, image, sizeof(s_image)) && erases == base && programs == programmed);
+  identify();
+  const gw_spi_slave_t *peer = collector_spi();
+  CHECK(peer->feat_settings.enabled_mask == 0x3858U && peer->feat_settings.target_c == 40U);
+  CHECK(erases == base && programs == programmed);
+
+  if (!strcmp(scenario, "can3-features"))
+  {
+    const unsigned base_tx = can[GW_PORT_CAN3].delivered;
+    frame_in(GW_PORT_CAN3, 0x399, 8, 3);
+    frame_in(GW_PORT_CAN3, GW_FEAT_ID_DAS_CTRL, 8, 0);
+    run_for(1000);
+    CHECK(can[GW_PORT_CAN3].delivered == base_tx + 1); /* AP status is admitted by the CAN3 exception. */
+    for (unsigned i = 0; i < 2; i++)
+    {
+      frame_in(GW_PORT_CAN2, 0x238, 8, 0x10000000);
+      can[GW_PORT_CAN2].rx[0].data[4] = 0x20;
+      run_for(3000);
+    }
+    frame_in(GW_PORT_CAN3, GW_FEAT_ID_DAS_CTRL, 8, 0);
+    run_for(1000);
+    CHECK(can[GW_PORT_CAN3].delivered == base_tx + 1); /* Unlisted road state crossed SPI and inhibited TLSSC. */
+    frame_in(GW_PORT_CAN3, GW_FEAT_ID_ASSIST_CTRL, 8, GW_FEAT_CONFIRM_FREE_MASK);
+    run_for(1000);
+    if (can[GW_PORT_CAN3].delivered == base_tx + 1)
+    {
+      puts("REPRO can3-features: AP and road inputs pass; reverse-only assist frame is filtered before car rewrite");
+      return 2;
+    }
+    CHECK(can[GW_PORT_CAN3].delivered == base_tx + 2);
+    return 0;
+  }
+
+  if (!strcmp(scenario, "isolate-pending"))
+  {
+    gw_can_t *can1 = ports[GW_PORT_CAN1], *can2 = ports[GW_PORT_CAN2];
+    CHECK(!can1->monitoring && !can2->monitoring && peer->master_mode == GW_MODE_BIDIR_ACTIVE);
+    set_feature(GW_FEAT_BIT_SERVICE, 1U);
+    for (unsigned i = 0; i < 400 && !can[GW_PORT_CAN2].nt; i++) run_for(STEP_US);
+    CHECK(can[GW_PORT_CAN2].nt == 1 && can[GW_PORT_CAN2].tx[0].id == GW_FEAT_ID_SERVICE_REQ);
+    roles = 2;
+    can1->bus_off = 1;
+    step_2();
+    const unsigned pending_at_bus_off = can[GW_PORT_CAN2].nt;
+    run_for(frame_us + STEP_US);
+    if (pending_at_bus_off && can[GW_PORT_CAN2].delivered)
+    {
+      printf("REPRO isolate-pending: CAN1 bus-off, CAN2 pending=%u delivered=%u before withdrawal\n",
+             pending_at_bus_off, can[GW_PORT_CAN2].delivered);
+      return 2;
+    }
+    CHECK(!pending_at_bus_off && !can[GW_PORT_CAN2].delivered);
+    return 0;
+  }
+
+  /* 16-bit command: Blind Spot mode 1 -> 3 (bits 13..14), reply carries the high byte. */
+  uint8_t cmd[3] = {0, 0, 3U}, reply[64];
+  gw_put_u16(cmd, GW_FEAT_BLIND_SPOT_MASK);
+  CHECK(diag(GW_CMD_FEATURE_SETTINGS, cmd, sizeof(cmd), reply) == 8 && reply[0] == GW_ST_OK);
+  CHECK((uint16_t)(reply[1] | reply[7] << 8) == 0x7858U && reply[2] == 40U);
+  CHECK(s_store.settings_dirty && erases == base);
+  run_for(100000U);
+  CHECK(peer->feat_settings.enabled_mask == 0x7858U && erases == base); /* live on MCU2 before Flash */
+  const uint32_t filtered = peer->filtered;
+  const unsigned local_delivered = can[GW_PORT_CAN1].delivered;
+  if (!strcmp(scenario, "quiet-link-loss")) fault = NO_LINK;
+  for (unsigned i = 0; i < 400; i++)
+  {
+    frame_in(GW_PORT_CAN2, 0x700, 8, i);
+    if (car_profile)
+      frame_in(GW_PORT_CAN1, GW_FEAT_ID_DAS_CONFIG, 6, 0xC0);
+    run_for(10000U);
+    if (fault == GOOD) CHECK(erases == base && programs == programmed);
+  }
+  CHECK(peer->filtered - filtered == 400);
+  if (car_profile) CHECK(can[GW_PORT_CAN1].delivered - local_delivered == 400);
+  if (fault == NO_LINK && erases > base)
+  {
+    printf("REPRO quiet-link-loss: SPI offline, filtered CAN2 RX=400 at 100 fps, CAN1 TX=%u, erases=%u\n",
+           can[GW_PORT_CAN1].delivered - local_delivered, erases - base);
+    return 2;
+  }
+  CHECK(erases == base && programs == programmed);
+  fault = GOOD;
+  run_for(50000U); /* allow SPI link recovery and queued remote frames to drain */
+  const uint32_t last_activity = s_quiet.since_ms;
+  while ((uint32_t)(HAL_GetTick() - last_activity) < GW_QUIET_MS - 1U) run_for(1000U);
+  CHECK(erases == base && programs == programmed);
+  run_for(2000U);
+  CHECK(erases == base + 1U && programs == programmed + 2U && !s_store.settings_dirty);
+  static gw_flash_store_t reloaded;
+  CHECK(GwFlashStore_Load(&reloaded, &g_gw_flash_stm32_ops, &parsed, scratch) == GW_STORE_OK);
+  CHECK(reloaded.settings.enabled_mask == 0x7858U && reloaded.settings.target_c == 40U);
+  printf("car-slot 0x5302 0x3858 40C: boot erases=0 programs=0, filtered RX=400 local TX=%u;"
+         " 0x7858 persisted with one erase after 3000 ms quiet\n", can[GW_PORT_CAN1].delivered - local_delivered);
+  return 0;
+}
+
 static int settings(const char *scenario, const uint8_t *image, const char *bench_path)
 {
   boot(image, UINT32_MAX - 2500U, 0);
@@ -742,11 +896,12 @@ static int settings(const char *scenario, const uint8_t *image, const char *benc
   identify();
   base = erases;
   set_feature(GW_FEAT_BIT_HEAT, 1);
-  /* Pack temperature keeps preheat authorized. Space inputs farther apart than 3 s and check
+  /* Pack temperature plus BMS permission keep preheat authorized. Space inputs farther apart than 3 s and check
    * actual CAN4 preheat transmissions land between them. */
   const unsigned heat_start = preheat;
   for (unsigned i = 0; i < 3; i++)
   {
+    frame_in(GW_PORT_CAN2, 0x212, 8, 0x08); /* BMS permits preheat (data[0] bit 3): fail-closed interlock */
     frame_in(GW_PORT_CAN2, 0x332, 6, 0);
     run_for(4000000U);
     CHECK(preheat > heat_start + i && erases == base);
@@ -891,6 +1046,9 @@ int main(int argc, char **argv)
     result = gbn(scenario, image);
   else if (!strcmp(scenario, "settings") || !strcmp(scenario, "quiet-remote") || !strcmp(scenario, "commit-fails"))
     result = settings(scenario, image, argc > 3 ? argv[3] : NULL);
+  else if (!strcmp(scenario, "car-slot") || !strcmp(scenario, "quiet-link-loss") ||
+           !strcmp(scenario, "isolate-pending") || !strcmp(scenario, "can3-features"))
+    result = car_slot(image, scenario, argc == 4 && !strcmp(argv[3], "car"));
   else result = hold(scenario, image);
   printf("%s: %u checked assertions\n", scenario, checks);
   return result;

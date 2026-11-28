@@ -192,10 +192,16 @@ void GwConfig_BuildIdFilter(const gw_config_t *cfg, uint8_t bitmap[GW_ID_FILTER_
 {
   memset(bitmap, 0, GW_ID_FILTER_BYTES);
   if (cfg->flags == GW_CFG_FLAG_BENCH_CAN4)
+  {
     bitmap[GW_FEAT_ID_PREHEAT_STD >> 3] |= (uint8_t)(1U << (GW_FEAT_ID_PREHEAT_STD & 7U));
+    bitmap[GW_FEAT_ID_PREHEAT_HW4 >> 3] |= (uint8_t)(1U << (GW_FEAT_ID_PREHEAT_HW4 & 7U));
+  }
   for (unsigned i = 0; i < cfg->fp_count && i < GW_CFG_MAX_FPS; i++)
     bitmap[(cfg->fps[i].can_id & 0x7FFU) >> 3] |= (uint8_t)(1U << (cfg->fps[i].can_id & 7U));
   for (unsigned i = 0; i < cfg->rule_count && i < GW_CFG_MAX_RULES; i++)
-    if (cfg->rules[i].dir == GW_RULE_FORWARD)
-      bitmap[(cfg->rules[i].can_id & 0x7FFU) >> 3] |= (uint8_t)(1U << (cfg->rules[i].can_id & 7U));
+  {
+    const gw_rule_t *r = &cfg->rules[i];
+    if (r->dir == GW_RULE_FORWARD)
+      bitmap[(r->can_id & 0x7FFU) >> 3] |= (uint8_t)(1U << (r->can_id & 7U));
+  }
 }

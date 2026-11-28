@@ -149,6 +149,23 @@ def cmd_blackbox(dev, args):
     return frames
 
 
+def cmd_can1_errors(dev, args):
+    body = dev.request("GET_CAN1_ERRORS")
+    if len(body) < 2 or body[0] or body[1] > 3 or len(body) != 2 + 19 * body[1].bit_count():
+        raise ValueError("invalid GET_CAN1_ERRORS response")
+    records = {}
+    offset = 2
+    for i, name in enumerate(("first_error_passive", "first_bus_off")):
+        if body[1] & (1 << i):
+            ms, psr, ecr, pending, *ids = struct.unpack_from("<IIIB3H", body, offset)
+            records[name] = {"uptime_ms": ms, "PSR": hex(psr), "ECR": hex(ecr),
+                             "LEC": psr & 7, "TEC": ecr & 255, "REC": (ecr >> 8) & 127,
+                             "pending_slots": {str(j): hex(v) for j, v in enumerate(ids) if pending & (1 << j)}}
+            offset += 19
+    print(json.dumps(records, indent=2))
+    return records
+
+
 def cmd_faults(dev, args):
     rep = gp.decode_faults(dev.request("GET_FAULTS"))
     print(json.dumps(rep, indent=2))
@@ -269,6 +286,7 @@ def main(argv=None):
     g.add_argument("--resume", action="store_true")
     g.add_argument("--clear", action="store_true")
     b.add_argument("--out", help="output prefix for .jsonl and .asc readout")
+    sub.add_parser("can1-errors", help="CAN1 first passive and bus-off snapshots since boot (MCU2)")
     sub.add_parser("faults", help="R6 fault / bus-off snapshots from Flash A/B (MCU1)")
     sub.add_parser("t2can", help="read-only T2CAN observations (MCU1)")
     args = ap.parse_args(argv)
@@ -276,7 +294,7 @@ def main(argv=None):
     try:
         {"identity": cmd_identity, "status": cmd_status, "cfg-write": cmd_cfg_write, "cfg-read": cmd_cfg_read,
          "capture": cmd_capture, "telemetry": cmd_telemetry, "blackbox": cmd_blackbox,
-         "faults": cmd_faults, "t2can": cmd_t2can}[args.cmd](dev, args)
+         "can1-errors": cmd_can1_errors, "faults": cmd_faults, "t2can": cmd_t2can}[args.cmd](dev, args)
     finally:
         dev.close()
     return 0

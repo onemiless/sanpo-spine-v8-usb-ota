@@ -1,5 +1,7 @@
 #include "gw_crc.h"
 #include "gw_ring.h"
+#include "gw_t2can.h"
+#include "gw_usb_proto.h"
 
 #include <assert.h>
 #include <stdio.h>
@@ -185,7 +187,7 @@ static int test_spi(int fail_start)
   return 0;
 }
 
-typedef struct { uint32_t IR, IE, CCCR, PSR; } FDCAN_GlobalTypeDef;
+typedef struct { uint32_t IR, IE, CCCR, PSR, TXBRP, TXBTO, TXBCF; } FDCAN_GlobalTypeDef;
 typedef struct {
   FDCAN_GlobalTypeDef *Instance;
   struct { uint8_t Mode, AutoRetransmission; } Init;
@@ -217,7 +219,10 @@ enum {
   FDCAN_MODE_NORMAL = 0U, FDCAN_MODE_BUS_MONITORING = 1U, ENABLE = 1U, DISABLE = 0U,
   FDCAN_ACCEPT_IN_RX_FIFO0 = 0U, FDCAN_FILTER_REMOTE = 1U,
   FDCAN_IT_RX_FIFO0_NEW_MESSAGE = 1U, FDCAN_IT_BUS_OFF = 1U << 25, FDCAN_IT_ERROR_PASSIVE = 1U << 23,
+  FDCAN_IT_TX_EVT_FIFO_NEW_DATA = 1U << 10,
 };
+uint32_t gw_restore_counts[GW_RS_COUNT];
+static uint32_t s_restore_buffers, s_abort_requested; /* gw_can.c restore-latency bookkeeping */
 static uint32_t GwCan_TxAbort(gw_can_t *c)
 {
   assert(c == s_can[0] && !NVIC_GetEnableIRQ(TIM16_FDCAN_IT0_IRQn));
@@ -294,16 +299,23 @@ static void test_can(void)
     HAL_FDCAN_RxFifo0Callback(&ca.h, FDCAN_IT_RX_FIFO0_MESSAGE_LOST);
     assert(GwRing_Pop(&ring, &f) == 0);
     assert(f.ts_us == 1234 && f.id == 0x179 && f.port == GW_PORT_CAN1 && f.dlc == dlc);
-    assert(f.reserved == 0 && f.flags == (dlc & 3U));
+    assert(f.tlssc_overlay == 0 && f.service_marker == 0 && f.flags == (dlc & 3U));
     for (unsigned i = 0; i < 8; i++) assert(f.data[i] == (i < dlc ? 0xA5 : 0));
   }
   assert(ca.hw_lost == 16 && ca.rx == 16);
   assert(GwCan_SetCarTxMode(&ca, 1) == 0 && fn_steps == 0);
+  s_abort_requested = s_restore_buffers = 7U;
+  a.TXBCF = 3U;
+  a.TXBTO = 2U; /* Slot 1 was sent despite the cancellation. */
+  a.TXBRP = 4U;
   assert(GwCan_SetCarTxMode(&ca, 0) == 0 && fn_steps == 6 && ca.monitoring);
+  assert(gw_restore_counts[GW_RS_HW_CANCELLED] == 1 && gw_restore_counts[GW_RS_ABORT_UNKNOWN] == 1);
+  assert(!s_abort_requested && !s_restore_buffers);
   assert(NVIC_GetEnableIRQ(TIM16_FDCAN_IT0_IRQn) && NVIC_GetEnableIRQ(USB_UCPD1_2_IRQn));
   NVIC_DisableIRQ(TIM16_FDCAN_IT0_IRQn);
   fn_steps = 0;
   assert(GwCan_SetCarTxMode(&ca, 1) == 0 && fn_steps == 6 && !ca.monitoring);
+  assert(a.IE & FDCAN_IT_TX_EVT_FIFO_NEW_DATA); /* car port: TX event IRQ survives the re-init */
   assert(!NVIC_GetEnableIRQ(TIM16_FDCAN_IT0_IRQn) && NVIC_GetEnableIRQ(USB_UCPD1_2_IRQn));
   NVIC_EnableIRQ(TIM16_FDCAN_IT0_IRQn);
   fail_init = 1;

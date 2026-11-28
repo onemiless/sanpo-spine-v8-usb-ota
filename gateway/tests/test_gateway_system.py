@@ -43,17 +43,8 @@ class SystemTests(unittest.TestCase):
         cls.addClassCleanup(work.cleanup)
         path = Path(work.name)
         hook = GW / "firmware/mcu1_gateway"
-        stubs = (GW / "tests/stubs/stm32g0xx_hal.h").read_text()
-        stubs = stubs.replace("uint32_t dummy;", "uint32_t TXEFS;", 1).replace(
-            "uint32_t dummy;", "FDCAN_GlobalTypeDef *Instance;", 1
-        ).replace("uint32_t HAL_GetTick(void);", """
-typedef struct { uint32_t MessageMarker; } FDCAN_TxEventFifoTypeDef;
-#define FDCAN_TXEFS_EFFL 7U
-#define HAL_OK 0
-int HAL_FDCAN_GetTxEvent(FDCAN_HandleTypeDef *, FDCAN_TxEventFifoTypeDef *);
-uint32_t HAL_GetTick(void);
-""")
-        (path / "stm32g0xx_hal.h").write_text(stubs)
+        # tests/stubs/stm32g0xx_hal.h already carries TXEFS, Instance and the TX event API.
+        (path / "stm32g0xx_hal.h").write_text((GW / "tests/stubs/stm32g0xx_hal.h").read_text())
         common = GW / "firmware/common"
         for role, source in enumerate((hook / "main.c", GW / "firmware/mcu2_collector/main.c"), 1):
             (path / f"main_{role}.inc").write_text(superloop(source.read_text(), role))
@@ -88,20 +79,27 @@ uint32_t HAL_GetTick(void);
         cls.config.write_bytes(gp.encode_config(gp.config_from_json(config)))
         cls.configs = []
         cls.bench = path / "hw4_modely_2024_config_rev5_bench.bin"
+        cls.car = path / "hw4_modely_2024_config_rev5_car_tx.bin"
         for source in sorted((GW / "host").glob("*config*.json")):
             target = path / source.with_suffix(".bin").name
             target.write_bytes(gp.encode_config(gp.config_from_json(json.loads(source.read_text()))))
             cls.configs.append(target)
+        can3 = json.loads((GW / "host/hw4_modely_2024_config_rev5_car_tx.json").read_text())
+        can3["expected_port_map"][0], can3["expected_port_map"][2] = "CAN3", "CAN1"
+        can3["rules"] = [rule for rule in can3["rules"] if rule["can_id"] not in ("0x399", "0x2B9", "0x238")]
+        can3["rules"].append({"dir": "forward", "src": "LOGICAL_BUS_1", "dst": "C3", "can_id": "0x3FD", "dlc": 8})
+        cls.can3 = path / "can3_chassis.bin"
+        cls.can3.write_bytes(gp.encode_config(gp.config_from_json(can3)))
         hw4 = json.loads((GW / "host/hw4_modely_2024_config.json").read_text())
         hw4["rules"].extend(json.loads((GW / "host/ch_gps_forward_rules.json").read_text()))
         gps = path / "hw4_with_ch_gps.bin"
         gps.write_bytes(gp.encode_config(gp.config_from_json(hw4)))
         cls.configs.append(gps)
 
-    def run_case(self, scenario, *args):
-        result = subprocess.run([self.exe, self.config, scenario, *args],
+    def run_case(self, scenario, *args, config=None, status=0):
+        result = subprocess.run([self.exe, config or self.config, scenario, *args],
                                 timeout=30, text=True, capture_output=True)
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(result.returncode, status, result.stdout + result.stderr)
         print(result.stdout, end="")
         return result.stdout
 
@@ -127,6 +125,15 @@ uint32_t HAL_GetTick(void);
         self.run_case("settings", self.bench)
         self.run_case("quiet-remote")
         self.run_case("commit-fails")
+
+    def test_car_0x5302_slot_loads_without_migration(self):
+        self.run_case("car-slot")
+        self.run_case("car-slot", "car", config=self.car)
+        self.run_case("isolate-pending", "car", config=self.car)
+        self.run_case("quiet-link-loss", "car", config=self.car)
+
+    def test_reproduce_can3_reverse_only_feature_drop(self):
+        self.assertIn("REPRO can3-features", self.run_case("can3-features", config=self.can3, status=2))
 
     def test_router_filter_and_t2can(self):
         self.run_case("signals", *self.configs)
