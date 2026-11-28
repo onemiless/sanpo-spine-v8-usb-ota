@@ -187,10 +187,11 @@ static int test_spi(int fail_start)
   return 0;
 }
 
-typedef struct { uint32_t IR, IE, CCCR, PSR, TXBRP, TXBTO, TXBCF; } FDCAN_GlobalTypeDef;
+typedef struct { uint32_t IR, IE, CCCR, PSR, TXBRP, TXBTO, TXBCF, TXBCR; } FDCAN_GlobalTypeDef;
 typedef struct {
   FDCAN_GlobalTypeDef *Instance;
   struct { uint8_t Mode, AutoRetransmission; } Init;
+  uint32_t ErrorCode;
 } FDCAN_HandleTypeDef;
 typedef struct { uint32_t Identifier, IdType, RxFrameType, DataLength; } FDCAN_RxHeaderTypeDef;
 typedef struct
@@ -219,7 +220,7 @@ enum {
   FDCAN_MODE_NORMAL = 0U, FDCAN_MODE_BUS_MONITORING = 1U, ENABLE = 1U, DISABLE = 0U,
   FDCAN_ACCEPT_IN_RX_FIFO0 = 0U, FDCAN_FILTER_REMOTE = 1U,
   FDCAN_IT_RX_FIFO0_NEW_MESSAGE = 1U, FDCAN_IT_BUS_OFF = 1U << 25, FDCAN_IT_ERROR_PASSIVE = 1U << 23,
-  FDCAN_IT_TX_EVT_FIFO_NEW_DATA = 1U << 10,
+  FDCAN_IT_TX_EVT_FIFO_NEW_DATA = 1U << 10, FDCAN_IT_ARB_PROTOCOL_ERROR = 1U << 27, HAL_FDCAN_ERROR_NONE = 0U,
 };
 uint32_t gw_restore_counts[GW_RS_COUNT];
 static uint32_t s_restore_buffers, s_abort_requested; /* gw_can.c restore-latency bookkeeping */
@@ -309,13 +310,26 @@ static void test_can(void)
   a.TXBTO = 2U; /* Slot 1 was sent despite the cancellation. */
   a.TXBRP = 4U;
   assert(GwCan_SetCarTxMode(&ca, 0) == 0 && fn_steps == 6 && ca.monitoring);
+  assert(!(a.IE & FDCAN_IT_ARB_PROTOCOL_ERROR)); /* monitoring port: PEA stays disabled */
   assert(gw_restore_counts[GW_RS_HW_CANCELLED] == 1 && gw_restore_counts[GW_RS_ABORT_UNKNOWN] == 1);
   assert(!s_abort_requested && !s_restore_buffers);
   assert(NVIC_GetEnableIRQ(TIM16_FDCAN_IT0_IRQn) && NVIC_GetEnableIRQ(USB_UCPD1_2_IRQn));
+  /* Monitoring port must not touch TXBCR even on PEA; ErrorCode is still cleared. */
+  a.TXBRP = 5U;
+  a.TXBCR = 0U;
+  ca.h.ErrorCode = FDCAN_IT_ARB_PROTOCOL_ERROR;
+  HAL_FDCAN_ErrorCallback(&ca.h);
+  assert(a.TXBCR == 0U && ca.h.ErrorCode == HAL_FDCAN_ERROR_NONE);
   NVIC_DisableIRQ(TIM16_FDCAN_IT0_IRQn);
   fn_steps = 0;
   assert(GwCan_SetCarTxMode(&ca, 1) == 0 && fn_steps == 6 && !ca.monitoring);
-  assert(a.IE & FDCAN_IT_TX_EVT_FIFO_NEW_DATA); /* car port: TX event IRQ survives the re-init */
+  assert((a.IE & FDCAN_IT_TX_EVT_FIFO_NEW_DATA) && (a.IE & FDCAN_IT_ARB_PROTOCOL_ERROR));
+  /* Normal car port: PEA immediately cancels pending TX and clears ErrorCode. */
+  a.TXBRP = 5U;
+  a.TXBCR = 0U;
+  ca.h.ErrorCode = FDCAN_IT_ARB_PROTOCOL_ERROR;
+  HAL_FDCAN_ErrorCallback(&ca.h);
+  assert(a.TXBCR == 5U && ca.h.ErrorCode == HAL_FDCAN_ERROR_NONE);
   assert(!NVIC_GetEnableIRQ(TIM16_FDCAN_IT0_IRQn) && NVIC_GetEnableIRQ(USB_UCPD1_2_IRQn));
   NVIC_EnableIRQ(TIM16_FDCAN_IT0_IRQn);
   fail_init = 1;

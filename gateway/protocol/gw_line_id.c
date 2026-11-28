@@ -21,15 +21,18 @@ void GwLineId_Restart(gw_line_id_t *ctx, uint32_t now_ms)
   memset(ctx->port_of_bus, 0, sizeof(ctx->port_of_bus));
   memset(ctx->bus_of_port, 0, sizeof(ctx->bus_of_port));
   ctx->ignored = 0U;
+  ctx->isolated_port = GW_PORT_NONE;
   ctx->started_ms = now_ms;
   ctx->state = ctx->fp_count ? GW_LINE_PENDING : GW_LINE_UNCONFIGURED;
 }
 
-void GwLineId_IsolateCan1(gw_line_id_t *ctx, uint32_t now_ms)
+void GwLineId_IsolatePort(gw_line_id_t *ctx, uint8_t port, uint32_t now_ms)
 {
-  memset(ctx->fp_hits[0], 0, sizeof(ctx->fp_hits[0]));
+  if (!GW_IS_CAR_PORT(port)) { GwLineId_Restart(ctx, now_ms); return; }
+  memset(ctx->fp_hits[port - GW_PORT_CAN1], 0, sizeof(ctx->fp_hits[0]));
+  ctx->isolated_port = port;
   ctx->started_ms = now_ms;
-  ctx->state = GW_LINE_CAN1_ISOLATED;
+  ctx->state = GW_LINE_PORT_ISOLATED;
 }
 
 void GwLineId_Observe(gw_line_id_t *ctx, const gw_can_frame_t *f, uint32_t now_ms)
@@ -47,11 +50,12 @@ void GwLineId_Observe(gw_line_id_t *ctx, const gw_can_frame_t *f, uint32_t now_m
     const gw_fingerprint_t *fp = &ctx->fps[i];
     if (fp->can_id == f->id && fp->dlc == f->dlc)
     {
-      if (ctx->state == GW_LINE_IDENTIFIED || ctx->state == GW_LINE_CAN1_ISOLATED)
+      if (ctx->state == GW_LINE_IDENTIFIED || ctx->state == GW_LINE_PORT_ISOLATED)
       {
         if (ctx->bus_of_port[p] == fp->logical_bus)
         {
-          if (ctx->state == GW_LINE_CAN1_ISOLATED && p == 0 && ctx->fp_hits[p][i] != UINT8_MAX)
+          if (ctx->state == GW_LINE_PORT_ISOLATED && p == (unsigned)(ctx->isolated_port - GW_PORT_CAN1) &&
+              ctx->fp_hits[p][i] != UINT8_MAX)
             ctx->fp_hits[p][i]++;
           return;
         }
@@ -81,12 +85,16 @@ uint8_t GwLineId_Tick(gw_line_id_t *ctx, uint32_t now_ms)
   if (ctx->state == GW_LINE_UNCONFIGURED || ctx->state == GW_LINE_IDENTIFIED) return ctx->state;
   if ((uint32_t)(now_ms - ctx->started_ms) < GW_LINE_DETECT_MS) return ctx->state; /* wrap-safe */
 
-  if (ctx->state == GW_LINE_CAN1_ISOLATED)
+  if (ctx->state == GW_LINE_PORT_ISOLATED)
   {
-    if (port_qualifies(ctx, 0, ctx->bus_of_port[0] - GW_LOGICAL_BUS_1))
+    unsigned p = (unsigned)(ctx->isolated_port - GW_PORT_CAN1);
+    if (port_qualifies(ctx, p, ctx->bus_of_port[p] - GW_LOGICAL_BUS_1))
+    {
+      ctx->isolated_port = GW_PORT_NONE;
       ctx->state = GW_LINE_IDENTIFIED;
+    }
     else
-      GwLineId_IsolateCan1(ctx, now_ms);
+      GwLineId_IsolatePort(ctx, ctx->isolated_port, now_ms);
     return ctx->state;
   }
 

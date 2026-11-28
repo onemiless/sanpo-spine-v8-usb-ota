@@ -41,7 +41,8 @@ int main(int argc, char **argv)
   assert(GwRing_Count(&s_tx_ring) == 1);
   s_spi.slave_health = GW_HEALTH_BUSOFF_A;
   check_car_bus_off(2001);
-  assert(mode() == GW_MODE_FORWARD_ACTIVE && can4_aborts == 1 && !GwRing_Count(&s_tx_ring));
+  assert(mode() == GW_MODE_FORWARD_ACTIVE && s_line.state == GW_LINE_PORT_ISOLATED &&
+         s_line.isolated_port == GW_PORT_CAN1 && can4_aborts == 1 && !GwRing_Count(&s_tx_ring));
   for (unsigned i = 0; i < s_cfg.rule_count; i++)
   {
     const gw_rule_t *r = &s_cfg.rules[i];
@@ -65,13 +66,53 @@ int main(int argc, char **argv)
     f.ts_us = micros;
     process_car(&f, 2300);
     process_car(&f, 2300);
+    while (GwRing_Pop(&s_tx_ring, &out) == 0) {}
   }
-  assert(!GwRing_Count(&s_tx_ring));
-  assert(GwLineId_Tick(&s_line, 4099) == GW_LINE_CAN1_ISOLATED && mode() == GW_MODE_FORWARD_ACTIVE);
+  /* Option A: after CAN1 clears bus-off + 50 ms settle, read-only RX forwards while BIDIR waits 2 s. */
+  gw_can_frame_t recovered_can1 = {.port = GW_PORT_CAN1, .id = 0x309, .dlc = 8, .ts_us = micros};
+  process_car(&recovered_can1, 2300);
+  assert(!GwRing_Pop(&s_tx_ring, &out) && out.port == GW_PORT_C3);
+  assert(GwLineId_Tick(&s_line, 4099) == GW_LINE_PORT_ISOLATED && mode() == GW_MODE_FORWARD_ACTIVE);
   assert(GwLineId_Tick(&s_line, 4100) == GW_LINE_IDENTIFIED && mode() == GW_MODE_BIDIR_ACTIVE);
-  s_spi.slave_health = GW_HEALTH_BUSOFF_A;
+
+  /* Single-port CAN2 bus-off: CAN1 and CAN3 keep forwarding without a 2 s full blackout. */
+  s_spi.slave_health = GW_HEALTH_BUSOFF_B;
   check_car_bus_off(4200);
+  assert(mode() == GW_MODE_FORWARD_ACTIVE && s_line.state == GW_LINE_PORT_ISOLATED &&
+         s_line.isolated_port == GW_PORT_CAN2 && can4_aborts == 2 && !GwRing_Count(&s_tx_ring));
+  for (unsigned i = 0; i < s_cfg.rule_count; i++)
+  {
+    const gw_rule_t *r = &s_cfg.rules[i];
+    if (r->dir != GW_RULE_FORWARD) continue;
+    gw_can_frame_t f = {.port = s_cfg.expected_port_map[r->src - GW_LOGICAL_BUS_1],
+                        .id = r->can_id, .dlc = r->dlc ? r->dlc : 8};
+    process_car(&f, 4205);
+    if (f.port == GW_PORT_CAN2) assert(!GwRing_Count(&s_tx_ring));
+    else assert(!GwRing_Pop(&s_tx_ring, &out) && out.port == GW_PORT_C3 && out.id == GwRule_C3Id(r));
+  }
+  s_spi.slave_health = 0;
+  check_car_bus_off(4300);
+  micros = 4400000;
+  for (unsigned i = 0; i < s_cfg.fp_count; i++)
+  {
+    const gw_fingerprint_t *fp = &s_cfg.fps[i];
+    if (fp->logical_bus != GW_LOGICAL_BUS_2) continue;
+    gw_can_frame_t f = {.port = GW_PORT_CAN2, .id = fp->can_id, .dlc = fp->dlc, .ts_us = micros};
+    process_car(&f, 4400);
+    process_car(&f, 4400);
+    while (GwRing_Pop(&s_tx_ring, &out) == 0) {}
+  }
+  /* CAN2 read-only RX is live after bus-off clear + 50 ms settle; BIDIR waits until 4300 + 2000. */
+  gw_can_frame_t recovered_can2 = {.port = GW_PORT_CAN2, .id = 0x132, .dlc = 6, .ts_us = micros};
+  process_car(&recovered_can2, 4400);
+  assert(!GwRing_Pop(&s_tx_ring, &out) && out.port == GW_PORT_C3);
+  assert(GwLineId_Tick(&s_line, 6299) == GW_LINE_PORT_ISOLATED && mode() == GW_MODE_FORWARD_ACTIVE);
+  assert(GwLineId_Tick(&s_line, 6300) == GW_LINE_IDENTIFIED && mode() == GW_MODE_BIDIR_ACTIVE);
+
+  /* Second port bus-off during isolation still fails closed to full Restart (SAFE_LISTEN / PENDING). */
+  s_spi.slave_health = GW_HEALTH_BUSOFF_A;
+  check_car_bus_off(6400);
   s_spi.slave_health |= GW_HEALTH_BUSOFF_B;
-  check_car_bus_off(4210);
+  check_car_bus_off(6410);
   assert(mode() == GW_MODE_SAFE_LISTEN && s_line.state == GW_LINE_PENDING);
 }

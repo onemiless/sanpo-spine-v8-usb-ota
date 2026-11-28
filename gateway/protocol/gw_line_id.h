@@ -20,8 +20,8 @@ enum
   GW_LINE_IDENTIFIED = 2,
   GW_LINE_AMBIGUOUS = 3,    /* cross-bus hits on a port, or two ports claim one logical bus */
   GW_LINE_INCOMPLETE = 4,   /* at least one car port silent or not (yet) qualified */
-  GW_LINE_CAN1_ISOLATED = 6, /* previous map retained only for CAN2 and CAN3 forward traffic */
-  GW_LINE_MISMATCH = 5      /* bijection found but differs from configured expected_port_map */
+  GW_LINE_PORT_ISOLATED = 6, /* one car port isolated on single-port bus-off; healthy ports stay live */
+  GW_LINE_MISMATCH = 5       /* bijection found but differs from configured expected_port_map */
 };
 
 typedef struct
@@ -30,6 +30,7 @@ typedef struct
   uint8_t fp_count;
   uint8_t expected[GW_LOGICAL_BUS_COUNT];
   uint8_t state;
+  uint8_t isolated_port; /* valid when PORT_ISOLATED: CAN1..CAN3 */
   uint32_t started_ms;
   uint32_t hits[GW_CAR_PORT_COUNT][GW_LOGICAL_BUS_COUNT];
   uint8_t fp_hits[GW_CAR_PORT_COUNT][GW_CFG_MAX_FPS]; /* per-fingerprint hits, saturating at 255 */
@@ -40,7 +41,7 @@ typedef struct
 
 void GwLineId_Init(gw_line_id_t *ctx, const gw_config_t *cfg, uint32_t now_ms); /* cfg may be NULL */
 void GwLineId_Restart(gw_line_id_t *ctx, uint32_t now_ms);
-void GwLineId_IsolateCan1(gw_line_id_t *ctx, uint32_t now_ms);
+void GwLineId_IsolatePort(gw_line_id_t *ctx, uint8_t port, uint32_t now_ms);
 void GwLineId_Observe(gw_line_id_t *ctx, const gw_can_frame_t *f, uint32_t now_ms);
 uint8_t GwLineId_Tick(gw_line_id_t *ctx, uint32_t now_ms);
 

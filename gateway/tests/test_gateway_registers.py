@@ -35,7 +35,8 @@ class RegisterTests(unittest.TestCase):
         can = (common / "gw_can.c").read_text()
         (path / "can.inc").write_text("\n".join(function_body(can, start) for start in (
             "static void read_abort_results(", "static uint32_t can_rx_it_mask(",
-            "void HAL_FDCAN_RxFifo0Callback(", "void TIM16_FDCAN_IT0_IRQHandler(",
+            "void HAL_FDCAN_RxFifo0Callback(", "void HAL_FDCAN_ErrorCallback(",
+            "void TIM16_FDCAN_IT0_IRQHandler(",
             "static int reinit_car_port(", "int GwCan_SetCarTxMode(",
         )))
         usb = (common / "gw_usb_link.c").read_text()

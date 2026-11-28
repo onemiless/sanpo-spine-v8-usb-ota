@@ -103,7 +103,7 @@ MCU2 在 RAM 中各保留本次上电首次 error-passive 和首次 bus-off 的�
 python3 gateway/host/sanpo_gw_cli.py --serial 206C387F4B4B can1-errors
 ```
 
-MCU1 已确认映射且 SPI 配置同步时，单独 CAN1 bus-off 进入 `CAN1_ISOLATED`。清掉原 CAN4 待发队列后，只允许 CAN2、CAN3 的现有正向路由。CAN1 退出 bus-off 后需在两秒识别窗口内重新满足原指纹条件，才重新开放 CAN1 和反向发送。出现相矛盾的指纹、第二个故障端口或失去配置同步时，撤销保留映射。
+MCU1 已确认映射且 SPI 配置同步时，任意单口（CAN1/CAN2/CAN3）bus-off 进入 `PORT_ISOLATED`。清掉原 CAN4 待发队列后，健康端口继续正向转发；隔离口在硬件退出 bus-off 并静默稳定 50 ms 后恢复只读转发，并在两秒识别窗口内重新满足原指纹条件后才重新开放反向发送（`BIDIR_ACTIVE`）。出现相矛盾的指纹、第二个故障端口、CAN4 bus-off 或失去配置同步时，撤销保留映射并重跑全盘识别。
 
 ## Phase 0：标定与 USB OTA（Mac，Route A）
 

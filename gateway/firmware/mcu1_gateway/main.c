@@ -63,11 +63,18 @@ static uint8_t car_bus_off_mask(void)
                    ((s_spi.slave_health & GW_HEALTH_BUSOFF_B) ? 0x04U : 0U) | (s_can3.bus_off ? 0x08U : 0U));
 }
 
+static uint8_t iso_bit(void)
+{
+  return (s_line.state == GW_LINE_PORT_ISOLATED && GW_IS_CAR_PORT(s_line.isolated_port))
+             ? (uint8_t)(1U << s_line.isolated_port)
+             : 0U;
+}
+
 static uint8_t mode(void)
 {
   if (!s_have_cfg) return GW_MODE_SAFE_UNCONFIGURED;
-  if (s_line.state == GW_LINE_CAN1_ISOLATED && !s_c3.bus_off &&
-      !(car_bus_off_mask() & ~(1U << GW_PORT_CAN1)) && GwSpiMaster_CfgSynced(&s_spi))
+  if (s_line.state == GW_LINE_PORT_ISOLATED && !s_c3.bus_off &&
+      !(car_bus_off_mask() & ~iso_bit()) && GwSpiMaster_CfgSynced(&s_spi))
     return GW_MODE_FORWARD_ACTIVE;
   if (s_line.state != GW_LINE_IDENTIFIED || s_c3.bus_off || car_bus_off_mask()) return GW_MODE_SAFE_LISTEN;
   /* Reverse TX needs the Config opt-in AND MCU2 holding the identical config (it re-verifies every frame). */
@@ -251,9 +258,9 @@ static void process_car(const gw_can_frame_t *f, uint32_t now_ms)
 {
   if (f->port == GW_PORT_CAN1) s_rx_remote[0]++;
   if (f->port == GW_PORT_CAN2) s_rx_remote[1]++;
-  uint8_t isolated = s_line.state == GW_LINE_CAN1_ISOLATED;
-  if (isolated && f->port == GW_PORT_CAN1 &&
-      (car_bus_off_mask() || (uint32_t)(now_ms - s_line.started_ms) <= TX_STALL_MS ||
+  uint8_t isolated = s_line.state == GW_LINE_PORT_ISOLATED;
+  if (isolated && f->port == s_line.isolated_port &&
+      ((car_bus_off_mask() & iso_bit()) || (uint32_t)(now_ms - s_line.started_ms) <= TX_STALL_MS ||
        (uint32_t)(GwBoard_Micros() - f->ts_us) > TX_STALL_MS * 1000U)) return;
   /* Every fingerprint ID is in s_id_filter, so line-ID only needs the frames that pass it. */
   const int wanted = s_have_cfg && GwIdFilter_Has(s_id_filter, f);
@@ -261,7 +268,7 @@ static void process_car(const gw_can_frame_t *f, uint32_t now_ms)
   {
     uint8_t was_identified = s_line.state == GW_LINE_IDENTIFIED || isolated;
     GwLineId_Observe(&s_line, f, now_ms);
-    if (was_identified && s_line.state != GW_LINE_IDENTIFIED && s_line.state != GW_LINE_CAN1_ISOLATED)
+    if (was_identified && s_line.state != GW_LINE_IDENTIFIED && s_line.state != GW_LINE_PORT_ISOLATED)
     {
       GwGateway_ResetInputs();
       s_map_epoch++;
@@ -273,8 +280,10 @@ static void process_car(const gw_can_frame_t *f, uint32_t now_ms)
   if (!wanted && !(s_have_cfg && mode() == GW_MODE_BIDIR_ACTIVE && GwFeat_Can3TlsscInput(s_line.port_of_bus, f)))
     return;
   GwBlackbox_Record(&s_bb, f);
+  /* Read-only RX resumes on the isolated port once hardware clears bus-off + settle; BIDIR waits for 2 s re-ID. */
   if (s_line.state != GW_LINE_IDENTIFIED &&
-      (s_line.state != GW_LINE_CAN1_ISOLATED || f->port == GW_PORT_CAN1)) return;
+      (s_line.state != GW_LINE_PORT_ISOLATED || (f->port == s_line.isolated_port && (car_bus_off_mask() & iso_bit()))))
+    return;
   const int rule = GwRouter_LookupForward(&s_cfg, &s_fwd_ix, s_line.bus_of_port, f); /* O(1) */
   GwTelemetry_ObserveRule(&s_telem, rule, f, now_ms);
   uint8_t m = mode();
@@ -356,16 +365,17 @@ static void check_car_bus_off(uint32_t now_ms)
     /* Queued CAN4 frames no longer carry their source port after routing. */
     s_tx_ring.tail = s_tx_ring.head;
     (void)GwCan_TxAbort(&s_c3);
-    if (car_bo == (1U << GW_PORT_CAN1) && !s_c3.bus_off && GwSpiMaster_CfgSynced(&s_spi) &&
-        (s_line.state == GW_LINE_IDENTIFIED || s_line.state == GW_LINE_CAN1_ISOLATED))
-      GwLineId_IsolateCan1(&s_line, now_ms);
+    uint8_t single = car_bo && !(car_bo & (car_bo - 1U));
+    if (single && !s_c3.bus_off && GwSpiMaster_CfgSynced(&s_spi) &&
+        (s_line.state == GW_LINE_IDENTIFIED || (s_line.state == GW_LINE_PORT_ISOLATED && car_bo == iso_bit())))
+      GwLineId_IsolatePort(&s_line, (uint8_t)__builtin_ctz(car_bo), now_ms);
     else
       GwLineId_Restart(&s_line, now_ms);
   }
-  if (s_line.state == GW_LINE_CAN1_ISOLATED)
+  if (s_line.state == GW_LINE_PORT_ISOLATED)
   {
     if (s_c3.bus_off || !GwSpiMaster_CfgSynced(&s_spi)) GwLineId_Restart(&s_line, now_ms);
-    else if (!car_bo && s_prev_car_bo) GwLineId_IsolateCan1(&s_line, now_ms);
+    else if (!car_bo && s_prev_car_bo) GwLineId_IsolatePort(&s_line, s_line.isolated_port, now_ms);
   }
   s_prev_car_bo = car_bo;
 }

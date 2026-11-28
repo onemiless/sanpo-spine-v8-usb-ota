@@ -24,11 +24,15 @@ static void read_abort_results(gw_can_t *c)
   s_abort_requested &= ~(cancelled | (finished & sent));
 }
 
-static uint32_t can_rx_it_mask(uint8_t port)
+static uint32_t can_rx_it_mask(uint8_t port, uint8_t enable_normal)
 {
   uint32_t mask = FDCAN_IT_RX_FIFO0_NEW_MESSAGE | FDCAN_IT_RX_FIFO0_MESSAGE_LOST |
                   FDCAN_IT_BUS_OFF | FDCAN_IT_ERROR_PASSIVE;
-  if (GW_IS_CAR_PORT(port)) mask |= FDCAN_IT_TX_EVT_FIFO_NEW_DATA;
+  if (GW_IS_CAR_PORT(port))
+  {
+    mask |= FDCAN_IT_TX_EVT_FIFO_NEW_DATA;
+    if (enable_normal) mask |= FDCAN_IT_ARB_PROTOCOL_ERROR;
+  }
   return mask;
 }
 
@@ -61,7 +65,7 @@ int GwCan_Init(gw_can_t *c, FDCAN_GlobalTypeDef *instance, uint8_t port, uint8_t
   if (HAL_FDCAN_Init(&c->h) != HAL_OK) return -1;
   if (HAL_FDCAN_ConfigGlobalFilter(&c->h, FDCAN_ACCEPT_IN_RX_FIFO0, FDCAN_ACCEPT_IN_RX_FIFO0,
                                    FDCAN_FILTER_REMOTE, FDCAN_FILTER_REMOTE) != HAL_OK) return -1;
-  if (HAL_FDCAN_ActivateNotification(&c->h, can_rx_it_mask(port), 0) != HAL_OK) return -1;
+  if (HAL_FDCAN_ActivateNotification(&c->h, can_rx_it_mask(port, (uint8_t)!monitoring), 0) != HAL_OK) return -1;
   return HAL_FDCAN_Start(&c->h) == HAL_OK ? 0 : -1;
 }
 
@@ -82,7 +86,7 @@ static int reinit_car_port(gw_can_t *c, uint8_t enable_normal, uint8_t want_mon,
   if (HAL_FDCAN_Init(&c->h) != HAL_OK ||
       HAL_FDCAN_ConfigGlobalFilter(&c->h, FDCAN_ACCEPT_IN_RX_FIFO0, FDCAN_ACCEPT_IN_RX_FIFO0,
                                    FDCAN_FILTER_REMOTE, FDCAN_FILTER_REMOTE) != HAL_OK ||
-      HAL_FDCAN_ActivateNotification(&c->h, can_rx_it_mask(c->port), 0) != HAL_OK ||
+      HAL_FDCAN_ActivateNotification(&c->h, can_rx_it_mask(c->port, enable_normal), 0) != HAL_OK ||
       HAL_FDCAN_Start(&c->h) != HAL_OK)
   {
     SET_BIT(c->h.Instance->CCCR, FDCAN_CCCR_INIT); /* keep hardware halted; next call will retry */
@@ -374,6 +378,20 @@ void HAL_FDCAN_ErrorStatusCallback(FDCAN_HandleTypeDef *hfdcan, uint32_t its)
 #endif
   c->passive = (psr & FDCAN_PSR_EP) ? 1U : 0U;
   if (psr & FDCAN_PSR_BO) { c->bus_off = 1U; c->bus_off_events++; }
+}
+
+void HAL_FDCAN_ErrorCallback(FDCAN_HandleTypeDef *hfdcan)
+{
+  gw_can_t *c = (gw_can_t *)hfdcan;
+  uint32_t err = hfdcan->ErrorCode;
+  hfdcan->ErrorCode = HAL_FDCAN_ERROR_NONE;
+  /* Same-ID collision on a car bus: cancel pending TX before the next SOF so hardware never
+   * retries in lockstep with the native sender. Normal arbitration loss does not set PEA. */
+  if (GW_IS_CAR_PORT(c->port) && !c->monitoring && (err & FDCAN_IT_ARB_PROTOCOL_ERROR))
+  {
+    uint32_t pending = hfdcan->Instance->TXBRP & 0x7U;
+    if (pending) hfdcan->Instance->TXBCR = pending;
+  }
 }
 
 void HAL_FDCAN_MspInit(FDCAN_HandleTypeDef *h)
