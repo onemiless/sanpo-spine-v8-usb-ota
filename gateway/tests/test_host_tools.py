@@ -38,7 +38,7 @@ class MockDevice(threading.Thread):
         self.role, self.serial, self.v83, self.state_dir = role, serial, v83, state_dir
         self.streamed = list(streamed)
         self.image, self.session, self.readback_override = None, None, None
-        self.bench = bytearray([0, 0, 40, 1, 0, 0, 0])
+        self.bench = bytearray([0, 0, 40, 1, 0, 0, 0, 0])
         self.thermal = False
         self.t2can = bytes([0, 1, 1]) + struct.pack("<HIH", 25, 2, 0) + struct.pack("<HIH", 0xFFFF, 0, 0) * 4
         self.capture = False
@@ -82,11 +82,21 @@ class MockDevice(threading.Thread):
             if self.role != 1:
                 return self.reply(cmd, seq, bytes([6]))
             self.reply(cmd, seq, self.diag(cmd, p))
+        elif cmd == gp.CMD["GET_CAN1_ERRORS"]:
+            record = struct.pack("<IIIB3H", 1234, 0xA3, 0x0280, 5, 0x331, 0, 0x3FD)
+            self.reply(cmd, seq, b"\0\2" + record if self.role == 2 else bytes([6]))
         elif cmd == gp.CMD["FEATURE_SETTINGS"]:
             if self.role != 1:
                 return self.reply(cmd, seq, bytes([6]))
-            if p == bytes([4, 1]):
-                self.bench[1] = 4
+            if len(p) in (2, 3):
+                mask = p[0] if len(p) == 2 else struct.unpack_from("<H", p)[0]
+                val = p[-1]
+                if mask == 0:
+                    self.bench[2] = val
+                else:
+                    cur = self.bench[1] | (self.bench[7] << 8)
+                    cur = (cur | mask) if val else (cur & ~mask)
+                    self.bench[1], self.bench[7] = cur & 0xFF, (cur >> 8) & 0xFF
             self.reply(cmd, seq, bytes(self.bench))
         elif cmd == gp.CMD["T2CAN_THERMAL"]:
             if self.role != 1:
@@ -286,6 +296,48 @@ class OtaToolTests(unittest.TestCase):
         self.assertIn("0x08000000:leave", log)  # rc=74 leave accepted
         self.assertIn("restarted: SANPO-GW MCU1", r.stdout)
 
+    def test_isolated_collector_update_restores_master_on_success_and_failure(self):
+        master = self.device(role=1, serial=SN1)
+        target = self.device(role=2, serial=SN2)
+        self.env.link(master, SN1, 1)
+        self.env.link(target, SN2, 1)
+        self.env.manifest.write_text(json.dumps({"devices": {SN1: "mcu1", SN2: "mcu2"}}))
+        image = self.env.tmp / "mcu2.bin"
+        image.write_bytes(fake_bin(16000, "MCU2"))
+        for corrupt in (False, True):
+            with self.subTest(corrupt=corrupt):
+                env = {"MOCK_PARKED_MASTER": SN1}
+                if corrupt:
+                    env["MOCK_DFU_CORRUPT"] = "1"
+                result = self.env.ota("flash", "--role", "mcu2", "--park-mcu1", "--bin", str(image),
+                                      "--backup-dir", str(self.env.tmp / f"backup-{corrupt}"), serial=SN2, extra_env=env)
+                self.assertEqual(result.returncode == 0, not corrupt, result.stderr + result.stdout)
+                self.assertTrue(master.ota_requested and target.ota_requested)
+                self.assertIn("returned to its original application", result.stdout)
+                master_ops = [line for line in self.env.dfu_log().splitlines() if f"-S {SN1} " in line]
+                self.assertTrue(all(line.endswith("0x08000000:leave") for line in master_ops))
+                self.assertEqual(len(master_ops), 1 + int(corrupt))
+
+    def test_master_dfu_appears_after_initial_timeout(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        import sanpo_gw_ota as ota
+
+        args = SimpleNamespace(_serial=SN2, dev_dir=self.env.dev_dir)
+        master_id = ("gateway", "mcu1", SN1, b"")
+        with patch.object(ota, "find_port", side_effect=["master", "stale", "restored"]) as ports, \
+             patch.object(ota, "identify", side_effect=[master_id, OSError("CDC detached"), master_id]) as identity, \
+             patch.object(ota, "enter_gateway_ota"), \
+             patch.object(ota, "wait_for_dfu", side_effect=[ota.OtaError("initial timeout"), None]), \
+             patch.object(ota, "run_dfu") as leave:
+            with self.assertRaisesRegex(ota.OtaError, "initial timeout"):
+                with ota.parked_spi_master(args, {SN1: "mcu1", SN2: "mcu2"}, "collector"):
+                    self.fail("collector must stay in application")
+            master, flag, command = leave.call_args.args
+            self.assertEqual((master._serial, flag, command), (SN1, "-s", "0x08000000:leave"))
+            self.assertEqual(ports.call_args.args[1], SN1)
+            identity.assert_called_with("restored")
+
     def test_oversized_bin_rejected_before_any_usb_action(self):
         dev = self.device(role=1)
         self.env.link(dev, SN1, 1)
@@ -450,6 +502,13 @@ class CliTests(unittest.TestCase):
         dev2 = self.device(role=2, serial=SN2)
         r = self.cli(dev2, "cfg-write", str(cfg))
         self.assertNotEqual(r.returncode, 0)
+
+    def test_can1_errors_cli(self):
+        r = self.cli(self.device(role=2, serial=SN2), "can1-errors")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(json.loads(r.stdout), {"first_bus_off": {"uptime_ms": 1234, "PSR": "0xa3",
+                         "ECR": "0x280", "LEC": 3, "TEC": 128, "REC": 2,
+                         "pending_slots": {"0": "0x331", "2": "0x3fd"}}})
 
     def test_t2can_cli(self):
         dev = self.device(role=1, serial=SN1)
@@ -648,6 +707,23 @@ class ConfigV4Tests(unittest.TestCase):
 
 class NativeCSuite(unittest.TestCase):
     @unittest.skipUnless(shutil.which("gcc"), "gcc not installed")
+    def test_ch_gps_forward_rules(self):
+        doc = json.loads(HW4.read_text())
+        rules = json.loads((GW / "host/ch_gps_forward_rules.json").read_text())
+        self.assertEqual(len(rules), 2)
+        doc["rules"].extend(rules)
+        cfg = gp.config_from_json(doc)
+        self.assertEqual(gp.validate_config(cfg), "OK")
+        with tempfile.TemporaryDirectory() as temp:
+            exe = Path(temp) / "gps"
+            image = Path(temp) / "config.bin"
+            image.write_bytes(gp.encode_config(cfg))
+            subprocess.run(["gcc", "-std=gnu11", "-Wall", "-Wextra", "-Werror", "-I", str(GW / "protocol"),
+                            str(GW / "tests/test_ch_gps_forward.c"), *sorted((GW / "protocol").glob("*.c")),
+                            "-o", exe], check=True)
+            subprocess.run([exe, image], check=True)
+
+    @unittest.skipUnless(shutil.which("gcc"), "gcc not installed")
     def test_rev5_without_c3(self):
         hook = GW / "firmware/mcu1_gateway"
         with tempfile.TemporaryDirectory() as temp:
@@ -656,8 +732,39 @@ class NativeCSuite(unittest.TestCase):
             doc = json.loads((GW / "host/hw4_modely_2024_config_rev5_bench.json").read_text())
             image.write_bytes(gp.encode_config(gp.config_from_json(doc)))
             subprocess.run(["gcc", "-std=gnu11", "-Wall", "-Wextra", "-Werror", "-fsanitize=address,undefined",
-                            "-I", str(hook), "-I", str(GW / "protocol"), str(GW / "tests/test_rev5_bench.c"),
+                            "-DGW_PHASE=3", "-I", str(hook), "-I", str(GW / "protocol"), str(GW / "tests/test_rev5_bench.c"),
                             str(hook / "gateway_hook.c"), *sorted((GW / "protocol").glob("*.c")), "-o", exe], check=True)
+            subprocess.run([exe, image], check=True, timeout=5)
+
+    @unittest.skipUnless(shutil.which("gcc"), "gcc not installed")
+    def test_rev5_car_tx_with_c3(self):
+        hook = GW / "firmware/mcu1_gateway"
+        with tempfile.TemporaryDirectory() as temp:
+            exe = Path(temp) / "car_tx"
+            image = exe.with_suffix(".bin")
+            doc = json.loads((GW / "host/hw4_modely_2024_config_rev5_car_tx.json").read_text())
+            cfg = gp.config_from_json(doc)
+            self.assertEqual(gp.validate_config(cfg), "OK")
+            self.assertEqual(cfg["flags"], gp.CFG_FLAG_ENABLE_REVERSE_TX)
+            image.write_bytes(gp.encode_config(cfg))
+            subprocess.run(["gcc", "-std=gnu11", "-Wall", "-Wextra", "-Werror", "-fsanitize=address,undefined",
+                            "-DGW_PHASE=3", "-I", str(hook), "-I", str(GW / "protocol"), str(GW / "tests/test_rev5_car_tx.c"),
+                            str(hook / "gateway_hook.c"), *sorted((GW / "protocol").glob("*.c")), "-o", exe], check=True)
+            subprocess.run([exe, image], check=True, timeout=5)
+
+    @unittest.skipUnless(shutil.which("gcc"), "gcc not installed")
+    def test_can1_isolation(self):
+        with tempfile.TemporaryDirectory() as temp:
+            exe = Path(temp) / "can1_isolation"
+            image = exe.with_suffix(".bin")
+            doc = json.loads((GW / "host/hw4_modely_2024_config_rev5_car_tx.json").read_text())
+            image.write_bytes(gp.encode_config(gp.config_from_json(doc)))
+            subprocess.run(["gcc", "-std=gnu11", "-Wall", "-Wextra", "-Werror", "-O2", "-ffunction-sections",
+                            "-fdata-sections", "-Wl,-dead_strip" if sys.platform == "darwin" else "-Wl,--gc-sections",
+                            "-DGW_MCU_ROLE=1", "-I", str(GW / "tests/stubs"), "-I", str(GW / "firmware/common"),
+                            "-I", str(GW / "protocol"), str(GW / "tests/test_can1_isolation.c"),
+                            str(GW / "firmware/mcu1_gateway/gateway_hook.c"), *sorted((GW / "protocol").glob("*.c")),
+                            "-o", exe], check=True)
             subprocess.run([exe, image], check=True, timeout=5)
 
     @unittest.skipUnless(shutil.which("gcc"), "gcc not installed")

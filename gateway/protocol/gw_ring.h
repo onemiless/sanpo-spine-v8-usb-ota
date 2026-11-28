@@ -25,6 +25,7 @@ int GwRing_Init(gw_ring_t *r, gw_can_frame_t *storage, uint32_t slots);
 int GwRing_Push(gw_ring_t *r, const gw_can_frame_t *f); /* 0 = ok, -1 = full (dropped) */
 int GwRing_Pop(gw_ring_t *r, gw_can_frame_t *f);        /* 0 = ok, -1 = empty */
 uint32_t GwRing_Count(const gw_ring_t *r);
+uint32_t GwRing_DiscardTlssc(gw_ring_t *q); /* superloop-owned TX queues only */
 uint32_t GwRing_Free(const gw_ring_t *r);
 
 #endif

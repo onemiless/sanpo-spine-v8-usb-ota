@@ -99,8 +99,9 @@ int GwSpiLink_MasterStart(void)
 
 int GwSpiLink_MasterDone(uint32_t now_ms)
 {
-  if (s_done) { s_done = 0U; return 1; }
+  /* Completion can interrupt this poll. Check busy first so completion is seen here or on the next poll. */
   if (s_busy && (uint32_t)(now_ms - s_start_ms) < 5U) return 0;
+  if (s_done) { s_done = 0U; return 1; }
   (void)HAL_SPI_Abort(&s_spi);
   GPIOA->BSRR = GPIO_PIN_4;
   s_busy = 0U;

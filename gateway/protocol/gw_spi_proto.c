@@ -1,4 +1,5 @@
 #include "gw_spi_proto.h"
+#include "gw_usb_proto.h"
 #include "gw_t2can.h"
 
 #include "gw_crc.h"
@@ -93,12 +94,23 @@ static void slave_rev_tx(gw_spi_slave_t *s, const gw_spi_hdr_t *h, const uint8_t
 {
   if (p[0] == 0U || p[0] == s->last_rev_seq) return;
   s->last_rev_seq = p[0];
-  if (h->mode != GW_MODE_BIDIR_ACTIVE || !s->rev_ring) { s->rev_rejected += h->count; return; }
+  if (h->mode != GW_MODE_BIDIR_ACTIVE || !s->rev_ring)
+  {
+    for (unsigned i = 0; i < h->count; i++)
+    {
+      gw_can_frame_t f;
+      if (GwFrame_Decode(p + GW_SPI_REV_HDR + i * GW_FRAME_RECORD_SIZE, &f) == 0 && GwT2can_IsRestoreFrame(&f))
+        gw_restore_counts[GW_RS_BLOCKED]++;
+    }
+    s->rev_rejected += h->count;
+    return;
+  }
   for (unsigned i = 0; i < h->count; i++)
   {
     gw_can_frame_t f;
     if (GwFrame_Decode(p + GW_SPI_REV_HDR + i * GW_FRAME_RECORD_SIZE, &f) != 0) { s->rev_rejected++; continue; }
     if (GwRing_Push(s->rev_ring, &f) == 0) s->rev_rx++; /* overflow counted in rev_ring->drops */
+    else if (GwT2can_IsRestoreFrame(&f)) gw_restore_counts[GW_RS_FULL]++;
   }
 }
 
@@ -107,8 +119,12 @@ static void slave_invalidate_rev(gw_spi_slave_t *s)
 {
   if (s->rev_ring)
   {
-    s->rev_flushed += GwRing_Count(s->rev_ring);
-    s->rev_ring->tail = s->rev_ring->head;
+    gw_can_frame_t f;
+    while (GwRing_Pop(s->rev_ring, &f) == 0)
+    {
+      if (GwT2can_IsRestoreFrame(&f)) gw_restore_counts[GW_RS_BLOCKED]++;
+      s->rev_flushed++;
+    }
   }
   s->rev_invalidated = 1U;
 }
@@ -117,6 +133,7 @@ void GwSpiSlave_TransportError(gw_spi_slave_t *s)
 {
   s->rx_err++;
   s->thermal_enabled = 0U;
+  s->feat_settings.enabled_mask = 0U;
   s->master_mode = GW_MODE_SAFE_LISTEN;
   s->master_hash = 0U;
   s->master_map_epoch = 0U;
@@ -135,6 +152,13 @@ void GwSpiSlave_Receive(gw_spi_slave_t *s, const uint8_t in[GW_SPI_XFER_SIZE], u
   s->rx_ok++;
   uint8_t map[GW_LOGICAL_BUS_COUNT];
   GwSpi_UnpackMap(h.aux, map);
+  /* Only a validated master packet can explicitly withdraw the local map. Keep
+   * this edge until service, even if another packet restores the same mapping. */
+  if (h.mode != GW_MODE_BIDIR_ACTIVE || !h.map_epoch || !s->mirror_valid ||
+      h.config_hash != s->mirror_hash || !GwRouter_ValidPortMap(&s->mirror, map) ||
+      s->master_hash != h.config_hash || s->master_map_epoch != h.map_epoch ||
+      memcmp(s->master_port_of_bus, map, sizeof(map)))
+    s->local_revoked = 1U;
   if (s->master_map_epoch != h.map_epoch || s->master_mode != h.mode || s->master_hash != h.config_hash ||
       memcmp(s->master_port_of_bus, map, sizeof(map)) != 0)
     slave_invalidate_rev(s);
@@ -145,6 +169,18 @@ void GwSpiSlave_Receive(gw_spi_slave_t *s, const uint8_t in[GW_SPI_XFER_SIZE], u
   memcpy(s->master_port_of_bus, map, sizeof(map));
   s->thermal_enabled = (h.flags & GW_SPI_FLAG_THERMAL) != 0U;
   s->capture_all = (h.flags & GW_SPI_FLAG_CAPTURE_ALL) ? 1U : 0U;
+  uint16_t previous_mask = s->feat_settings.enabled_mask;
+  if (h.flags & GW_SPI_FLAG_FEAT_SETTINGS)
+  {
+    const uint8_t *fp = in + GW_SPI_HDR_SIZE + GW_SPI_FEAT_OFFSET;
+    s->feat_settings.enabled_mask = gw_get_u16(fp);
+    s->feat_settings.target_c = fp[2];
+  }
+  else
+  {
+    s->feat_settings.enabled_mask = 0U;
+  }
+  s->feat_changed |= previous_mask ^ s->feat_settings.enabled_mask;
   if (h.msg_type == GW_SPI_MSG_CFG_SYNC) slave_cfg_chunk(s, in + GW_SPI_HDR_SIZE);
   if (h.msg_type == GW_SPI_MSG_REV_TX) slave_rev_tx(s, &h, in + GW_SPI_HDR_SIZE);
 
@@ -214,7 +250,8 @@ int GwSpiSlave_Offer(gw_spi_slave_t *s, const gw_can_frame_t *f)
       GwConfig_BuildIdFilter(&s->mirror, s->id_filter);
       s->filter_hash = s->mirror_hash;
     }
-    if (!GwIdFilter_Has(s->id_filter, f) && !GwT2can_Wants(f, s->thermal_enabled)) { s->filtered++; return 0; }
+    if (!GwIdFilter_Has(s->id_filter, f) && !GwT2can_Wants(f, s->thermal_enabled) &&
+        !(s->master_mode == GW_MODE_BIDIR_ACTIVE && GwFeat_Can3TlsscInput(s->master_port_of_bus, f))) { s->filtered++; return 0; }
   }
   return GwRing_Push(s->tx_ring, f) == 0 ? 1 : -1;
 }
@@ -226,9 +263,18 @@ void GwSpiMaster_Init(gw_spi_master_t *m) { memset(m, 0, sizeof(*m)); }
 void GwSpiMaster_FlushRev(gw_spi_master_t *m)
 {
   gw_can_frame_t f;
-  if (m->rev_seq) m->rev_flushed += m->rev_count;
+  if (m->rev_seq)
+  {
+    m->rev_flushed += m->rev_count;
+    gw_restore_counts[m->rev_sends ? GW_RS_SPI_UNCONFIRMED : GW_RS_BLOCKED] += m->rev_restore_count;
+  }
   m->rev_seq = 0U;
-  while (m->rev_ring && GwRing_Pop(m->rev_ring, &f) == 0) m->rev_flushed++;
+  m->rev_restore_count = 0U;
+  while (m->rev_ring && GwRing_Pop(m->rev_ring, &f) == 0)
+  {
+    if (GwT2can_IsRestoreFrame(&f)) gw_restore_counts[GW_RS_BLOCKED]++;
+    m->rev_flushed++;
+  }
 }
 
 static void master_forget_peer(gw_spi_master_t *m)
@@ -261,19 +307,28 @@ static int master_rev_prepare(gw_spi_master_t *m, uint32_t now_us)
   if (m->rev_seq && GwRouter_IsExpired(now_us, m->rev_oldest_us))
   {
     m->rev_expired += m->rev_count; /* never deliver late: drop the whole unacked batch */
+    gw_restore_counts[m->rev_sends ? GW_RS_SPI_UNCONFIRMED : GW_RS_EXPIRED] += m->rev_restore_count;
     m->rev_seq = 0U;
+    m->rev_restore_count = 0U;
   }
   if (m->rev_seq || !m->rev_ring) return m->rev_seq != 0U;
-  uint8_t n = 0;
+  uint8_t n = 0, rn = 0;
   while (n < GW_SPI_MAX_FRAMES && GwRing_Pop(m->rev_ring, &f) == 0)
   {
-    if (GwRouter_IsExpired(now_us, f.ts_us)) { m->rev_expired++; continue; }
+    if (GwRouter_IsExpired(now_us, f.ts_us))
+    {
+      if (GwT2can_IsRestoreFrame(&f)) gw_restore_counts[GW_RS_EXPIRED]++;
+      m->rev_expired++;
+      continue;
+    }
     if (n == 0U) m->rev_oldest_us = f.ts_us;
+    if (GwT2can_IsRestoreFrame(&f)) rn++;
     GwFrame_Encode(&m->rev_batch[n * GW_FRAME_RECORD_SIZE], &f);
     n++;
   }
   if (n == 0U) return 0;
   m->rev_count = n;
+  m->rev_restore_count = rn;
   uint8_t next = (uint8_t)(m->rev_next_seq + 1U);
   if (next == 0U) next = 1U;
   if (next == m->slave_rev_ack) next = (uint8_t)(next + 1U == 0U ? 1U : next + 1U);
@@ -289,6 +344,7 @@ static int master_rev_prepare(gw_spi_master_t *m, uint32_t now_us)
 void GwSpiMaster_Build(gw_spi_master_t *m, uint8_t out[GW_SPI_XFER_SIZE], uint32_t now_us)
 {
   uint8_t payload[GW_SPI_PAYLOAD_SIZE];
+  memset(payload, 0, sizeof(payload));
   size_t len = 0;
   gw_spi_hdr_t h = {0};
   h.msg_type = GW_SPI_MSG_DATA;
@@ -332,6 +388,13 @@ void GwSpiMaster_Build(gw_spi_master_t *m, uint8_t out[GW_SPI_XFER_SIZE], uint32
     len = GW_SPI_REV_HDR + (size_t)m->rev_count * GW_FRAME_RECORD_SIZE;
     if (m->rev_sends++) m->rev_retries++;
   }
+  if (m->feat_settings.enabled_mask || m->feat_settings.target_c)
+  {
+    h.flags |= GW_SPI_FLAG_FEAT_SETTINGS;
+    gw_put_u16(payload + GW_SPI_FEAT_OFFSET, m->feat_settings.enabled_mask);
+    payload[GW_SPI_FEAT_OFFSET + 2U] = m->feat_settings.target_c;
+    len = GW_SPI_PAYLOAD_SIZE;
+  }
   GwSpi_Encode(out, &h, payload, len);
 }
 
@@ -368,6 +431,7 @@ int GwSpiMaster_Receive(gw_spi_master_t *m, const uint8_t in[GW_SPI_XFER_SIZE], 
   {
     m->rev_acked += m->rev_count;
     m->rev_seq = 0U;
+    m->rev_restore_count = 0U;
   }
 
   if (!m->synced) { m->synced = 1U; m->expect_seq = h.seq; }

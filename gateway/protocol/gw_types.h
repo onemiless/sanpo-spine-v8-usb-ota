@@ -54,8 +54,9 @@ typedef struct
   uint32_t id;      /* 11-bit or 29-bit identifier */
   uint8_t port;     /* GW_PORT_CAN1..4 */
   uint8_t dlc;      /* raw classic DLC 0..15 (9..15 carry 8 data bytes) */
-  uint8_t flags;    /* GW_FRAME_FLAG_* */
-  uint8_t reserved;
+  uint8_t flags : 7; /* GW_FRAME_FLAG_* */
+  uint8_t tlssc_overlay : 1; /* local TX metadata only; never serialized */
+  uint8_t service_marker; /* local TX event correlation */
   uint8_t data[8];
 } gw_can_frame_t;
 

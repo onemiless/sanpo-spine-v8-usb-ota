@@ -339,11 +339,17 @@ const link = new FrameLink(packet => {
     assert.match(status.textContent, expected);
     assert.equal(values.children.length, 0);
   }
-  S.api = {features: async inputs => {assert.deepEqual(inputs, [4, 1]); return [0, 4, 40, 2, 0, 0, 0];}};
+  S.api = {features: async inputs => {assert.deepEqual(inputs, [4, 1]); return [0, 4, 40, 2, 0, 0, 0, 0];}};
   await refreshFeatures([4, 1]);
   assert.equal($('#hilReq2').checked, true);
+  assert.equal($('#hilReq7').checked, false);
   assert.equal($('#benchTarget').value, '40');
   assert.match($('#benchStatus').textContent, /Flash 已保存.*2/);
+  S.api = {features: async inputs => {assert.deepEqual(inputs, [256, 1]); return [0, 0x80, 40, 3, 0, 0, 0, 0x03];}};
+  await refreshFeatures([256, 1]);
+  assert.equal($('#hilReq7').checked, true);
+  assert.equal($('#hilReq8').checked, true);
+  assert.equal($('#hilReq9').checked, true);
   const payload = new Uint8Array(52);
   payload.set([0, 1, 1, 1]);
   S.api = {thermal: async enabled => { assert.equal(enabled, true); return payload; }};

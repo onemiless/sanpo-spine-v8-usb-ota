@@ -1,4 +1,5 @@
 #include "gw_router.h"
+#include "gw_feature_rewrite.h"
 
 #include <string.h>
 
@@ -39,6 +40,11 @@ int GwRouter_MatchReverse(const gw_config_t *cfg, const uint8_t port_of_bus[GW_L
   {
     const gw_rule_t *r = &cfg->rules[i];
     if (r->dir != GW_RULE_REVERSE || GwRule_C3Id(r) != in->id || r->dlc != in->dlc) continue;
+    /* Local feature exits never accept C3 payloads, including via a remapped ID. */
+    if (r->can_id == GW_FEAT_ID_DAS_CTRL || r->can_id == GW_FEAT_ID_DAS_CONFIG ||
+        r->can_id == GW_FEAT_ID_CHASSIS_CTRL || r->can_id == GW_FEAT_ID_ASSIST_CTRL ||
+        r->can_id == GW_FEAT_ID_SERVICE_REQ || r->can_id == GW_FEAT_ID_PREHEAT_HW4 ||
+        r->can_id == GW_FEAT_ID_PREHEAT_STD) return GW_REV_REFUSED;
     uint8_t port = port_of_bus[r->dst - GW_LOGICAL_BUS_1];
     if (!GW_IS_CAR_PORT(port)) return GW_REV_NO_MATCH; /* bus not identified */
     *out = *in; /* DLC, data[8] and ts_us byte-for-byte */

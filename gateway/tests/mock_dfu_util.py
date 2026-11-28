@@ -16,9 +16,14 @@ def opt(name):
 
 
 if "-l" in argv:
-    print(f'Found DFU: [0483:df11] ver=0200, devnum=7, cfg=1, intf=0, path="1-1", alt=0, '
-          f'name="@Internal Flash   /0x08000000/128*0002Kg", serial="{serial}"')
+    for sn in filter(None, [serial, os.environ.get("MOCK_PARKED_MASTER")]):
+        print(f'Found DFU: [0483:df11] ver=0200, devnum=7, cfg=1, intf=0, path="1-1", alt=0, '
+              f'name="@Internal Flash   /0x08000000/128*0002Kg", serial="{sn}"')
     sys.exit(0)
+if os.environ.get("MOCK_PARKED_MASTER") and opt("-S") == os.environ["MOCK_PARKED_MASTER"]:
+    if opt("-s") == "0x08000000:leave" and opt("-d") == "0483:df11":
+        sys.exit(0)
+    sys.exit(64)
 if opt("-S") != serial or opt("-d") != "0483:df11":
     print("dfu-util: No DFU capable USB device available", file=sys.stderr)
     sys.exit(74)

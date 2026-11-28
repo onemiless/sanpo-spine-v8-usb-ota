@@ -669,6 +669,17 @@ static void test_line_id_hw4(void)
   for (unsigned i = 16; i < 19; i++) feed_fp(&li, GW_PORT_CAN3, &c.fps[i], 2);
   CHECK_EQ(GwLineId_Tick(&li, 2000), GW_LINE_IDENTIFIED);
   CHECK(li.port_of_bus[0] == GW_PORT_CAN1 && li.port_of_bus[1] == GW_PORT_CAN2 && li.port_of_bus[2] == GW_PORT_CAN3);
+  GwLineId_IsolateCan1(&li, 2100);
+  CHECK_EQ(GwLineId_Tick(&li, 4100), GW_LINE_CAN1_ISOLATED);
+  CHECK_EQ(li.bus_of_port[1], GW_LOGICAL_BUS_2);
+  CHECK_EQ(li.bus_of_port[2], GW_LOGICAL_BUS_3);
+  feed_bus(&li, &c, GW_PORT_CAN1, GW_LOGICAL_BUS_1, 2);
+  CHECK_EQ(GwLineId_Tick(&li, 6099), GW_LINE_CAN1_ISOLATED);
+  CHECK_EQ(GwLineId_Tick(&li, 6100), GW_LINE_IDENTIFIED);
+  GwLineId_IsolateCan1(&li, 6200);
+  feed_fp(&li, GW_PORT_CAN2, &c.fps[0], 1);
+  CHECK_EQ(li.state, GW_LINE_PENDING);
+  CHECK_EQ(li.port_of_bus[0], GW_PORT_NONE);
   /* one stray cross-bus frame on an otherwise strong port: strict exclusivity -> AMBIGUOUS */
   GwLineId_Init(&li, &c, 0);
   feed_bus(&li, &c, GW_PORT_CAN1, GW_LOGICAL_BUS_1, 5);
@@ -881,7 +892,7 @@ static void test_reverse_gates(void)
   st.tx_drops = 33; st.rev_forwarded = 44; st.rev_remapped = 55; st.rev_drops = 66; st.rev_rejected = 77;
   st.car_tx_mask = 0x0A;
   GwStatus_Encode(&st, out_st);
-  CHECK_EQ(GW_STATUS_SIZE, 88);
+  CHECK_EQ(GW_STATUS_SIZE, 148);
   CHECK(gw_get_u32(out_st + 67) == 33 && gw_get_u32(out_st + 71) == 44 && gw_get_u32(out_st + 75) == 55 &&
         gw_get_u32(out_st + 79) == 66 && gw_get_u32(out_st + 83) == 77 && out_st[87] == 0x0A);
 }
@@ -1038,6 +1049,25 @@ static void test_spi_rev_tx(void)
   CHECK_EQ(sim.master.rev_seq, 0);
   CHECK_EQ(sim.master.rev_flushed, flushed0 + 1U);
   CHECK_EQ(GwRing_Count(&srev), 0);
+
+  /* Restore-frame drop accounting across SPI batch expiry and master flush */
+  uint32_t rs_exp0 = gw_restore_counts[GW_RS_EXPIRED];
+  uint32_t rs_unc0 = gw_restore_counts[GW_RS_SPI_UNCONFIRMED];
+  uint32_t rs_blk0 = gw_restore_counts[GW_RS_BLOCKED];
+  f = mkframe(GW_PORT_CAN1, GW_T2CAN_DAS_CONFIG_ID, 6, 0, t + 20000U);
+  GwRing_Push(&mrev, &f);
+  for (int k = 0; k < 4; k++) sim_transfer(&sim, t + 20000U + (uint32_t)k * 40000U, 1, 0);
+  CHECK_EQ(gw_restore_counts[GW_RS_EXPIRED] - rs_exp0, 0U);
+  CHECK_EQ(gw_restore_counts[GW_RS_SPI_UNCONFIRMED] - rs_unc0, 1U);
+  CHECK_EQ(sim.master.rev_restore_count, 0);
+  f = mkframe(GW_PORT_CAN1, GW_T2CAN_DAS_CONFIG_ID, 6, 0, t + 200000U);
+  GwRing_Push(&mrev, &f);
+  sim_transfer(&sim, t + 200500U, 1, 0);
+  CHECK_EQ(sim.master.rev_restore_count, 1);
+  GwSpiMaster_FlushRev(&sim.master);
+  CHECK_EQ(gw_restore_counts[GW_RS_BLOCKED] - rs_blk0, 0U);
+  CHECK_EQ(gw_restore_counts[GW_RS_SPI_UNCONFIRMED] - rs_unc0, 2U);
+  CHECK_EQ(sim.master.rev_restore_count, 0);
 }
 
 /* ------------------------------------------------------------------ Phase 2: SPI selective filter */
@@ -1256,10 +1286,10 @@ static void test_flash_store(void)
   CHECK_EQ(st.generation, 1);
 
   /* Old firmware leaves the trailer erased. Reboot loads the legacy image and defaults. */
-  memset(flash_ptr(GW_FLASH_CFG_SLOT_A + GW_SLOT_SIZE), 0xff, 8);
+  memset(flash_ptr(GW_FLASH_CFG_SLOT_A + GW_SLOT_SIZE), 0xff, GW_SLOT_EXT_V2_SIZE);
   CHECK_EQ(GwFlashStore_Load(&st, &ops, &cfg, out), GW_STORE_OK);
   CHECK(st.settings.enabled_mask == 0 && st.settings.target_c == 40);
-  gw_feature_settings_t selected = {0x55, 45};
+  gw_feature_settings_t selected = {0x0355U, 45};
   g_fail_program_after = 512;
   CHECK_EQ(GwFlashStore_SaveSettings(&st, img, selected), GW_STORE_E_IO);
   g_fail_program_after = -1;
@@ -1268,7 +1298,7 @@ static void test_flash_store(void)
   CHECK_EQ(GwFlashStore_SaveSettings(&st, img, selected), GW_STORE_OK);
   memset(&st, 0, sizeof(st));
   CHECK_EQ(GwFlashStore_Load(&st, &ops, &cfg, out), GW_STORE_OK);
-  CHECK(st.settings.enabled_mask == 0x55 && st.settings.target_c == 45 && !memcmp(img,out,sizeof(img)));
+  CHECK(st.settings.enabled_mask == 0x0355U && st.settings.target_c == 45 && !memcmp(img,out,sizeof(img)));
   CHECK_EQ(GwFlashStore_SaveSettings(&st, img, selected), GW_STORE_OK);
   CHECK(st.generation == 2 && st.active_slot == 1);
   /* An invalid trailer cannot displace the old slot. */
@@ -1767,6 +1797,43 @@ static void test_feature_rewrite(void)
   GwFeat_RewriteFrame(&f, &s, &st);
   CHECK_EQ(f.data[7], 0x90);
 
+  /* FSD visualisation with AP auto-pause: paused when DAS unknown or AP active, active when non-AP */
+  s.enabled_mask = (uint16_t)(GW_FEAT_BIT_FSD | GW_FEAT_BIT_FSD_AP_PAUSE);
+  f = mkframe(GW_PORT_C3, GW_FEAT_ID_DAS_CTRL, 8, 0, 0);
+  memcpy(f.data, mux0, 8);
+  GwFeat_RewriteFrame(&f, &s, &st); /* das_state == 0xFF -> paused */
+  CHECK_EQ(f.data[5], mux0[5]);
+  gw_can_frame_t das_nonap = mkframe(GW_PORT_CAN1, 0x399, 8, 0, 0);
+  das_nonap.data[0] = 2; /* available, not active */
+  GwFeat_ObserveState(&st, &das_nonap, 500);
+  GwFeat_RewriteFrame(&f, &s, &st);
+  CHECK_EQ(f.data[5], 0x41);
+  das_nonap.data[0] = 3; /* AP active -> paused */
+  GwFeat_ObserveState(&st, &das_nonap, 600);
+  memcpy(f.data, mux0, 8);
+  GwFeat_RewriteFrame(&f, &s, &st);
+  CHECK_EQ(f.data[5], mux0[5]);
+  memcpy(f.data, mux2, 8);
+  GwFeat_RewriteFrame(&f, &s, &st);
+  CHECK_EQ(f.data[7], mux2[7]);
+
+  /* R79 / EU Unlock + Summon on 0x3FD mux 1 (r79_fixed_policy_pure.h) */
+  const uint8_t mux1[8] = {0x01, 0x11, 0xFF, 0x22, 0x33, 0x05, 0x44, 0x55};
+  f = mkframe(GW_PORT_C3, GW_FEAT_ID_DAS_CTRL, 8, 0, 0);
+  memcpy(f.data, mux1, 8);
+  s.enabled_mask = GW_FEAT_BIT_R79;
+  GwFeat_RewriteFrame(&f, &s, &st);
+  CHECK_EQ(f.data[2], (uint8_t)(0xFF & ~0x08)); /* bit 19 cleared, bit 18 preserved */
+  CHECK_EQ(f.data[5], (uint8_t)(0x05 | 0x80));  /* bit 47 set */
+  CHECK_EQ(f.data[0], mux1[0]);
+  CHECK_EQ(f.data[7], mux1[7]);
+  memcpy(f.data, mux1, 8);
+  s.enabled_mask = (uint16_t)(GW_FEAT_BIT_R79 | GW_FEAT_BIT_SUMMON_FORCE0);
+  GwFeat_RewriteFrame(&f, &s, &st);
+  CHECK_EQ(f.data[2], (uint8_t)(0xFF & ~(0x08 | 0x04))); /* bit 19 and bit 18 cleared */
+  CHECK_EQ(f.data[5], (uint8_t)(0x05 | 0x80));
+  s.enabled_mask = GW_FEAT_BIT_FSD;
+
   /* A physical car-port output is never modified. */
   f.port = GW_PORT_CAN2;
   memcpy(f.data, mux2, 8);
@@ -1783,7 +1850,7 @@ static void test_feature_rewrite(void)
   GwFeat_RewriteFrame(&f, &s, &st);
   CHECK_EQ(f.data[5], mux0[5]);
 
-  /* TLSSC overlay: 0x3FD mux0 data[4] bits 6/7, gated on AP and released only when owned */
+  /* TLSSC overlay: 0x3FD mux0 data[4] bits 6/7, requires fresh AP or ACC engagement */
   GwFeat_StateInit(&st);
   gw_can_frame_t das = mkframe(GW_PORT_CAN1, 0x399, 8, 0, 0);
   das.data[0] = 5; /* ACTIVE_NAV: AP active and NOA active */
@@ -1839,7 +1906,33 @@ static void test_feature_rewrite(void)
   CHECK_EQ(st.noa_active, 0);
   f.data[4] = 0;
   GwFeat_RewriteFrame(&f, &s, &st);
-  CHECK_EQ(f.data[4], 0);
+  CHECK_EQ(f.data[4], 0); /* neither AP nor ACC confirmed */
+
+  GwFeat_StateInit(&st);
+  das.data[0] = 2; /* AP available, not engaged */
+  GwFeat_ObserveState(&st, &das, 3000);
+  gw_can_frame_t acc = mkframe(GW_PORT_CAN1, 0x2B9, 8, 0, 0);
+  for (unsigned raw = 0; raw < 16; raw++)
+  {
+    acc.data[1] = (uint8_t)(raw << 4);
+    GwFeat_ObserveState(&st, &acc, 3000);
+    f.data[4] = 0;
+    GwFeat_RewriteFrame(&f, &s, &st);
+    CHECK_EQ(f.data[4], raw == 3 || raw == 4 ? GW_FEAT_TLSSC_MASK : 0);
+  }
+  acc.data[1] = 4U << 4;
+  GwFeat_ObserveState(&st, &acc, 3000);
+  GwFeat_ExpireState(&st, 3101);
+  f.data[4] = 0;
+  GwFeat_RewriteFrame(&f, &s, &st);
+  CHECK_EQ(f.data[4], 0); /* stale ACC and standby AP */
+  GwFeat_StateInit(&st);
+  GwFeat_ObserveState(&st, &acc, 3200);
+  GwFeat_RewriteFrame(&f, &s, &st);
+  CHECK_EQ(f.data[4], 0); /* pause-in-NOA requires known DAS status */
+  s.enabled_mask = GW_FEAT_BIT_TLSSC;
+  GwFeat_RewriteFrame(&f, &s, &st);
+  CHECK_EQ(f.data[4], GW_FEAT_TLSSC_MASK);
 
   /* highway pause: 0x238 needs gpsRoadMatch + two consecutive controlledAccess frames */
   gw_feature_state_t hw;
@@ -1867,6 +1960,8 @@ static void test_feature_rewrite(void)
   /* stale road context fails open: the overlay is asserted again */
   GwFeat_ExpireState(&hw, 2400 + GW_FEAT_ROAD_FRESH_MS + 1);
   CHECK_EQ(hw.highway_confirmed, 0);
+  das.data[0] = 3;
+  GwFeat_ObserveState(&hw, &das, 2400 + GW_FEAT_ROAD_FRESH_MS + 1);
   GwFeat_RewriteFrame(&f, &s, &hw);
   CHECK_EQ(f.data[4], (uint8_t)(mux0[4] | 0xC0));
 
@@ -1887,6 +1982,36 @@ static void test_feature_rewrite(void)
   CHECK_EQ(f.data[0], 0xDB);
   CHECK(!memcmp(f.data + 1, cfg331 + 1, 5));
 
+  /* Four stock lane-change features: 0x293 Auto Lane Change Enable (+checksum) & 0x3F8 compositor. */
+  GwFeat_StateInit(&st);
+  const uint8_t stock293[8] = {0x01, 0x0C, 0x15, 0x90, 0x55, 0x15, 0x5F, 0x10};
+  const uint8_t stock3f8[8] = {0x03, 0x08, 0x88, 0x00, 0x19, 0x3D, 0xDC, 0x24};
+  s.enabled_mask = (uint16_t)(GW_FEAT_BIT_ALC_ENABLE | GW_FEAT_BIT_CONFIRM_FREE |
+                              GW_FEAT_BIT_OFF_HWY_ALC | (3U << GW_FEAT_BLIND_SPOT_SHIFT));
+  /* AP inactive: neither 0x293 nor 0x3F8 is modified. */
+  f = mkframe(GW_PORT_CAN1, GW_FEAT_ID_CHASSIS_CTRL, 8, 0, 0);
+  memcpy(f.data, stock293, 8);
+  CHECK_EQ(GwFeat_RewriteCarFrame(&f, GW_PORT_CAN1, &s, &st), 0);
+  CHECK(!memcmp(f.data, stock293, 8));
+  f = mkframe(GW_PORT_CAN1, GW_FEAT_ID_ASSIST_CTRL, 8, 0, 0);
+  memcpy(f.data, stock3f8, 8);
+  CHECK_EQ(GwFeat_RewriteCarFrame(&f, GW_PORT_CAN1, &s, &st), 0);
+  CHECK(!memcmp(f.data, stock3f8, 8));
+  /* AP active: 0x293 bits 24..25 -> 1 + 8-bit sum checksum; 0x3F8 clears bit1, sets bit56, bits52..53 -> 2 (Mad Max). */
+  das.data[0] = 3;
+  GwFeat_ObserveState(&st, &das, 3000);
+  f = mkframe(GW_PORT_CAN1, GW_FEAT_ID_CHASSIS_CTRL, 8, 0, 0);
+  memcpy(f.data, stock293, 8);
+  CHECK_EQ(GwFeat_RewriteCarFrame(&f, GW_PORT_CAN1, &s, &st), 1);
+  CHECK_EQ(f.data[3], 0x91);
+  CHECK_EQ(f.data[7], 0x11); /* 0x10 + 1 */
+  f = mkframe(GW_PORT_CAN1, GW_FEAT_ID_ASSIST_CTRL, 8, 0, 0);
+  memcpy(f.data, stock3f8, 8);
+  CHECK_EQ(GwFeat_RewriteCarFrame(&f, GW_PORT_CAN1, &s, &st), 1);
+  CHECK_EQ(f.data[0], 0x01); /* bit 1 cleared */
+  CHECK_EQ(f.data[6], 0xEC); /* bits 52..53: 1 -> 2 (Mad Max) */
+  CHECK_EQ(f.data[7], 0x25); /* bit 56 set */
+
   /* injected payloads are the reference constants, verbatim */
   const uint8_t hw4[8] = {0xAF, 0x24, 0x9D, 0x1D, 0xFF, 0x03, 0xF2, 0x07};
   const uint8_t std[8] = {0xAB, 0x50, 0xC8, 0x13, 0xFF, 0x03, 0x8E, 0x14};
@@ -1902,13 +2027,20 @@ static void test_feature_rewrite(void)
   uint8_t zero[8] = {0};
   CHECK(!memcmp(pay, zero, 8));
 
-  /* preheat scheduler: 15 s boot delay, 100 ms period, auto-off at the target temperature */
+  /* preheat scheduler: 15 s boot delay, 100 ms period, 0x212 BMS interlock, auto-off at target */
   GwFeat_StateInit(&st);
   s.enabled_mask = GW_FEAT_BIT_HEAT;
   CHECK_EQ(GwFeat_PreheatDue(1000, 0, 0, &s, &st), 0);
   CHECK_EQ(GwFeat_PreheatDue(15000, 0, 0, &s, &st), 0);
   st.pack_temp_valid = 1;
   st.pack_temp_ms = 15000;
+  CHECK_EQ(GwFeat_PreheatDue(15000, 0, 0, &s, &st), 0); /* BMS 0x212 not yet seen: fail-closed */
+  gw_can_frame_t bms = mkframe(GW_PORT_CAN2, 0x212, 8, 0, 0);
+  bms.data[0] = 0x00; /* BMS denies preheat */
+  GwFeat_ObserveState(&st, &bms, 15000);
+  CHECK_EQ(GwFeat_PreheatDue(15000, 0, 0, &s, &st), 0);
+  bms.data[0] = 0x08; /* BMS permits preheat */
+  GwFeat_ObserveState(&st, &bms, 15000);
   CHECK_EQ(GwFeat_PreheatDue(15000, 0, 0, &s, &st), 1);
   CHECK_EQ(GwFeat_PreheatDue(15100, 0, 15050, &s, &st), 0);
   CHECK_EQ(GwFeat_PreheatDue(15150, 0, 15050, &s, &st), 1);
@@ -1916,6 +2048,7 @@ static void test_feature_rewrite(void)
   pt.data[0] = 0x20; /* mux 0 */
   pt.data[4] = 0x7A; /* 122 * 0.5 - 40 = 21 C */
   GwFeat_ObserveState(&st, &pt, 20000);
+  GwFeat_ObserveState(&st, &bms, 20000);
   CHECK_EQ(st.pack_temp_valid, 1);
   CHECK_EQ(GwFeat_PreheatDue(20100, 0, 0, &s, &st), 1);
   pt.data[4] = 160; /* 40 C: the configured target */
@@ -1923,6 +2056,8 @@ static void test_feature_rewrite(void)
   CHECK_EQ(GwFeat_PreheatDue(20300, 0, 0, &s, &st), 0);
   GwFeat_ExpireState(&st, 20200 + GW_FEAT_PACK_TEMP_FRESH_MS + 1);
   CHECK_EQ(st.pack_temp_valid, 0);
+  CHECK_EQ(st.bms_valid, 0);
+  CHECK_EQ(st.bms_permitted, 0);
   CHECK_EQ(GwFeat_PreheatDue(20200 + GW_FEAT_PACK_TEMP_FRESH_MS + 2, 0, 0, &s, &st), 0);
   s.enabled_mask = 0;
   CHECK_EQ(GwFeat_PreheatDue(30000, 0, 0, &s, &st), 0);
@@ -1939,6 +2074,7 @@ static void test_feature_rewrite(void)
   CHECK_EQ(st.trip_hw4, 0);
   pt.data[4] = 122;
   GwFeat_ObserveState(&st, &pt, 20000);
+  GwFeat_ObserveState(&st, &bms, 20000);
   CHECK_EQ(GwFeat_PreheatDue(20000, 0, 0, &s, &st), 1);
 }
 

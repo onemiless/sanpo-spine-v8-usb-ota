@@ -95,6 +95,16 @@ gcc -std=gnu11 -Wall -Wextra -Werror -fsanitize=address,undefined -Igateway/prot
 python3 -m unittest discover -s gateway/tests -v
 ```
 
+### CAN1 故障诊断与隔离
+
+MCU2 在 RAM 中各保留本次上电首次 error-passive 和首次 bus-off 的时间、PSR、ECR 和当时仍待发的硬件槽位 ID。读取不会清除记录，重启会清除。待发 ID 只能说明该帧在队列中。
+
+```sh
+python3 gateway/host/sanpo_gw_cli.py --serial 206C387F4B4B can1-errors
+```
+
+MCU1 已确认映射且 SPI 配置同步时，单独 CAN1 bus-off 进入 `CAN1_ISOLATED`。清掉原 CAN4 待发队列后，只允许 CAN2、CAN3 的现有正向路由。CAN1 退出 bus-off 后需在两秒识别窗口内重新满足原指纹条件，才重新开放 CAN1 和反向发送。出现相矛盾的指纹、第二个故障端口或失去配置同步时，撤销保留映射。
+
 ## Phase 0：标定与 USB OTA（Mac，Route A）
 
 1. 标定，每颗 MCU 执行一次。工具会把 12 位序列号与角色绑定写入 `gateway/host/devices.json`，与已有绑定冲突时拒绝写入。V83 管理口为 `…2`，网关固件的单 CDC 口为 `…1`。
@@ -120,6 +130,8 @@ python3 -m unittest discover -s gateway/tests -v
    python3 gateway/host/sanpo_gw_ota.py flash --role mcu1 --bin gateway/build/mcu1_gateway/mcu1_gateway.bin
    python3 gateway/host/sanpo_gw_ota.py flash --role mcu2 --bin gateway/build/mcu2_collector/mcu2_collector.bin
    ```
+
+   若 MCU2 应答后 DFU 不枚举，已校准的双网关可在 MCU2 的 flash 命令后附加 `--park-mcu1`。先释放 Studio 的管理口。工具临时让 MCU1 进入 ROM，验证 MCU2 上 SPI 已静默，再按序列号刷 MCU2；结束或刷写报错时让 MCU1 返回原应用。此过程会短暂停止网关转发，请在隔离台架使用。
 
    工具按以下顺序执行：
    1. 校验 `.bin` 不超过 106496 字节且向量表有效，并拒绝角色不符的镜像。
@@ -180,3 +192,13 @@ python3 gateway/host/sanpo_gw_studio.py --lan    # 监听 0.0.0.0 并打印局�
 - 车侧端口在 Normal 模式下会对总线上的帧发送 ACK，并参与错误帧；这是反向发送的必然代价，因此只对反向规则出口端口开启，且仅在 `BIDIR_ACTIVE` 期间。模式切换会重新初始化该 FDCAN，期间（微秒级）可能丢失该端口 RX FIFO 中的帧。
 - 反向停等协议每批次至少占两次 SPI 传输（约 2 ms），容量远高于 3 条规则 × 100 Hz 的上限。
 - 主从任一侧刚上电、SPI 尚未同步前，从机最多有 4 个批次可能丢失；选择性过滤生效前（MCU2 尚无配置镜像）转发全部帧。
+
+### 将底盘 GPS 转发到 C3
+
+`host/ch_gps_forward_rules.json` 包含两条 CH → C3 正向规则。`0x309/8` 携带经纬度与水平精度，`0x2F8/8` 携带 GPS 地速、航向和 HDOP。两条规则均从 Chassis 取原始载荷，使用原 ID。Vehicle 上重复的 `0x309` 不参与转发。
+
+从 Studio 导出当前配置为 `current.json`。若尚无这两条规则，在仓库根目录生成可导入 Studio 的完整配置：
+
+```sh
+jq --slurpfile gps gateway/host/ch_gps_forward_rules.json '.rules += $gps[0]' current.json > current-with-gps.json
+```

@@ -17,11 +17,13 @@ int main(int argc, char **argv)
 
   const uint8_t buses[] = {GW_LOGICAL_BUS_1, GW_LOGICAL_BUS_2, GW_LOGICAL_BUS_3};
   gw_feature_settings_t settings = {.enabled_mask = GW_FEAT_BIT_TLSSC | GW_FEAT_BIT_FSD |
-    GW_FEAT_BIT_RESTORE | GW_FEAT_BIT_HEAT | GW_FEAT_BIT_SERVICE, .target_c = 40};
+    GW_FEAT_BIT_RESTORE | GW_FEAT_BIT_HEAT | GW_FEAT_BIT_SERVICE | GW_FEAT_BIT_R79 | GW_FEAT_BIT_SUMMON_FORCE0, .target_c = 40};
   gw_can_frame_t out, inputs[] = {
     {.port = GW_PORT_CAN1, .id = 0x399, .dlc = 8, .data = {3}},
     {.port = GW_PORT_CAN1, .id = GW_FEAT_ID_DAS_CTRL, .dlc = 8},
+    {.port = GW_PORT_CAN1, .id = GW_FEAT_ID_DAS_CTRL, .dlc = 8, .data = {1, 0, 0x0C, 0, 0, 0, 0, 0}},
     {.port = GW_PORT_CAN1, .id = GW_FEAT_ID_DAS_CONFIG, .dlc = 6},
+    {.port = GW_PORT_CAN2, .id = 0x212, .dlc = 8, .data = {8}},
     {.port = GW_PORT_CAN2, .id = 0x332, .dlc = 6, .data = {0,0,0,0,122}},
     {.port = GW_PORT_CAN2, .id = GW_FEAT_ID_PREHEAT_STD, .dlc = 8}
   };
@@ -32,8 +34,10 @@ int main(int argc, char **argv)
     int rule = GwGateway_Forward(&cfg, buses, &inputs[i], &out, NULL, &settings, 20000, 0);
     if (inputs[i].id == GW_FEAT_ID_PREHEAT_STD) assert(rule < 0);
     else assert(rule >= 0 && out.port == GW_PORT_C3);
-    if (inputs[i].id == GW_FEAT_ID_DAS_CTRL)
+    if (inputs[i].id == GW_FEAT_ID_DAS_CTRL && inputs[i].data[0] == 0)
       assert(out.data[4] == GW_FEAT_TLSSC_MASK && out.data[5] == GW_FEAT_FSD_MUX0_MASK && !inputs[i].data[4]);
+    if (inputs[i].id == GW_FEAT_ID_DAS_CTRL && inputs[i].data[0] == 1)
+      assert(out.data[2] == 0x00 && out.data[5] == GW_FEAT_HARDCORE_SUMMON_MASK);
     if (inputs[i].id == GW_FEAT_ID_DAS_CONFIG) assert(out.data[0] == 0x1B);
   }
   gw_can_frame_t storage[4];

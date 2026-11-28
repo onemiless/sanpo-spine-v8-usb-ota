@@ -19,11 +19,17 @@
 #define GW_SLOT_SIZE  (8U + GW_CFG_IMAGE_SIZE + 8U)
 
 /* Optional annotated slot: the original 1000 bytes remain readable by older firmware.
- * The additional doubleword is programmed and checked before committing the base record. */
-#define GW_SLOT_RECORD_SIZE (GW_SLOT_SIZE + 8U)
+ * The additional doublewords are programmed and checked before committing the base record. */
+#define GW_SLOT_EXT_V1_SIZE 8U
+#define GW_SLOT_EXT_V2_SIZE 16U
+#define GW_SLOT_RECORD_SIZE (GW_SLOT_SIZE + GW_SLOT_EXT_V2_SIZE)
+#define GW_FEATURE_MASK_MAX 0x7FFFU
+
 typedef struct
 {
-  uint8_t enabled_mask; /* bits 0..6: heat, visualization, service, TLSSC, highway, NOA, restore */
+  /* bits 0..14: heat, visualization, service, TLSSC, highway, NOA, restore, R79/Summon, Summon Force0,
+   * FSD AP pause, Auto Lane Change Enable, Confirm-Free, Off-Highway ALC, Blind Spot mode (bits 13..14). */
+  uint16_t enabled_mask;
   uint8_t target_c;
 } gw_feature_settings_t;
 

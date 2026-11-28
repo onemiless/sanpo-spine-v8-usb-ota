@@ -13,9 +13,12 @@
 #include "gw_can.h"
 #include "gw_mgmt.h"
 #include "gw_ota.h"
+#include "gw_feature_rewrite.h"
 #include "gw_router.h"
+#include "gw_t2can.h"
 #include "gw_spi_link.h"
 #include "usb_device.h"
+#include <string.h>
 
 #if GW_MCU_ROLE != 2
 #error "mcu2_collector must be built with GW_MCU_ROLE=2"
@@ -33,12 +36,100 @@ static gw_can_t s_can1, s_can2;
 static gw_spi_slave_t s_spi;
 static uint8_t s_peer_online;
 static uint32_t s_rev_rejected, s_rev_drops;
+static gw_feature_state_t s_feat_state;
+static uint32_t s_preheat_ms;
+static uint8_t s_tlssc_may_be_pending;
+static uint8_t s_local_latched;
+static uint8_t s_latched_ports[GW_LOGICAL_BUS_COUNT];
+static uint32_t s_latched_hash;
+static gw_feature_settings_t s_latched_feat;
+
+static void reset_local_features(void)
+{
+  GwFeat_StateInit(&s_feat_state);
+  s_preheat_ms = 0U;
+}
+
+static uint16_t feature_bits(uint32_t id)
+{
+  switch (id)
+  {
+    case GW_FEAT_ID_DAS_CONFIG: return GW_FEAT_BIT_RESTORE;
+    case GW_FEAT_ID_DAS_CTRL: return GW_FEAT_BIT_TLSSC | GW_FEAT_BIT_HIGHWAY | GW_FEAT_BIT_NOA |
+                                   GW_FEAT_BIT_FSD | GW_FEAT_BIT_FSD_AP_PAUSE | GW_FEAT_BIT_R79 | GW_FEAT_BIT_SUMMON_FORCE0;
+    case GW_FEAT_ID_CHASSIS_CTRL: return GW_FEAT_BIT_ALC_ENABLE;
+    case GW_FEAT_ID_ASSIST_CTRL: return GW_FEAT_BIT_CONFIRM_FREE | GW_FEAT_BIT_OFF_HWY_ALC | GW_FEAT_BLIND_SPOT_MASK;
+    case GW_FEAT_ID_SERVICE_REQ: return GW_FEAT_BIT_SERVICE;
+    case GW_FEAT_ID_PREHEAT_HW4:
+    case GW_FEAT_ID_PREHEAT_STD: return GW_FEAT_BIT_HEAT;
+    default: return 0U;
+  }
+}
+
+static void abort_revoked_slots(gw_can_t *c, uint8_t remote_revoked, uint16_t changed)
+{
+  uint32_t slots = 0U;
+  for (unsigned i = 0; i < 3U; i++)
+  {
+    uint16_t bits = feature_bits(c->tx_id[i]);
+    if ((!bits && remote_revoked) || (bits & changed)) slots |= 1U << i;
+  }
+  if (slots) (void)GwCan_TxAbortMask(c, slots);
+}
+
+static uint8_t local_feat_exit_mask(const gw_config_t *cfg, const uint8_t ports[GW_LOGICAL_BUS_COUNT])
+{
+  if (!(cfg->flags & GW_CFG_FLAG_ENABLE_REVERSE_TX) || !GwRouter_ValidPortMap(cfg, ports)) return 0U;
+  uint8_t mask = 0U;
+  for (unsigned i = 0; i < cfg->rule_count && i < GW_CFG_MAX_RULES; i++)
+  {
+    const gw_rule_t *r = &cfg->rules[i];
+    if (r->dir == GW_RULE_REVERSE && feature_bits(r->can_id))
+      mask |= (uint8_t)(1U << ports[r->dst - GW_LOGICAL_BUS_1]);
+  }
+  return mask;
+}
 
 /* MCU2's own view of whether MCU1's BIDIR_ACTIVE claim can be trusted. */
 static uint8_t bidir_ok(void)
 {
   return s_peer_online && GwSpiLink_SlaveHealthy() && s_spi.mirror_valid && s_spi.master_mode == GW_MODE_BIDIR_ACTIVE &&
-         s_spi.master_hash == s_spi.mirror_hash && s_spi.master_map_epoch > 0U;
+         s_spi.master_hash == s_spi.mirror_hash && s_spi.master_map_epoch > 0U &&
+         GwRouter_ValidPortMap(&s_spi.mirror, s_spi.master_port_of_bus);
+}
+
+/* Local car-side T2CAN TX requires an initial confirmed line map, then stays latched across SPI dropouts
+ * until reboot, config change, or local bus-off. */
+static uint8_t local_feat_ok(void)
+{
+  return s_local_latched && s_spi.mirror_valid && s_spi.mirror_hash == s_latched_hash &&
+         (s_spi.mirror.flags & GW_CFG_FLAG_ENABLE_REVERSE_TX) &&
+         !s_can1.bus_off && !s_can2.bus_off &&
+         GwRouter_ValidPortMap(&s_spi.mirror, s_latched_ports);
+}
+
+static void update_local_latch(uint8_t ok)
+{
+  if (!s_spi.mirror_valid || !(s_spi.mirror.flags & GW_CFG_FLAG_ENABLE_REVERSE_TX) ||
+      s_can1.bus_off || s_can2.bus_off ||
+      (s_local_latched && s_spi.mirror_hash != s_latched_hash))
+  {
+    s_local_latched = 0U;
+    memset(s_latched_ports, 0, sizeof(s_latched_ports));
+    s_latched_hash = 0U;
+    memset(&s_latched_feat, 0, sizeof(s_latched_feat));
+    return;
+  }
+  if (ok && local_feat_exit_mask(&s_spi.mirror, s_spi.master_port_of_bus) != 0U)
+  {
+    if (!s_local_latched || memcmp(s_latched_ports, s_spi.master_port_of_bus, sizeof(s_latched_ports)) != 0)
+    {
+      memcpy(s_latched_ports, s_spi.master_port_of_bus, sizeof(s_latched_ports));
+      s_latched_hash = s_spi.mirror_hash;
+      s_local_latched = 1U;
+    }
+    s_latched_feat = s_spi.feat_settings;
+  }
 }
 
 static uint8_t mode(void)
@@ -71,13 +162,157 @@ static void fill_status(gw_status_t *st)
   st->car_tx_mask = (uint8_t)((s_can1.monitoring ? 0U : 0x02U) | (s_can2.monitoring ? 0U : 0x04U));
 }
 
-static const gw_mgmt_hooks_t s_hooks = {fill_status, NULL, cfg_image, mode, NULL};
+static uint16_t diag(uint8_t type, const uint8_t *p, uint16_t len, uint8_t *out)
+{
+  (void)p;
+  if (type != GW_CMD_GET_CAN1_ERRORS || len)
+  {
+    out[0] = type != GW_CMD_GET_CAN1_ERRORS ? GW_ST_NOT_SUPPORTED : GW_ST_BAD_LEN;
+    return 1U;
+  }
+  out[0] = GW_ST_OK;
+  uint16_t n = 2U;
+  out[1] = 0U;
+  for (unsigned i = 0; i < 2; i++)
+    if (s_can1.first_error[i].valid)
+    {
+      out[1] |= (uint8_t)(1U << i);
+      memcpy(out + n, s_can1.first_error[i].data, sizeof(s_can1.first_error[i].data));
+      n += sizeof(s_can1.first_error[i].data);
+    }
+  return n;
+}
 
-static void drain(gw_ring_t *r)
+static const gw_mgmt_hooks_t s_hooks = {fill_status, NULL, cfg_image, mode, diag};
+
+static int local_car_tx(gw_can_t *c, gw_ring_t *txq, const gw_can_frame_t *f,
+                        uint32_t local_rx_us, uint8_t has_rx_us, uint32_t now_us)
+{
+  int restore = GwT2can_IsRestoreFrame(f);
+  if (!c || !local_feat_ok() || c->bus_off || c->monitoring ||
+      !GwRouter_VerifyCarTx(&s_spi.mirror, s_latched_ports, f, GW_PHASE, GW_MODE_BIDIR_ACTIVE))
+  {
+    if (restore) gw_restore_counts[GW_RS_BLOCKED]++;
+    return 0;
+  }
+  if (has_rx_us && GwRouter_IsExpired(now_us, local_rx_us))
+  {
+    if (restore) gw_restore_counts[GW_RS_EXPIRED]++;
+    s_rev_drops++;
+    return 0;
+  }
+  int sent_now = GwRing_Count(txq) == 0U &&
+                 (has_rx_us ? GwCan_TransmitTimed(c, f, GW_MODE_BIDIR_ACTIVE, local_rx_us)
+                            : GwCan_Transmit(c, f, GW_MODE_BIDIR_ACTIVE)) == 0;
+  if (sent_now)
+  {
+    if (restore) gw_restore_counts[GW_RS_QUEUED]++;
+    return 1;
+  }
+  /* Periodic requests are recomputed from live settings and BMS state on the next tick. */
+  if (!has_rx_us) return 0;
+  gw_can_frame_t qf = *f;
+  qf.ts_us = (uint32_t)(local_rx_us + (uint32_t)s_spi.time_offset_us);
+  int queued = GwRing_Push(txq, &qf) == 0;
+  if (restore) gw_restore_counts[queued ? GW_RS_QUEUED : GW_RS_FULL]++;
+  if (!queued) s_rev_drops++;
+  return queued;
+}
+
+static void revoke_inactive_tlssc(uint32_t now_ms)
+{
+  GwFeat_ExpireState(&s_feat_state, now_ms);
+  if (!s_tlssc_may_be_pending || GwFeat_TlsscAllowed(&s_latched_feat, &s_feat_state)) return;
+
+  gw_can_t *ports[] = {&s_can1, &s_can2};
+  gw_ring_t *queues[] = {&s_txq1, &s_txq2};
+  for (unsigned i = 0; i < 2; i++)
+  {
+    gw_can_t *c = ports[i];
+    if (c->tlssc_slots) (void)GwCan_TxAbortMask(c, c->tlssc_slots);
+    s_rev_drops += GwRing_DiscardTlssc(queues[i]);
+  }
+  s_tlssc_may_be_pending = 0U;
+}
+
+static void local_car_rx(const gw_can_frame_t *f, uint32_t now_ms, uint32_t now_us)
+{
+  int restore = GwT2can_IsRestoreFrame(f);
+  if (!local_feat_ok())
+  {
+    if (restore) gw_restore_counts[GW_RS_BLOCKED]++;
+    return;
+  }
+  uint8_t chassis = s_latched_ports[GW_LOGICAL_BUS_1 - GW_LOGICAL_BUS_1];
+  uint8_t vehicle = s_latched_ports[GW_LOGICAL_BUS_2 - GW_LOGICAL_BUS_1];
+  if ((f->port == chassis && (f->id == 0x399U || f->id == GW_FEAT_ID_ACC_STATUS)) ||
+      (f->port == vehicle && (f->id == 0x238U || f->id == 0x332U || f->id == 0x212U ||
+                              f->id == GW_FEAT_ID_PREHEAT_STD || f->id == GW_FEAT_ID_PREHEAT_HW4)))
+  {
+    uint32_t age_us = now_us - f->ts_us;
+    if (age_us <= GW_REV_MAX_AGE_US)
+    {
+      GwFeat_ObserveState(&s_feat_state, f, now_ms - age_us / 1000U);
+      revoke_inactive_tlssc(now_ms);
+    }
+  }
+  if (f->port == chassis && (f->id == GW_FEAT_ID_DAS_CONFIG || f->id == GW_FEAT_ID_DAS_CTRL ||
+                             f->id == GW_FEAT_ID_CHASSIS_CTRL || f->id == GW_FEAT_ID_ASSIST_CTRL))
+  {
+    if (restore && !(s_latched_feat.enabled_mask & GW_FEAT_BIT_RESTORE))
+    {
+      gw_restore_counts[GW_RS_BLOCKED]++;
+      return;
+    }
+    revoke_inactive_tlssc(now_ms);
+    gw_can_frame_t car_tx = *f;
+    if (GwFeat_RewriteCarFrame(&car_tx, chassis, &s_latched_feat, &s_feat_state))
+    {
+      if (restore) gw_restore_counts[GW_RS_REQUIRED]++;
+      gw_can_t *c = chassis == GW_PORT_CAN1 ? &s_can1 : (chassis == GW_PORT_CAN2 ? &s_can2 : NULL);
+      gw_ring_t *txq = chassis == GW_PORT_CAN1 ? &s_txq1 : &s_txq2;
+      if (local_car_tx(c, txq, &car_tx, f->ts_us, 1U, now_us) && car_tx.tlssc_overlay)
+        s_tlssc_may_be_pending = 1U;
+    }
+    else if (restore)
+    {
+      gw_restore_counts[GW_RS_UNCHANGED]++;
+    }
+  }
+}
+
+static void local_car_tick(uint32_t now_ms, uint32_t now_us)
+{
+  GwFeat_ExpireState(&s_feat_state, now_ms);
+  if (!local_feat_ok()) return;
+  uint8_t vehicle = s_latched_ports[GW_LOGICAL_BUS_2 - GW_LOGICAL_BUS_1];
+  gw_can_t *c = vehicle == GW_PORT_CAN1 ? &s_can1 : (vehicle == GW_PORT_CAN2 ? &s_can2 : NULL);
+  gw_ring_t *txq = vehicle == GW_PORT_CAN1 ? &s_txq1 : &s_txq2;
+  if (!c) return;
+  gw_can_frame_t f = {.port = vehicle, .dlc = GW_FEAT_DLC_SERVICE, .ts_us = now_us};
+  const uint8_t service = (s_latched_feat.enabled_mask & GW_FEAT_BIT_SERVICE) != 0U;
+  if (GwFeat_ServiceRequest(&c->service_tx, service, now_ms, &f) && local_car_tx(c, txq, &f, now_us, 0U, now_us))
+  {
+    c->service_tx.requested = f.service_marker;
+    c->service_tx.submitted_ms = now_ms;
+  }
+  gw_ring_t *vehicle_rx = vehicle == GW_PORT_CAN1 ? &s_can1_ring : &s_can2_ring;
+  if (GwRing_Count(vehicle_rx) == 0 && GwFeat_PreheatDue(now_ms, 0U, s_preheat_ms, &s_latched_feat, &s_feat_state))
+  {
+    f.id = s_feat_state.trip_hw4 ? GW_FEAT_ID_PREHEAT_HW4 : GW_FEAT_ID_PREHEAT_STD;
+    f.dlc = GW_FEAT_DLC_PREHEAT;
+    f.flags = 0U;
+    GwFeat_PreheatPayload(f.data, s_feat_state.trip_hw4);
+    if (local_car_tx(c, txq, &f, now_us, 0U, now_us)) s_preheat_ms = now_ms ? now_ms : 1U;
+  }
+}
+
+static void drain(gw_ring_t *r, uint32_t now_ms)
 {
   gw_can_frame_t f;
   for (int i = 0; i < DRAIN_BURST && GwRing_Pop(r, &f) == 0; i++)
   {
+    local_car_rx(&f, now_ms, GwBoard_Micros());
     (void)GwSpiSlave_Offer(&s_spi, &f); /* selective filter; consumed by the SPI exchange */
     GwMgmt_Capture(&f);
   }
@@ -90,49 +325,131 @@ static void drain_rev(uint32_t master_now_us)
   for (int i = 0; i < DRAIN_BURST && GwRing_Pop(&s_rev_rx_ring, &f) == 0; i++)
   {
     gw_can_t *c = f.port == GW_PORT_CAN1 ? &s_can1 : (f.port == GW_PORT_CAN2 ? &s_can2 : NULL);
-    if (!c || !bidir_ok() || c->bus_off || c->monitoring ||
+    if (!c || feature_bits(f.id) || !bidir_ok() || c->bus_off || c->monitoring ||
         !GwRouter_VerifyCarTx(&s_spi.mirror, s_spi.master_port_of_bus, &f, GW_PHASE, GW_MODE_BIDIR_ACTIVE))
     {
+      if (GwT2can_IsRestoreFrame(&f)) gw_restore_counts[GW_RS_BLOCKED]++;
       s_rev_rejected++;
       continue;
     }
-    if (GwRouter_IsExpired(master_now_us, f.ts_us)) { s_rev_drops++; continue; }
-    if (GwRing_Push(c == &s_can1 ? &s_txq1 : &s_txq2, &f) != 0) s_rev_drops++;
+    if (GwRouter_IsExpired(master_now_us, f.ts_us))
+    {
+      if (GwT2can_IsRestoreFrame(&f)) gw_restore_counts[GW_RS_EXPIRED]++;
+      s_rev_drops++;
+      continue;
+    }
+    int queued = GwRing_Push(c == &s_can1 ? &s_txq1 : &s_txq2, &f) == 0;
+    if (GwT2can_IsRestoreFrame(&f)) gw_restore_counts[queued ? GW_RS_QUEUED : GW_RS_FULL]++;
+    if (!queued) s_rev_drops++;
   }
 }
 
 static void flush_tx_queues(void)
 {
   gw_can_frame_t f;
-  while (GwRing_Pop(&s_txq1, &f) == 0) s_rev_drops++;
-  while (GwRing_Pop(&s_txq2, &f) == 0) s_rev_drops++;
+  while (GwRing_Pop(&s_txq1, &f) == 0)
+  {
+    if (GwT2can_IsRestoreFrame(&f)) gw_restore_counts[GW_RS_BLOCKED]++;
+    s_rev_drops++;
+  }
+  while (GwRing_Pop(&s_txq2, &f) == 0)
+  {
+    if (GwT2can_IsRestoreFrame(&f)) gw_restore_counts[GW_RS_BLOCKED]++;
+    s_rev_drops++;
+  }
   (void)GwCan_TxAbort(&s_can1);
   (void)GwCan_TxAbort(&s_can2);
 }
 
-/* Least privilege: only reverse exits leave bus monitoring, and only while bidir_ok(). */
-static void service_tx(uint32_t now_ms, uint32_t now_us)
+static void flush_remote_rev_only(gw_ring_t *q)
+{
+  gw_can_frame_t f;
+  for (uint32_t n = GwRing_Count(q); n > 0; n--)
+  {
+    (void)GwRing_Pop(q, &f);
+    if (feature_bits(f.id)) (void)GwRing_Push(q, &f);
+    else s_rev_drops++;
+  }
+}
+
+/* These destination IDs are reserved for local requests by GwRouter_MatchReverse. */
+static void discard_changed_requests(gw_ring_t *q, uint16_t changed)
+{
+  gw_can_frame_t f;
+  for (uint32_t n = GwRing_Count(q); n > 0; n--)
+  {
+    (void)GwRing_Pop(q, &f);
+    if (feature_bits(f.id) & changed)
+    {
+      if (GwT2can_IsRestoreFrame(&f)) gw_restore_counts[GW_RS_BLOCKED]++;
+      s_rev_drops++;
+    }
+    else (void)GwRing_Push(q, &f);
+  }
+}
+
+/* Least privilege: remote C3 reverse exits require live bidir_ok(); local T2CAN exits stay latched after
+ * the initial confirmed line map until reboot, config change, or local bus-off. */
+static void service_tx(uint32_t now_ms)
 {
   /* Consume SPI before taking the authorization snapshot for both hardware queues. */
   GwSpiLink_SlaveService();
   uint8_t ok = bidir_ok();
-  if (!ok || s_spi.rev_invalidated)
+  uint8_t revoked = s_spi.local_revoked || (!ok && s_spi.feat_changed);
+  if (revoked) s_local_latched = 0U;
+  s_spi.local_revoked = 0U;
+  update_local_latch(ok);
+  uint8_t local_ok = local_feat_ok();
+  if (revoked || !ok || s_spi.rev_invalidated)
   {
     if (!ok)
     {
-      s_rev_drops += GwRing_Count(&s_rev_rx_ring);
-      s_rev_rx_ring.tail = s_rev_rx_ring.head;
+      gw_can_frame_t f;
+      while (GwRing_Pop(&s_rev_rx_ring, &f) == 0)
+      {
+        if (GwT2can_IsRestoreFrame(&f)) gw_restore_counts[GW_RS_BLOCKED]++;
+        s_rev_drops++;
+      }
     }
-    flush_tx_queues();
+    if (revoked || !local_ok)
+    {
+      flush_tx_queues();
+      reset_local_features();
+    }
+    else
+    {
+      abort_revoked_slots(&s_can1, 1U, 0U);
+      abort_revoked_slots(&s_can2, 1U, 0U);
+      flush_remote_rev_only(&s_txq1);
+      flush_remote_rev_only(&s_txq2);
+    }
     s_spi.rev_invalidated = 0U;
   }
-  uint8_t need = ok ? GwRouter_CarTxNeededMask(&s_spi.mirror, s_spi.master_port_of_bus, GW_MODE_BIDIR_ACTIVE) : 0U;
+  if (s_spi.feat_changed)
+  {
+    abort_revoked_slots(&s_can1, 0U, s_spi.feat_changed);
+    abort_revoked_slots(&s_can2, 0U, s_spi.feat_changed);
+    discard_changed_requests(&s_txq1, s_spi.feat_changed);
+    discard_changed_requests(&s_txq2, s_spi.feat_changed);
+    s_spi.feat_changed = 0U;
+  }
+  uint8_t local_need = local_ok ? local_feat_exit_mask(&s_spi.mirror, s_latched_ports) : 0U;
+  uint8_t need = (uint8_t)((ok ? GwRouter_CarTxNeededMask(&s_spi.mirror, s_spi.master_port_of_bus, GW_MODE_BIDIR_ACTIVE) : 0U) |
+                           local_need);
   (void)GwCan_SetCarTxMode(&s_can1, (need & (1U << GW_PORT_CAN1)) != 0U);
   (void)GwCan_SetCarTxMode(&s_can2, (need & (1U << GW_PORT_CAN2)) != 0U);
+  revoke_inactive_tlssc(now_ms);
+  drain(&s_can1_ring, now_ms);
+  drain(&s_can2_ring, now_ms);
+  uint32_t now_us = GwBoard_Micros();
   uint32_t master_now = now_us + (uint32_t)s_spi.time_offset_us; /* frame ts_us are MCU1 time */
+  revoke_inactive_tlssc(now_ms);
   drain_rev(master_now);
-  s_rev_drops += GwCan_ServiceTxQueue(&s_can1, &s_txq1, &s_watch1, mode(), now_ms, master_now, CAR_TX_STALL_MS, GW_REV_MAX_AGE_US);
-  s_rev_drops += GwCan_ServiceTxQueue(&s_can2, &s_txq2, &s_watch2, mode(), now_ms, master_now, CAR_TX_STALL_MS, GW_REV_MAX_AGE_US);
+  uint8_t m1 = (local_need & (1U << GW_PORT_CAN1)) ? GW_MODE_BIDIR_ACTIVE : mode();
+  uint8_t m2 = (local_need & (1U << GW_PORT_CAN2)) ? GW_MODE_BIDIR_ACTIVE : mode();
+  s_rev_drops += GwCan_ServiceTxQueue(&s_can1, &s_txq1, &s_watch1, m1, now_ms, master_now, CAR_TX_STALL_MS, GW_REV_MAX_AGE_US);
+  s_rev_drops += GwCan_ServiceTxQueue(&s_can2, &s_txq2, &s_watch2, m2, now_ms, master_now, CAR_TX_STALL_MS, GW_REV_MAX_AGE_US);
+  local_car_tick(now_ms, now_us);
   s_spi.slave_flags = (uint8_t)((s_can1.monitoring ? 0U : GW_SPI_SLAVE_FLAG_TX_A) |
                                 (s_can2.monitoring ? 0U : GW_SPI_SLAVE_FLAG_TX_B));
 }
@@ -150,6 +467,7 @@ int main(void)
   if (GwCan_Init(&s_can1, FDCAN1, GW_PORT_CAN1, 1U, &s_can1_ring) != 0) Error_Handler();
   if (GwCan_Init(&s_can2, FDCAN2, GW_PORT_CAN2, 1U, &s_can2_ring) != 0) Error_Handler();
 
+  reset_local_features();
   GwSpiSlave_Init(&s_spi, &s_spi_ring);
   s_spi.rev_ring = &s_rev_rx_ring;
   GwSpiLink_Init(0U);
@@ -169,10 +487,7 @@ int main(void)
     s_spi.drops = s_can1_ring.drops + s_can2_ring.drops;
     s_spi.health = (uint8_t)((s_can1.bus_off ? GW_HEALTH_BUSOFF_A : 0U) | (s_can2.bus_off ? GW_HEALTH_BUSOFF_B : 0U) |
                              (s_can1.passive ? GW_HEALTH_PASSIVE_A : 0U) | (s_can2.passive ? GW_HEALTH_PASSIVE_B : 0U));
-    drain(&s_can1_ring);
-    GwSpiLink_SlaveService();
-    drain(&s_can2_ring);
-    service_tx(now_ms, GwBoard_Micros());
+    service_tx(now_ms);
     GwSpiLink_SlaveService();
     GwCan_Service(&s_can1, now_ms);
     GwCan_Service(&s_can2, now_ms);

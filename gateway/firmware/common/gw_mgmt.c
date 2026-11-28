@@ -159,6 +159,9 @@ static void handle_frame(const gw_usb_msg_t *m)
       reply(GW_CMD_CFG_READ_CHUNK | GW_RSP_FLAG, m->seq, s_payload, (uint16_t)(5U + n));
       break;
     }
+    case GW_CMD_GET_CAN1_ERRORS:
+      if (GW_MCU_ROLE != 2) { reply_status(m->type, m->seq, GW_ST_NOT_SUPPORTED); break; }
+      /* fall through */
     case GW_CMD_GET_TELEMETRY:
     case GW_CMD_BLACKBOX_CTRL:
     case GW_CMD_BLACKBOX_READ:

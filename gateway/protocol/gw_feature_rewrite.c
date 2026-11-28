@@ -26,6 +26,14 @@ void GwFeat_ObserveState(gw_feature_state_t *st, const gw_can_frame_t *f, uint32
 {
   if (!st || !f || !classic_std_f(f)) return;
 
+  if (f->id == GW_FEAT_ID_ACC_STATUS && f->dlc == 8U)
+  {
+    const uint8_t acc = f->data[1] >> 4;
+    st->acc_active = (uint8_t)(acc == 3U || acc == 4U); /* ACC_HOLD, ACC_ON */
+    st->acc_ms = now_ms;
+    return;
+  }
+
   if (f->id == 0x399U && f->dlc >= 6U)
   {
     const uint8_t raw = (uint8_t)(f->data[0] & 0x0FU);
@@ -72,6 +80,14 @@ void GwFeat_ObserveState(gw_feature_state_t *st, const gw_can_frame_t *f, uint32
     return;
   }
 
+  if (f->id == 0x212U && f->dlc == 8U)
+  {
+    st->bms_permitted = (uint8_t)((f->data[0] >> 3) & 1U);
+    st->bms_valid = 1U;
+    st->bms_ms = now_ms;
+    return;
+  }
+
   if (f->id == GW_FEAT_ID_PREHEAT_STD && f->dlc == GW_FEAT_DLC_PREHEAT)
   {
     st->trip_id_known = 1U; /* 0x082 wins outright over 0x347, as in the reference latch */
@@ -88,6 +104,7 @@ void GwFeat_ObserveState(gw_feature_state_t *st, const gw_can_frame_t *f, uint32
 void GwFeat_ExpireState(gw_feature_state_t *st, uint32_t now_ms)
 {
   if (!st) return;
+  if ((uint32_t)(now_ms - st->acc_ms) > GW_FEAT_ACC_FRESH_MS) st->acc_active = 0U;
   if (st->das_state != 0xFFU && now_ms - st->das_ms > GW_FEAT_DAS_FRESH_MS)
   {
     st->das_state = 0xFFU;
@@ -105,36 +122,113 @@ void GwFeat_ExpireState(gw_feature_state_t *st, uint32_t now_ms)
   }
   if (st->pack_temp_valid && (uint32_t)(now_ms - st->pack_temp_ms) > GW_FEAT_PACK_TEMP_FRESH_MS)
     st->pack_temp_valid = 0U;
+  if (st->bms_valid && (uint32_t)(now_ms - st->bms_ms) > GW_FEAT_BMS_FRESH_MS)
+  {
+    st->bms_valid = 0U;
+    st->bms_permitted = 0U;
+  }
 }
 
-void GwFeat_RewriteFrame(gw_can_frame_t *f, const gw_feature_settings_t *s, const gw_feature_state_t *st)
+int GwFeat_Can3TlsscInput(const uint8_t ports[GW_LOGICAL_BUS_COUNT], const gw_can_frame_t *f)
 {
-  if (f->port != GW_PORT_C3 || !classic_std_f(f)) return;
+  if (ports[0] != GW_PORT_CAN3) return 0;
+  return (f->port == GW_PORT_CAN3 && (f->id == GW_FEAT_ID_ACC_STATUS || f->id == 0x399U)) ||
+         (f->port == ports[1] && f->id == 0x238U);
+}
+
+int GwFeat_TlsscAllowed(const gw_feature_settings_t *s, const gw_feature_state_t *st)
+{
+  return (s->enabled_mask & GW_FEAT_BIT_TLSSC) && (st->ap_active || st->acc_active) &&
+         !((s->enabled_mask & GW_FEAT_BIT_HIGHWAY) && st->highway_confirmed) &&
+         !((s->enabled_mask & GW_FEAT_BIT_NOA) && (st->das_state == 0xFFU || st->noa_active));
+}
+
+static int rewrite_payload(gw_can_frame_t *f, const gw_feature_settings_t *s, const gw_feature_state_t *st)
+{
+  uint8_t before[8];
+  memcpy(before, f->data, sizeof(before));
   if (f->id == GW_FEAT_ID_DAS_CTRL && f->dlc == GW_FEAT_DLC_CTRL)
   {
     const uint8_t mux = (uint8_t)(f->data[0] & 0x07U);
+    const int fsd_allowed = (s->enabled_mask & GW_FEAT_BIT_FSD) != 0U &&
+                            !((s->enabled_mask & GW_FEAT_BIT_FSD_AP_PAUSE) != 0U &&
+                              (st->das_state == 0xFFU || st->ap_active != 0U));
     if (mux == 0U)
     {
-      const int desired = (s->enabled_mask & GW_FEAT_BIT_TLSSC) != 0U && st->ap_active != 0U &&
-                          !((s->enabled_mask & GW_FEAT_BIT_HIGHWAY) != 0U && st->highway_confirmed != 0U) &&
-                          !((s->enabled_mask & GW_FEAT_BIT_NOA) != 0U && st->noa_active != 0U);
-      if (desired) f->data[4] |= GW_FEAT_TLSSC_MASK;
-      if ((s->enabled_mask & GW_FEAT_BIT_FSD) != 0U)
+      if (GwFeat_TlsscAllowed(s, st)) f->data[4] |= GW_FEAT_TLSSC_MASK;
+      if (fsd_allowed)
         f->data[5] = (uint8_t)(f->data[5] | GW_FEAT_FSD_MUX0_MASK);
     }
-    else if (mux == 2U && (s->enabled_mask & GW_FEAT_BIT_FSD) != 0U)
+    else if (mux == 1U && (s->enabled_mask & GW_FEAT_BIT_R79) != 0U)
+    {
+      f->data[2] = (uint8_t)(f->data[2] & (uint8_t)~GW_FEAT_R79_ECE_MASK);
+      if ((s->enabled_mask & GW_FEAT_BIT_SUMMON_FORCE0) != 0U)
+        f->data[2] = (uint8_t)(f->data[2] & (uint8_t)~GW_FEAT_SUMMON_ONLY_MASK);
+      f->data[5] = (uint8_t)(f->data[5] | GW_FEAT_HARDCORE_SUMMON_MASK);
+    }
+    else if (mux == 2U && fsd_allowed)
     {
       f->data[7] = (uint8_t)((f->data[7] & (uint8_t)~GW_FEAT_FSD_MUX2_MASK) |
                              (uint8_t)(GW_FEAT_FSD_PROFILE_NORMAL << GW_FEAT_FSD_MUX2_SHIFT));
     }
-    return;
+    return memcmp(before, f->data, f->dlc) != 0;
   }
 
   if (f->id == GW_FEAT_ID_DAS_CONFIG && f->dlc == 6U && (s->enabled_mask & GW_FEAT_BIT_RESTORE) != 0U)
   {
     /* Preserve byte0 bits 7..6, force the low six bits to 0x1B; bytes 1..7 stay verbatim. */
     f->data[0] = (uint8_t)((f->data[0] & 0xC0U) | 0x1BU);
+    return memcmp(before, f->data, f->dlc) != 0;
   }
+
+  if (f->id == GW_FEAT_ID_CHASSIS_CTRL && f->dlc == 8U &&
+      (s->enabled_mask & GW_FEAT_BIT_ALC_ENABLE) != 0U && st->ap_active != 0U)
+  {
+    f->data[3] = (uint8_t)((f->data[3] & (uint8_t)~GW_FEAT_ALC_ENABLE_MASK) | GW_FEAT_ALC_ENABLE_VAL);
+    if (f->data[3] != before[3])
+    {
+      /* Recompute 0x293 Tesla 8-bit sum checksum: (sum(data[0..6]) + id_lo + id_hi) & 0xFF. */
+      uint32_t sum = (GW_FEAT_ID_CHASSIS_CTRL & 0xFFU) + (GW_FEAT_ID_CHASSIS_CTRL >> 8);
+      for (unsigned i = 0; i < 7U; i++) sum += f->data[i];
+      f->data[7] = (uint8_t)(sum & 0xFFU);
+      return 1;
+    }
+    return 0;
+  }
+
+  if (f->id == GW_FEAT_ID_ASSIST_CTRL && f->dlc == 8U && st->ap_active != 0U)
+  {
+    if ((s->enabled_mask & GW_FEAT_BIT_CONFIRM_FREE) != 0U)
+      f->data[0] = (uint8_t)(f->data[0] & (uint8_t)~GW_FEAT_CONFIRM_FREE_MASK);
+    if ((s->enabled_mask & GW_FEAT_BIT_OFF_HWY_ALC) != 0U)
+      f->data[7] = (uint8_t)(f->data[7] | GW_FEAT_OFF_HWY_ALC_MASK);
+    const uint8_t bs_mode = (uint8_t)((s->enabled_mask & GW_FEAT_BLIND_SPOT_MASK) >> GW_FEAT_BLIND_SPOT_SHIFT);
+    if (bs_mode >= 1U && bs_mode <= 3U)
+    {
+      const uint8_t raw = (uint8_t)(bs_mode - 1U); /* 0=Standard, 1=Aggressive, 2=Mad Max */
+      f->data[6] = (uint8_t)((f->data[6] & (uint8_t)~GW_FEAT_BLIND_SPOT_BITS) |
+                             (uint8_t)(raw << GW_FEAT_BLIND_SPOT_BIT_SH));
+    }
+    return memcmp(before, f->data, f->dlc) != 0;
+  }
+  return 0;
+}
+
+void GwFeat_RewriteFrame(gw_can_frame_t *f, const gw_feature_settings_t *s, const gw_feature_state_t *st)
+{
+  if (f->port != GW_PORT_C3 || !classic_std_f(f)) return;
+  (void)rewrite_payload(f, s, st);
+}
+
+int GwFeat_RewriteCarFrame(gw_can_frame_t *f, uint8_t chassis_port, const gw_feature_settings_t *s,
+                           const gw_feature_state_t *st)
+{
+  if (!f || !s || !st || !GW_IS_CAR_PORT(chassis_port) || f->port != chassis_port || !classic_std_f(f)) return 0;
+  uint8_t old_bits = f->data[4];
+  int changed = rewrite_payload(f, s, st);
+  f->tlssc_overlay = (uint8_t)(f->id == GW_FEAT_ID_DAS_CTRL && (f->data[0] & 7U) == 0U &&
+                               ((old_bits ^ f->data[4]) & GW_FEAT_TLSSC_MASK) != 0U);
+  return changed;
 }
 
 int GwFeat_PreheatDue(uint32_t now_ms, uint32_t boot_ms, uint32_t last_tx_ms, const gw_feature_settings_t *s,
@@ -144,8 +238,10 @@ int GwFeat_PreheatDue(uint32_t now_ms, uint32_t boot_ms, uint32_t last_tx_ms, co
   if ((s->enabled_mask & GW_FEAT_BIT_HEAT) == 0U) return 0;
   if (st->trip_id_known == 0U) return 0;
   if ((uint32_t)(now_ms - boot_ms) < GW_FEAT_PREHEAT_BOOT_DELAY_MS) return 0;
+  /* Fail-closed BMS interlock: require fresh 0x212 permission alongside fresh pack temperature. */
+  if (!st->bms_valid || !st->bms_permitted || (uint32_t)(now_ms - st->bms_ms) > GW_FEAT_BMS_FRESH_MS) return 0;
   /* Auto-off once the pack average reaches the configured target (raw = (C + 40) * 2). */
-  if (!st->pack_temp_valid || now_ms - st->pack_temp_ms > GW_FEAT_PACK_TEMP_FRESH_MS ||
+  if (!st->pack_temp_valid || (uint32_t)(now_ms - st->pack_temp_ms) > GW_FEAT_PACK_TEMP_FRESH_MS ||
       (int32_t)st->pack_temp_raw >= (int32_t)s->target_c * 2 + 80) return 0;
   if (last_tx_ms != 0U && (uint32_t)(now_ms - last_tx_ms) < GW_FEAT_PREHEAT_PERIOD_MS) return 0;
   return 1;
@@ -155,6 +251,22 @@ void GwFeat_PreheatPayload(uint8_t out[GW_FEAT_DLC_PREHEAT], uint8_t hw4)
 {
   if (!out) return;
   memcpy(out, hw4 ? k_preheat_hw4 : k_preheat_std, GW_FEAT_DLC_PREHEAT);
+}
+
+int GwFeat_ServiceRequest(const gw_service_tx_t *tx, uint8_t level, uint32_t now_ms, gw_can_frame_t *f)
+{
+  uint8_t marker = tx->requested;
+  if ((marker & 1U) != level)
+  {
+    marker++;
+    if (marker == tx->confirmed) marker += 2U;
+  }
+  else if (marker == tx->confirmed || now_ms - tx->submitted_ms < 250U) return 0;
+  f->service_marker = marker;
+  f->id = GW_FEAT_ID_SERVICE_REQ;
+  f->dlc = GW_FEAT_DLC_SERVICE;
+  GwFeat_ServicePayload(f->data, level);
+  return 1;
 }
 
 void GwFeat_ServicePayload(uint8_t out[GW_FEAT_DLC_SERVICE], uint8_t enter)

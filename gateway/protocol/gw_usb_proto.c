@@ -91,6 +91,8 @@ int GwOtaGate_Poll(gw_ota_gate_t *g, uint32_t now_ms, uint32_t tx_completed, int
   return g->state == GW_OTA_COUNTDOWN && (uint32_t)(now_ms - g->tx_done_ms) >= GW_OTA_RESET_DELAY_MS;
 }
 
+uint32_t gw_restore_counts[GW_RS_COUNT];
+
 void GwStatus_Encode(const gw_status_t *s, uint8_t out[GW_STATUS_SIZE])
 {
   out[0] = s->role;
@@ -119,4 +121,5 @@ void GwStatus_Encode(const gw_status_t *s, uint8_t out[GW_STATUS_SIZE])
   gw_put_u32(out + 79, s->rev_drops);
   gw_put_u32(out + 83, s->rev_rejected);
   out[87] = s->car_tx_mask;
+  for (unsigned i = 0; i < GW_RS_COUNT; i++) gw_put_u32(out + 88U + 4U * i, gw_restore_counts[i]);
 }
