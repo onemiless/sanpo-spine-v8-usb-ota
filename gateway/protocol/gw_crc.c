@@ -11,6 +11,38 @@ uint8_t GwCrc8(const uint8_t *data, size_t len)
   return crc;
 }
 
+#ifdef GW_CRC16_HW
+/* STM32G0 CRC unit (firmware builds only): POLYSIZE=16, POL=0x1021, INIT=crc, no input/output reversal.
+ * A byte write feeds that byte MSB first; a 32-bit write feeds bit 31 first, so an aligned word read
+ * from little-endian memory is byte-swapped to keep stream order. Result is bit-identical to the
+ * software table below, which host builds and the host-side tests keep using. Main-loop use only. */
+#include "stm32g0xx.h"
+#include <string.h>
+
+static inline void crc_begin(uint16_t init)
+{
+  CRC->INIT = init;
+  CRC->POL = 0x1021U;
+  CRC->CR = CRC_CR_POLYSIZE_0 | CRC_CR_RESET; /* 16-bit polynomial; RESET loads INIT */
+}
+static inline void crc_put8(uint8_t b) { *(__IO uint8_t *)(__IO void *)&CRC->DR = b; }
+static inline void crc_put32(uint32_t w) { CRC->DR = w; }
+static inline uint16_t crc_result(void) { return (uint16_t)CRC->DR; }
+
+uint16_t GwCrc16_Update(uint16_t crc, const uint8_t *data, size_t len)
+{
+  crc_begin(crc);
+  while (len && ((uintptr_t)data & 3U)) { crc_put8(*data++); len--; }
+  for (; len >= 4U; len -= 4U, data += 4U)
+  {
+    uint32_t w;
+    memcpy(&w, __builtin_assume_aligned(data, 4), 4U);
+    crc_put32(__builtin_bswap32(w));
+  }
+  while (len--) crc_put8(*data++);
+  return crc_result();
+}
+#else
 /* Byte table for CRC-16 (hot path: every 256-byte SPI batch, >1000 per second). */
 static const uint16_t crc16_table[256] = {
   0x0000, 0x1021, 0x2042, 0x3063, 0x4084, 0x50A5, 0x60C6, 0x70E7,
@@ -51,6 +83,7 @@ uint16_t GwCrc16_Update(uint16_t crc, const uint8_t *data, size_t len)
   while (len--) crc = (uint16_t)((crc << 8) ^ crc16_table[((crc >> 8) ^ *data++) & 0xFFU]);
   return crc;
 }
+#endif
 
 uint16_t GwCrc16(const uint8_t *data, size_t len) { return GwCrc16_Update(0xFFFFU, data, len); }
 

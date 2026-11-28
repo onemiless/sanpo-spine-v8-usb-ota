@@ -17,6 +17,19 @@ static volatile uint8_t s_in_flight;
 static volatile uint32_t s_queued;
 static volatile uint32_t s_completed;
 
+/* Only the USB ISR (CDC callbacks) shares this state: mask that one line instead of every interrupt,
+ * so FDCAN RX (3-deep FIFO) and SPI DMA are never delayed by the USB path. */
+static uint32_t usb_lock(void)
+{
+  uint32_t on = NVIC_GetEnableIRQ(USB_UCPD1_2_IRQn);
+  NVIC_DisableIRQ(USB_UCPD1_2_IRQn); /* CMSIS adds DSB + ISB: no USB ISR runs past this point */
+  return on;
+}
+static void usb_unlock(uint32_t on)
+{
+  if (on) NVIC_EnableIRQ(USB_UCPD1_2_IRQn);
+}
+
 void GwUsbLink_OnRx(const uint8_t *data, uint32_t len)
 {
   for (uint32_t i = 0; i < len; i++)
@@ -47,15 +60,15 @@ void GwUsbLink_OnReset(void)
 
 int GwUsbLink_ReadByte(uint8_t *b, uint32_t session)
 {
-  __disable_irq();
+  uint32_t irq = usb_lock();
   if (session != s_session || s_rx_head == s_rx_tail)
   {
-    __enable_irq();
+    usb_unlock(irq);
     return -1;
   }
   *b = s_rx[s_rx_tail & (RX_SIZE - 1U)];
   s_rx_tail++;
-  __enable_irq();
+  usb_unlock(irq);
   return 0;
 }
 
@@ -66,21 +79,21 @@ int GwUsbLink_Send(const uint8_t *data, uint32_t len, uint32_t session)
   uint32_t fill = s_fill;
   if (session != s_session || len > GW_USB_TX_BUF - fill) return -1;
   memcpy(&s_tx[s_cur][fill], data, len);
-  __disable_irq();
+  uint32_t irq = usb_lock();
   if (session != s_session)
   {
-    __enable_irq();
+    usb_unlock(irq);
     return -1;
   }
   s_fill += len;
   s_queued += len;
-  __enable_irq();
+  usb_unlock(irq);
   return 0;
 }
 
 void GwUsbLink_Poll(void)
 {
-  __disable_irq();
+  uint32_t irq = usb_lock();
   if (s_rx_paused && GwUsbLink_Configured() && s_rx_head - s_rx_tail <= RX_SIZE - CDC_DATA_FS_MAX_PACKET_SIZE)
   {
     (void)USBD_CDC_ReceivePacket(&hUsbDeviceFS);
@@ -88,7 +101,7 @@ void GwUsbLink_Poll(void)
   }
   if (s_fill == 0U || s_in_flight || !GwUsbLink_Configured())
   {
-    __enable_irq();
+    usb_unlock(irq);
     return;
   }
   uint8_t *buf = s_tx[s_cur];
@@ -102,7 +115,7 @@ void GwUsbLink_Poll(void)
     s_cur ^= 1U;
     s_fill = len;
   }
-  __enable_irq();
+  usb_unlock(irq);
 }
 
 uint32_t GwUsbLink_TxQueued(void) { return s_queued; }

@@ -116,6 +116,7 @@ static void slave_invalidate_rev(gw_spi_slave_t *s)
 void GwSpiSlave_TransportError(gw_spi_slave_t *s)
 {
   s->rx_err++;
+  s->link_fault = 1U;
   s->thermal_enabled = 0U;
   s->master_mode = GW_MODE_SAFE_LISTEN;
   s->master_hash = 0U;
@@ -133,6 +134,7 @@ void GwSpiSlave_Receive(gw_spi_slave_t *s, const uint8_t in[GW_SPI_XFER_SIZE], u
     return;
   }
   s->rx_ok++;
+  s->link_fault = 0U;
   uint8_t map[GW_LOGICAL_BUS_COUNT];
   GwSpi_UnpackMap(h.aux, map);
   if (s->master_map_epoch != h.map_epoch || s->master_mode != h.mode || s->master_hash != h.config_hash ||
@@ -194,7 +196,12 @@ void GwSpiSlave_Build(gw_spi_slave_t *s, uint8_t out[GW_SPI_XFER_SIZE], uint32_t
                        (s->tx_ring->drops ? GW_HEALTH_DROPPED : 0U) |
                        (GwRing_Count(s->tx_ring) ? GW_HEALTH_BACKLOG : 0U));
   h.mode = s->mode;
-  h.flags = s->slave_flags;
+  if (s->can_activity != s->last_can_act)
+  {
+    s->last_can_act = s->can_activity;
+    s->can_act_toggle ^= GW_SPI_SLAVE_FLAG_CAN_ACT;
+  }
+  h.flags = (uint8_t)((s->slave_flags & ~GW_SPI_SLAVE_FLAG_CAN_ACT) | s->can_act_toggle);
   h.aux = s->last_rev_seq;
   h.cfg_progress = s->cfg_rx.active ? s->cfg_rx.received : 0U;
   GwSpi_Encode(out, &h, s->batch[slot], (size_t)h.count * GW_FRAME_RECORD_SIZE);
@@ -242,11 +249,20 @@ static void master_forget_peer(gw_spi_master_t *m)
   GwSpiMaster_FlushRev(m);
 }
 
-void GwSpiMaster_TransportError(gw_spi_master_t *m)
+/* Shared by CRC / format errors and DMA start / timeout errors: only a long streak drops the peer. */
+static void master_rx_error(gw_spi_master_t *m)
 {
   m->rx_err++;
-  master_forget_peer(m);
+  if (m->err_streak < GW_SPI_ERR_STREAK_MAX) m->err_streak++;
+  if (m->err_streak >= GW_SPI_ERR_STREAK_MAX)
+  {
+    m->synced = 0U;
+    m->ooo_run = 0U;
+    master_forget_peer(m);
+  }
 }
+
+void GwSpiMaster_TransportError(gw_spi_master_t *m) { master_rx_error(m); }
 
 /* Keeps / refills the single in-flight REV_TX batch. Returns 1 when a batch must be (re)sent. */
 static int master_rev_prepare(gw_spi_master_t *m, uint32_t now_us)
@@ -343,18 +359,19 @@ int GwSpiMaster_Receive(gw_spi_master_t *m, const uint8_t in[GW_SPI_XFER_SIZE], 
     rc = GW_SPI_E_FORMAT;
   if (rc != GW_SPI_OK)
   {
-    m->rx_err++;
-    if (m->err_streak < 100U) m->err_streak++;
-    if (m->err_streak >= 100U)
-    {
-      m->synced = 0U;
-      m->ooo_run = 0U;
-      master_forget_peer(m);
-    }
+    master_rx_error(m);
     return rc;
   }
   m->err_streak = 0U;
   m->rx_ok++;
+  if (m->slave_seen && m->slave_hash != 0U && h.config_hash == 0U)
+  {
+    m->synced = 0U;
+    m->ooo_run = 0U;
+  }
+  uint8_t act_bit = (uint8_t)(h.flags & GW_SPI_SLAVE_FLAG_CAN_ACT);
+  if (m->slave_seen && act_bit != m->slave_act_bit) m->slave_act_bumps++;
+  m->slave_act_bit = act_bit;
   m->slave_seen = 1U;
   m->slave_health = h.health;
   m->slave_mode = h.mode;
@@ -374,7 +391,10 @@ int GwSpiMaster_Receive(gw_spi_master_t *m, const uint8_t in[GW_SPI_XFER_SIZE], 
   if (h.seq != m->expect_seq)
   {
     m->rx_dup++;
-    if (++m->ooo_run >= 16U) m->synced = 0U; /* MCU2 rebooted: resync on next batch */
+    /* Go-back-N resends land in [expect - WINDOW, expect): normal, never a resync reason (a resync there
+     * would re-deliver frames already accepted). Only sequence numbers outside it mean MCU2 rebooted. */
+    int16_t behind = SEQ_DIFF(m->expect_seq, h.seq);
+    if ((behind <= 0 || behind > (int16_t)GW_SPI_WINDOW) && ++m->ooo_run >= 16U) m->synced = 0U;
     return 0;
   }
   if (GwRing_Free(rx_ring) < h.count) { m->rx_backpressure++; return 0; } /* not acked -> resent */

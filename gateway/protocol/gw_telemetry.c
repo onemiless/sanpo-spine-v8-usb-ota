@@ -9,11 +9,20 @@ void GwTelemetry_Init(gw_telemetry_t *t, const gw_config_t *cfg)
   {
     const gw_rule_t *r = &cfg->rules[i];
     if (r->dir != GW_RULE_FORWARD) continue;
+    t->of_rule[i] = (uint8_t)(t->count + 1U);
     gw_telem_entry_t *e = &t->e[t->count++];
     e->logical_bus = r->src;
     e->rule_dlc = r->dlc;
     e->can_id = r->can_id;
   }
+}
+
+static void record(gw_telem_entry_t *e, const gw_can_frame_t *f, uint32_t now_ms)
+{
+  e->dlc = f->dlc;
+  memcpy(e->data, f->data, 8);
+  e->last_seen_ms = now_ms;
+  if (e->rx_count != UINT32_MAX) e->rx_count++;
 }
 
 void GwTelemetry_Observe(gw_telemetry_t *t, uint8_t logical_bus, const gw_can_frame_t *f, uint32_t now_ms)
@@ -23,12 +32,14 @@ void GwTelemetry_Observe(gw_telemetry_t *t, uint8_t logical_bus, const gw_can_fr
   {
     gw_telem_entry_t *e = &t->e[i];
     if (e->logical_bus != logical_bus || e->can_id != f->id || (e->rule_dlc && e->rule_dlc != f->dlc)) continue;
-    e->dlc = f->dlc;
-    memcpy(e->data, f->data, 8);
-    e->last_seen_ms = now_ms;
-    if (e->rx_count != UINT32_MAX) e->rx_count++;
+    record(e, f, now_ms);
     return;
   }
+}
+
+void GwTelemetry_ObserveRule(gw_telemetry_t *t, int rule, const gw_can_frame_t *f, uint32_t now_ms)
+{
+  if (rule >= 0 && rule < (int)GW_CFG_MAX_RULES && t->of_rule[rule]) record(&t->e[t->of_rule[rule] - 1U], f, now_ms);
 }
 
 uint16_t GwTelemetry_EncodePage(const gw_telemetry_t *t, uint8_t start, uint32_t now_ms, uint8_t *out)

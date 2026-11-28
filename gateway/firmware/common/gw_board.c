@@ -5,11 +5,8 @@
 static uint32_t s_reset_flags;
 static volatile uint8_t s_ecc_fault;
 
-void Error_Handler(void)
-{
-  __disable_irq();
-  while (1) {}
-}
+/* Never park the gateway: a reset brings CAN back in bus monitoring within the cold-boot budget. */
+void Error_Handler(void) { NVIC_SystemReset(); }
 
 /* Matches SANPO_USB_OTA/Core/Src/main.c SystemClock_Config(): SYSCLK = PLLR = 60 MHz,
  * FDCAN kernel = PLLQ = 60 MHz, USB = HSI48 trimmed by CRS from USB SOF. */
@@ -65,6 +62,7 @@ void GwBoard_Init(void)
   TIM2->ARR = 0xFFFFFFFFUL;
   TIM2->EGR = TIM_EGR_UG;
   TIM2->CR1 = TIM_CR1_CEN;
+  __HAL_RCC_CRC_CLK_ENABLE(); /* GwCrc16 hardware path (gw_crc.c, GW_CRC16_HW) */
 
   /* LED1 = PA3, LED2 = PC5 (SANPO_USB_OTA/Core/Inc/main.h): keep Analog Hi-Z (OFF) until a fault. */
   __HAL_RCC_GPIOA_CLK_ENABLE();
@@ -138,7 +136,7 @@ void NMI_Handler(void)
   }
 #endif
   if (handled) return;
-  while (1) {}
+  NVIC_SystemReset();
 }
-void HardFault_Handler(void) { while (1) {} }
+void HardFault_Handler(void) { NVIC_SystemReset(); }
 void SysTick_Handler(void) { HAL_IncTick(); }

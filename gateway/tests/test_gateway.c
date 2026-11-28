@@ -456,9 +456,16 @@ static void test_spi(void)
   CHECK(saw_ack);
   CHECK(sim.slave.mirror_valid && sim.slave.mirror_hash == hash);
   CHECK(memcmp(sim.slave.mirror_image, img, sizeof(img)) == 0);
-  GwSpiMaster_TransportError(&sim.master); /* DMA start error / timeout, no RX bytes to decode */
-  CHECK(!sim.master.slave_seen && !GwSpiMaster_CfgSynced(&sim.master));
-  CHECK(sim.master.synced && sim.master.slave_flags == 0); /* preserve RX sequence/ACK */
+  /* DMA start error / timeout, no RX bytes to decode: tolerated like a CRC error (shared streak). */
+  uint32_t err0 = sim.master.rx_err;
+  GwSpiMaster_TransportError(&sim.master);
+  CHECK(sim.master.slave_seen && GwSpiMaster_CfgSynced(&sim.master) && sim.master.rx_err == err0 + 1U);
+  sim_transfer(&sim, 41000U, 0, 0);
+  CHECK(GwSpiMaster_CfgSynced(&sim.master) && sim.master.err_streak == 0);
+  for (unsigned i = 0; i + 1U < GW_SPI_ERR_STREAK_MAX; i++) GwSpiMaster_TransportError(&sim.master);
+  CHECK(GwSpiMaster_CfgSynced(&sim.master)); /* 99 in a row: still trusted */
+  GwSpiMaster_TransportError(&sim.master);
+  CHECK(!sim.master.slave_seen && !GwSpiMaster_CfgSynced(&sim.master) && sim.master.slave_flags == 0);
   sim_transfer(&sim, 42000U, 0, 0);
   CHECK(GwSpiMaster_CfgSynced(&sim.master));
   /* config change: MCU2 re-syncs to the new hash */
@@ -1302,6 +1309,46 @@ static void test_flash_store(void)
   CHECK_EQ(GwFlashStore_Load(&st, &ops, &cfg, out), GW_STORE_OK);
   CHECK_EQ(cfg.revision, 2);
 
+  /* RAM-first settings: live at once, persisted only by FlushSettings; a failed flush keeps RAM live
+   * and is not retried until the settings change again. */
+  {
+    static gw_flash_store_t peek;
+    static gw_config_t pc;
+    static uint8_t pimg[GW_CFG_IMAGE_SIZE];
+    c.revision = 2;
+    GwConfig_Serialize(&c, img);
+    uint32_t gen = st.generation;
+    CHECK_EQ(GwFlashStore_SetSettings(&st, (gw_feature_settings_t){0x80, 33}), GW_STORE_E_CONFIG);
+    CHECK_EQ(GwFlashStore_SetSettings(&st, (gw_feature_settings_t){0x01, 51}), GW_STORE_E_CONFIG);
+    CHECK_EQ(GwFlashStore_SetSettings(&st, (gw_feature_settings_t){0x21, 33}), GW_STORE_OK);
+    CHECK(st.settings_dirty && st.settings.enabled_mask == 0x21 && st.settings.target_c == 33 && st.generation == gen);
+    CHECK_EQ(GwFlashStore_Load(&peek, &ops, &pc, pimg), GW_STORE_OK);
+    CHECK(peek.settings.enabled_mask != 0x21 && peek.generation == gen); /* nothing written yet */
+    g_fail_program_after = 512;
+    CHECK_EQ(GwFlashStore_FlushSettings(&st, img), GW_STORE_E_IO);
+    g_fail_program_after = -1;
+    CHECK(!st.settings_dirty && st.settings.enabled_mask == 0x21 && st.generation == gen);
+    CHECK_EQ(GwFlashStore_FlushSettings(&st, img), GW_STORE_OK); /* clean: no Flash access */
+    CHECK_EQ(st.generation, gen);
+    CHECK_EQ(GwFlashStore_SetSettings(&st, (gw_feature_settings_t){0x22, 33}), GW_STORE_OK);
+    CHECK_EQ(GwFlashStore_FlushSettings(&st, img), GW_STORE_OK);
+    CHECK(!st.settings_dirty && st.generation == gen + 1U);
+    CHECK_EQ(GwFlashStore_Load(&peek, &ops, &pc, pimg), GW_STORE_OK);
+    CHECK(peek.settings.enabled_mask == 0x22 && peek.settings.target_c == 33 && peek.generation == gen + 1U);
+    /* a config commit persists the live settings and clears the dirty flag */
+    CHECK_EQ(GwFlashStore_SetSettings(&st, (gw_feature_settings_t){0x23, 34}), GW_STORE_OK);
+    CHECK_EQ(GwFlashStore_Save(&st, img), GW_STORE_OK);
+    CHECK(!st.settings_dirty);
+    CHECK_EQ(GwFlashStore_Load(&peek, &ops, &pc, pimg), GW_STORE_OK);
+    CHECK(peek.settings.enabled_mask == 0x23 && peek.settings.target_c == 34);
+    /* SaveSettings with a value equal to dirty RAM still writes */
+    CHECK_EQ(GwFlashStore_SetSettings(&st, (gw_feature_settings_t){0x24, 34}), GW_STORE_OK);
+    CHECK_EQ(GwFlashStore_SaveSettings(&st, img, (gw_feature_settings_t){0x24, 34}), GW_STORE_OK);
+    CHECK_EQ(GwFlashStore_Load(&peek, &ops, &pc, pimg), GW_STORE_OK);
+    CHECK_EQ(peek.settings.enabled_mask, 0x24);
+    CHECK_EQ(GwFlashStore_Load(&st, &ops, &cfg, out), GW_STORE_OK);
+  }
+
   /* invalid configs are never persisted */
   img[100] ^= 1;
   CHECK_EQ(GwFlashStore_Save(&st, img), GW_STORE_E_CONFIG);
@@ -1548,7 +1595,8 @@ static void test_t2can(const gw_config_t *cfg, const uint8_t *img)
   GwT2can_Thermal(&ctx, &enable, 1, 2122, 1, obs);
   CHECK_EQ(gw_get_u16(obs + 4), UINT16_MAX);
 
-  GwSpiMaster_TransportError(&sim.master);
+  for (unsigned i = 0; i < GW_SPI_ERR_STREAK_MAX; i++) GwSpiMaster_TransportError(&sim.master);
+  CHECK(!GwSpiMaster_CfgSynced(&sim.master));
   GwT2can_Tick(&ctx, 2110U, GwSpiMaster_CfgSynced(&sim.master));
   GwT2can_Encode(&ctx, 2110U, 0, reply);
   CHECK(!reply[2] && gw_get_u16(reply + 3) == UINT16_MAX);
@@ -1556,6 +1604,149 @@ static void test_t2can(const gw_config_t *cfg, const uint8_t *img)
   CHECK(GwSpiMaster_CfgSynced(&sim.master));
   GwT2can_Encode(&ctx, 2116U, 1, reply);
   CHECK(reply[2] && gw_get_u16(reply + 3) == UINT16_MAX);
+}
+
+/* ------------------------------------------------------------------ hot-path equivalence */
+/* O(1) forward index + telemetry-by-rule must equal the linear reference for every (port, ID, DLC). */
+static void check_forward_index(const gw_config_t *cfg)
+{
+  static gw_fwd_index_t ix;
+  static gw_telemetry_t lin, by_rule;
+  GwRouter_BuildForwardIndex(cfg, &ix);
+  GwTelemetry_Init(&lin, cfg);
+  GwTelemetry_Init(&by_rule, cfg);
+  const uint8_t maps[2][GW_CAR_PORT_COUNT] = {{GW_LOGICAL_BUS_1, GW_LOGICAL_BUS_2, GW_LOGICAL_BUS_3},
+                                              {GW_LOGICAL_BUS_3, GW_LOGICAL_BUS_1, GW_LOGICAL_BUS_2}};
+  unsigned mismatches = 0, hits = 0;
+  for (unsigned m = 0; m < 2; m++)
+    for (uint8_t port = GW_PORT_CAN1; port <= GW_PORT_C3; port++)
+      for (uint32_t id = 0; id <= 0x800U; id++)
+        for (uint8_t dlc = 0; dlc <= 9; dlc++)
+        {
+          gw_can_frame_t f = mkframe(port, id, dlc, (id & 0x3FFU) == 0x155U ? GW_FRAME_FLAG_RTR : 0, id);
+          gw_can_frame_t a, b;
+          memset(&a, 0, sizeof(a));
+          memset(&b, 0, sizeof(b));
+          int ref = GwRouter_Forward(cfg, maps[m], &f, &a, NULL);
+          int fast = GwRouter_LookupForward(cfg, &ix, maps[m], &f);
+          if (fast >= 0) GwRouter_ApplyForward(cfg, fast, &f, &b, NULL);
+          if (ref != fast || memcmp(&a, &b, sizeof(a)) != 0) mismatches++;
+          hits += ref >= 0;
+          if (GW_IS_CAR_PORT(port))
+          {
+            GwTelemetry_Observe(&lin, maps[m][port - GW_PORT_CAN1], &f, id);
+            GwTelemetry_ObserveRule(&by_rule, fast, &f, id);
+          }
+        }
+  CHECK_EQ(mismatches, 0);
+  CHECK(hits > 0 || !cfg->rule_count);
+  CHECK(memcmp(lin.e, by_rule.e, sizeof(lin.e)) == 0 && lin.count == by_rule.count);
+}
+
+static void test_hot_paths(void)
+{
+  /* Router index: same-key DLC chains (config order), remaps, 24-entry telemetry cap, rule 95. */
+  check_forward_index(&(gw_config_t){0});
+  gw_config_t c = base_config();
+  check_forward_index(&c);
+  c = hw4_config();
+  check_forward_index(&c);
+  gw_config_t big = base_config();
+  big.rule_count = GW_CFG_MAX_RULES;
+  for (unsigned i = 0; i < GW_CFG_MAX_RULES; i++)
+    big.rules[i] = FWD((uint8_t)(GW_LOGICAL_BUS_1 + i % 3U), (uint8_t)(1U + i % 8U), (uint16_t)(0x700U + i / 6U),
+                       (uint16_t)(0x100U + i));
+  big.rules[GW_CFG_MAX_RULES - 1U] = FWD(GW_LOGICAL_BUS_2, 0, 0x7FF, 0);
+  big.rules[10] = REV(GW_LOGICAL_BUS_1, 8, 0x123, 0x7F0);
+  check_forward_index(&big);
+  static gw_fwd_index_t ix;
+  GwRouter_BuildForwardIndex(&big, &ix);
+  const uint8_t buses[] = {GW_LOGICAL_BUS_1, GW_LOGICAL_BUS_2, GW_LOGICAL_BUS_3};
+  gw_can_frame_t f = mkframe(GW_PORT_CAN2, 0x7FF, 5, 0, 0);
+  CHECK_EQ(GwRouter_LookupForward(&big, &ix, buses, &f), GW_CFG_MAX_RULES - 1U);
+  f = mkframe(GW_PORT_CAN1, 0x7FF, 5, GW_FRAME_FLAG_EXT, 0);
+  CHECK_EQ(GwRouter_LookupForward(&big, &ix, buses, &f), -1);
+  f = mkframe(GW_PORT_CAN1, 0x1700, 5, 0, 0); /* > 11 bit without EXT: never indexes past the table */
+  CHECK_EQ(GwRouter_LookupForward(&big, &ix, buses, &f), -1);
+
+  /* Go-back-N duplicates inside [expect - WINDOW, expect) never force a resync (no re-delivery). */
+  static spi_sim_t sim;
+  sim_init(&sim);
+  for (uint32_t t = 0; t < 8; t++)
+  {
+    gw_can_frame_t g = mkframe(GW_PORT_CAN1, 0x100 + t, 8, 0, t);
+    GwRing_Push(&sim.mcu2_tx, &g);
+    sim_transfer(&sim, t * 1000U, 0, 0);
+  }
+  uint8_t pkt[GW_SPI_XFER_SIZE];
+  gw_spi_hdr_t h = {.msg_type = GW_SPI_MSG_DATA, .role = GW_ROLE_MCU2, .count = 1};
+  uint8_t rec[GW_FRAME_RECORD_SIZE];
+  gw_can_frame_t g = mkframe(GW_PORT_CAN1, 0x55, 8, 0, 0);
+  GwFrame_Encode(rec, &g);
+  uint32_t frames = sim.master.frames_rx, dup = sim.master.rx_dup;
+  for (unsigned i = 0; i < 64; i++)
+  {
+    h.seq = (uint16_t)(sim.master.expect_seq - 1U - (i % GW_SPI_WINDOW));
+    GwSpi_Encode(pkt, &h, rec, sizeof(rec));
+    CHECK_EQ(GwSpiMaster_Receive(&sim.master, pkt, &sim.mcu1_rx), 0);
+  }
+  CHECK(sim.master.synced && sim.master.ooo_run == 0 && sim.master.frames_rx == frames &&
+        sim.master.rx_dup == dup + 64U);
+  for (unsigned i = 0; i < 16; i++) /* outside the window (MCU2 reboot): resync after 16 */
+  {
+    h.seq = (uint16_t)(sim.master.expect_seq + 1000U);
+    GwSpi_Encode(pkt, &h, rec, sizeof(rec));
+    (void)GwSpiMaster_Receive(&sim.master, pkt, &sim.mcu1_rx);
+  }
+  CHECK(!sim.master.synced);
+
+  /* Slave link fault latch (MCU2 CAN TX hold-off input): set by a bad packet, cleared by a valid one. */
+  sim_init(&sim);
+  sim_transfer(&sim, 0, 0, 0);
+  CHECK(!sim.slave.link_fault);
+  sim_transfer(&sim, 1000, 1, 0);
+  CHECK(sim.slave.link_fault && sim.slave.master_mode == GW_MODE_SAFE_LISTEN);
+  sim_transfer(&sim, 2000, 0, 0);
+  CHECK(!sim.slave.link_fault);
+
+  /* Bus-quiet window: due only after GW_QUIET_MS without activity, once per window. */
+  gw_quiet_t q = {0};
+  CHECK(!GwQuiet_Due(&q, 5, 100));
+  CHECK(!GwQuiet_Due(&q, 5, 100 + GW_QUIET_MS - 1U));
+  CHECK(GwQuiet_Due(&q, 5, 100 + GW_QUIET_MS));
+  CHECK(!GwQuiet_Due(&q, 5, 100 + GW_QUIET_MS + 1U));
+  CHECK(!GwQuiet_Due(&q, 6, 100 + 2U * GW_QUIET_MS));     /* traffic restarts the window */
+  CHECK(!GwQuiet_Due(&q, 6, 100 + 3U * GW_QUIET_MS - 1U));
+  CHECK(GwQuiet_Due(&q, 6, 100 + 3U * GW_QUIET_MS));
+  q = (gw_quiet_t){7, UINT32_MAX - 10U};                 /* tick wrap */
+  CHECK(!GwQuiet_Due(&q, 7, 5));
+  CHECK(GwQuiet_Due(&q, 7, GW_QUIET_MS - 11U));
+
+  /* T2CAN tick: idle no-op, throttled age sweep, immediate invalidation on loss of availability. */
+  gw_t2can_t t2 = {0};
+  gw_can_frame_t beh = {.port = GW_PORT_CAN1, .id = 0x24A, .dlc = 8, .ts_us = 1000000U, .data = {[7] = 2}};
+  GwT2can_Tick(&t2, 50U, 1);
+  CHECK(!t2.live && t2.swept_ms == 0);
+  GwT2can_Observe(&t2, &beh, 1000U, 1000000U);
+  CHECK(t2.live && t2.samples[0].valid);
+  GwT2can_Tick(&t2, 1000U, 1);
+  CHECK(t2.samples[0].valid && t2.swept_ms == 1000U);
+  GwT2can_Tick(&t2, 3000U, 1); /* 2 s old and the last sweep was 2 s ago: cleared */
+  CHECK(!t2.samples[0].valid && !t2.live);
+  GwT2can_Observe(&t2, &beh, 1000U, 1000000U);
+  GwT2can_Tick(&t2, 1100U, 1);
+  CHECK(t2.samples[0].valid && t2.swept_ms == 1100U);
+  GwT2can_Tick(&t2, 1100U + GW_T2CAN_SWEEP_MS - 1U, 1);
+  CHECK(t2.swept_ms == 1100U);
+  GwT2can_Tick(&t2, 1101U, 0); /* falling edge: immediate, not throttled */
+  CHECK(!t2.samples[0].valid && !t2.live);
+  /* A valid sample left from > 24.8 days ago (signed wrap) cannot block a fresh observation. */
+  t2 = (gw_t2can_t){0};
+  GwT2can_Observe(&t2, &beh, 1000U, 1000000U);
+  beh.ts_us = 5000000U;
+  beh.data[7] = 1;
+  GwT2can_Observe(&t2, &beh, 1000U + 0x80000000U, 5000000U);
+  CHECK(t2.samples[0].valid && t2.samples[0].raw == 1 && t2.samples[0].at_ms == 1000U + 0x80000000U);
 }
 
 /* Image produced by the Python host encoder from hw4_modely_2024_config.json (test_host_tools.py). */
@@ -1644,6 +1835,7 @@ static int run_real_config(const char *path)
     printf("real config: rev4 diagnostics checked=%u\n", diag_checked);
   }
   test_t2can(&cfg, img);
+  check_forward_index(&cfg);
   printf("real config: OK rules=%u forward=%u reverse=%u remapped=%u fps=%u reverse_tx=%u car_tx_mask=0x%02X hash=0x%08X\n",
          cfg.rule_count, fwd, rev, remap, cfg.fp_count, (unsigned)(cfg.flags & GW_CFG_FLAG_ENABLE_REVERSE_TX),
          (unsigned)need, (unsigned)GwConfig_ImageHash(img));
@@ -1967,6 +2159,7 @@ int main(int argc, char **argv)
   test_fault_store();
   test_usb();
   test_feature_rewrite();
+  test_hot_paths();
   printf("%d checks, %d failures\n", g_checks, g_failures);
   return g_failures ? EXIT_FAILURE : EXIT_SUCCESS;
 }

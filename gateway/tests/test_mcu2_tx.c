@@ -8,7 +8,7 @@
 
 static const char *inject;
 static int link_healthy = 1;
-static unsigned sent, aborted;
+static unsigned sent, aborted, switches;
 static uint8_t sent_tag;
 static uint32_t map_epoch = 1;
 
@@ -63,7 +63,13 @@ void GwSpiLink_SlaveService(void)
 }
 
 int GwSpiLink_SlaveHealthy(void) { return link_healthy; }
-int GwCan_SetCarTxMode(gw_can_t *c, uint8_t enable) { c->monitoring = !enable; return 0; }
+int GwCan_SetCarTxMode(gw_can_t *c, uint8_t enable)
+{
+  if (c->monitoring == !enable) return 0;
+  switches++;
+  c->monitoring = !enable;
+  return 0;
+}
 uint32_t GwCan_TxAbort(gw_can_t *c) { (void)c; aborted++; return 0; }
 uint32_t GwCan_ServiceTxQueue(gw_can_t *c, gw_ring_t *q, gw_tx_watch_t *w, uint8_t mode, uint32_t now_ms,
                              uint32_t now_us, uint32_t stall_ms, uint32_t max_age_us)
@@ -87,7 +93,7 @@ int GwCan_Init(gw_can_t *c, FDCAN_GlobalTypeDef *inst, uint8_t port, uint8_t mon
 void GwCan_Service(gw_can_t *c, uint32_t ms) { (void)c; (void)ms; }
 void GwSpiLink_Init(uint8_t master) { (void)master; }
 void GwSpiLink_SlaveStart(gw_spi_slave_t *s) { (void)s; }
-void GwOta_ReleaseUsbDplus(void) {}
+int GwOta_ReleaseUsbDplus(uint32_t start_ms, uint32_t now_ms) { (void)start_ms; (void)now_ms; return 1; }
 void GwMgmt_Init(const gw_mgmt_hooks_t *hooks, gw_ring_t *ring) { (void)hooks; (void)ring; }
 void GwMgmt_Process(void) {}
 void GwMgmt_Capture(const gw_can_frame_t *f) { (void)f; }
@@ -124,13 +130,31 @@ int main(int argc, char **argv)
     assert(sent == 1 && sent_tag == 42 && s_spi.last_rev_seq == 1U);
   else
     assert(sent == 0);
-  if (strcmp(argv[1], "withdraw") == 0 || strcmp(argv[1], "dma") == 0 || strcmp(argv[1], "crc") == 0)
-    assert(s_can2.monitoring);
+  int glitch = strcmp(argv[1], "dma") == 0 || strcmp(argv[1], "crc") == 0;
+  if (strcmp(argv[1], "crc-recover") == 0)
+  {
+    /* One bad packet, then MCU1 is back inside the hold-off: CAN2 is never re-initialised. */
+    unsigned before = switches;
+    receive(GW_MODE_BIDIR_ACTIVE, 0);
+    service_tx(2U + CAR_TX_HOLD_MS - 1U, 2500U);
+    assert(!s_can2.monitoring && switches == before && mode() == GW_MODE_BIDIR_ACTIVE);
+  }
+  if (strcmp(argv[1], "withdraw") == 0) assert(s_can2.monitoring); /* explicit exit: no hold-off */
+  if (glitch)
+  {
+    /* SPI glitch: queues voided and software gate closed now, hardware kept for CAR_TX_HOLD_MS. */
+    assert(!s_can2.monitoring && mode() != GW_MODE_BIDIR_ACTIVE);
+    assert(GwRing_Push(&s_rev_rx_ring, &old) == 0);
+    service_tx(2U + CAR_TX_HOLD_MS - 1U, 2500U);
+    assert(!s_can2.monitoring && sent == 0 && GwRing_Count(&s_rev_rx_ring) == 0);
+    service_tx(2U + CAR_TX_HOLD_MS, 2600U);
+    assert(s_can2.monitoring && sent == 0);
+  }
 
   link_healthy = 1;
   receive(GW_MODE_BIDIR_ACTIVE, 0);
-  service_tx(3U, 3000U);
+  service_tx(300U, 3000U);
   assert(GwRing_Push(&s_rev_rx_ring, &old) == 0);
-  service_tx(4U, 4000U);
+  service_tx(400U, 4000U);
   assert(sent == (recovered ? 2U : 1U) && sent_tag == 0 && !s_can2.monitoring);
 }

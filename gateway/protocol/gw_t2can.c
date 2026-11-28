@@ -41,9 +41,12 @@ void GwT2can_Observe(gw_t2can_t *ctx, const gw_can_frame_t *f, uint32_t now_ms, 
   if (index < 0 || age_us >= OBSERVATION_MS * 1000U) return;
   gw_t2can_sample_t *sample = &ctx->samples[index];
   uint32_t at_ms = now_ms - age_us / 1000U;
-  if (sample->valid && (int32_t)(at_ms - sample->at_ms) < 0) return; /* delayed SPI batch */
+  /* Delayed SPI batch: never replace a newer observation. Only a still-fresh sample can be newer, which
+   * also keeps a sample left from > 24.8 days ago (signed wrap) from blocking new ones. */
+  if (sample->valid && now_ms - sample->at_ms < OBSERVATION_MS && (int32_t)(at_ms - sample->at_ms) < 0) return;
   sample->at_ms = at_ms;
   sample->valid = 1U;
+  ctx->live = 1U;
   switch (index)
   {
     case BEHAVIOR: sample->raw = f->data[7] & 3U; break;
@@ -65,8 +68,15 @@ void GwT2can_Observe(gw_t2can_t *ctx, const gw_can_frame_t *f, uint32_t now_ms, 
 
 void GwT2can_Tick(gw_t2can_t *ctx, uint32_t now_ms, int available)
 {
+  if (!ctx->live || (available && now_ms - ctx->swept_ms < GW_T2CAN_SWEEP_MS)) return;
+  uint8_t live = 0U;
   for (unsigned i = 0; i < GW_T2CAN_SIGNALS + GW_THERMAL_SIGNALS; i++)
+  {
     if (!available || now_ms - ctx->samples[i].at_ms >= OBSERVATION_MS) ctx->samples[i].valid = 0U;
+    live |= ctx->samples[i].valid;
+  }
+  ctx->live = live;
+  ctx->swept_ms = now_ms;
 }
 
 static void encode_samples(const gw_t2can_sample_t *samples, unsigned count, uint32_t now_ms, int available, uint8_t *out)

@@ -39,13 +39,8 @@ int GwCan_Init(gw_can_t *c, FDCAN_GlobalTypeDef *instance, uint8_t port, uint8_t
   return HAL_FDCAN_Start(&c->h) == HAL_OK ? 0 : -1;
 }
 
-int GwCan_SetCarTxMode(gw_can_t *c, uint8_t enable_normal)
+static int reinit_car_port(gw_can_t *c, uint8_t enable_normal, uint8_t want_mon, uint8_t hw_running)
 {
-  if (!GW_IS_CAR_PORT(c->port)) return -1;
-  uint8_t want_mon = (uint8_t)(enable_normal ? 0U : 1U);
-  uint8_t hw_mon = (c->h.Instance->CCCR & FDCAN_CCCR_MON) ? 1U : 0U;
-  uint8_t hw_running = (c->h.Instance->CCCR & FDCAN_CCCR_INIT) ? 0U : 1U;
-  if (c->monitoring == want_mon && hw_mon == want_mon && hw_running) return 0;
   if (hw_running) HAL_FDCAN_RxFifo0Callback(&c->h, 0U); /* salvage queued RX before stop */
   (void)GwCan_TxAbort(c);
   c->monitoring = 1U; /* software TX refused immediately and stays refused on any HAL error */
@@ -68,6 +63,22 @@ int GwCan_SetCarTxMode(gw_can_t *c, uint8_t enable_normal)
   c->bus_off_armed = 0U;
   c->monitoring = want_mon;
   return 0;
+}
+
+int GwCan_SetCarTxMode(gw_can_t *c, uint8_t enable_normal)
+{
+  if (!GW_IS_CAR_PORT(c->port)) return -1;
+  uint8_t want_mon = (uint8_t)(enable_normal ? 0U : 1U);
+  uint8_t hw_mon = (c->h.Instance->CCCR & FDCAN_CCCR_MON) ? 1U : 0U;
+  uint8_t hw_running = (c->h.Instance->CCCR & FDCAN_CCCR_INIT) ? 0U : 1U;
+  if (c->monitoring == want_mon && hw_mon == want_mon && hw_running) return 0;
+  /* Both FDCANs share this line: keep the ISR off the RX FIFO, the SPSC ring producer side and the
+   * message RAM while this port is stopped and re-initialised; restore the caller's enable state. */
+  uint32_t irq_on = NVIC_GetEnableIRQ(TIM16_FDCAN_IT0_IRQn);
+  NVIC_DisableIRQ(TIM16_FDCAN_IT0_IRQn);
+  int rc = reinit_car_port(c, enable_normal, want_mon, hw_running);
+  if (irq_on) NVIC_EnableIRQ(TIM16_FDCAN_IT0_IRQn);
+  return rc;
 }
 
 static int tx_possible(const gw_can_t *c, uint8_t mode)
@@ -176,16 +187,17 @@ void HAL_FDCAN_RxFifo0Callback(FDCAN_HandleTypeDef *hfdcan, uint32_t its)
   uint8_t raw[64];
   while (HAL_FDCAN_GetRxFifoFillLevel(hfdcan, FDCAN_RX_FIFO0) > 0U)
   {
-    memset(&f, 0, sizeof(f));
     if (HAL_FDCAN_GetRxMessage(hfdcan, FDCAN_RX_FIFO0, &hdr, raw) != HAL_OK) break;
+    /* Every field is written below (no per-frame memset); data bytes beyond the DLC are zero. */
     f.ts_us = GwBoard_Micros();
     f.id = hdr.Identifier;
     f.port = c->port;
     f.dlc = (uint8_t)(hdr.DataLength & 0x0FU);
-    uint8_t copy_len = f.dlc <= 8U ? f.dlc : 8U;
-    memcpy(f.data, raw, copy_len);
     f.flags = (uint8_t)((hdr.IdType == FDCAN_EXTENDED_ID ? GW_FRAME_FLAG_EXT : 0U) |
                         (hdr.RxFrameType == FDCAN_REMOTE_FRAME ? GW_FRAME_FLAG_RTR : 0U));
+    f.reserved = 0U;
+    uint8_t copy_len = f.dlc <= 8U ? f.dlc : 8U;
+    for (uint8_t i = 0; i < 8U; i++) f.data[i] = i < copy_len ? raw[i] : 0U;
     c->rx++;
     (void)GwRing_Push(c->ring, &f); /* overflow counted in ring->drops */
   }
@@ -219,8 +231,12 @@ void HAL_FDCAN_MspInit(FDCAN_HandleTypeDef *h)
   HAL_NVIC_EnableIRQ(TIM16_FDCAN_IT0_IRQn);
 }
 
+/* Shared line: skip the HAL dispatcher for the instance that has nothing pending and enabled. */
 void TIM16_FDCAN_IT0_IRQHandler(void)
 {
-  if (s_can[0]) HAL_FDCAN_IRQHandler(&s_can[0]->h);
-  if (s_can[1]) HAL_FDCAN_IRQHandler(&s_can[1]->h);
+  for (unsigned i = 0; i < 2U; i++)
+  {
+    gw_can_t *c = s_can[i];
+    if (c && (c->h.Instance->IR & c->h.Instance->IE)) HAL_FDCAN_IRQHandler(&c->h);
+  }
 }

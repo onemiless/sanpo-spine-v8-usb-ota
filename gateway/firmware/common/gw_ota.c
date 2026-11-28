@@ -61,14 +61,15 @@ void GwOta_OnReset(void)
   __builtin_unreachable();
 }
 
-void GwOta_ReleaseUsbDplus(void)
+int GwOta_ReleaseUsbDplus(uint32_t start_ms, uint32_t now_ms)
 {
   /* Hold D+ low for 200 ms (matching V83's ~250 ms disconnect at 16 MHz HSI) so the onboard
-   * USB hub reliably re-enumerates after ROM DFU leave, while CAN ISRs are already running. */
-  uint32_t start = HAL_GetTick();
-  while ((uint32_t)(HAL_GetTick() - start) < 200U) __NOP();
+   * USB hub reliably re-enumerates after ROM DFU leave. Polled from the superloop, so CAN rings
+   * are drained during the hold instead of overflowing behind a busy-wait. */
+  if ((uint32_t)(now_ms - start_ms) < 200U) return 0;
   MODIFY_REG(GPIOA->MODER, GPIO_MODER_MODE12, GPIO_MODER_MODE12); /* analog: USB PHY takes over */
   GPIOA->OTYPER &= ~GPIO_PIN_12;
+  return 1;
 }
 
 void GwOta_EnterBootloader(void)

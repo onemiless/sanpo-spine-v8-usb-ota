@@ -21,10 +21,13 @@ typedef struct
 {
   gw_telem_entry_t e[GW_TELEM_MAX];
   uint8_t count;
+  uint8_t of_rule[GW_CFG_MAX_RULES]; /* config rule index -> entry index + 1, 0 = not a telemetry key */
 } gw_telemetry_t;
 
 void GwTelemetry_Init(gw_telemetry_t *t, const gw_config_t *cfg); /* cfg may be NULL */
 void GwTelemetry_Observe(gw_telemetry_t *t, uint8_t logical_bus, const gw_can_frame_t *f, uint32_t now_ms);
+/* O(1) form for a frame already matched to forward rule (GwRouter_LookupForward); rule < 0 = no-op. */
+void GwTelemetry_ObserveRule(gw_telemetry_t *t, int rule, const gw_can_frame_t *f, uint32_t now_ms);
 /* GET_TELEMETRY response: status u8 | total u8 | start u8 | n u8 | now_ms u32 | n x 20 B. Returns length. */
 uint16_t GwTelemetry_EncodePage(const gw_telemetry_t *t, uint8_t start, uint32_t now_ms, uint8_t *out);
 

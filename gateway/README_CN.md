@@ -56,7 +56,7 @@
 
 ### SPI1 链路与选择性过滤
 
-每次固定 256 字节全双工，最多 12 帧，CRC-16，Go-Back-N（窗口 4），积压时轮询间隔 500 µs。两侧 SPI 环形缓冲均为 512 帧。
+每次固定 256 字节全双工（7.5 MHz，约 275 µs），最多 12 帧，CRC-16（固件用 G0 硬件 CRC 单元，与软件表逐字节一致），Go-Back-N（窗口 4）；每笔传输完成后固定空闲 500 µs 再发下一笔，保证 MCU2 的回包准备窗口。MCU1 侧 CRC/DMA 传输错误共用连续 100 次的容限计数；MCU2 侧单次 SPI 异常立即作废反向队列并由软件门禁拦截发送，但车端口保持 80 ms 才重新初始化回总线监听（主控有效报文明确退出 BIDIR 时立即降级）。两侧 SPI 环形缓冲均为 512 帧。
 
 Phase 3 头部扩展（不增加任何额外传输）：主机头部字节 31 = `map_ports`（`port_of_bus[0..2]` 各 2 bit：`p0 | p1 << 2 | p2 << 4`，每次传输都发送）；从机头部字节 30 = `GW_SPI_SLAVE_FLAG_TX_A/TX_B`（CAN1/CAN2 处于 Normal 模式），字节 31 = `rev_ack_seq`。`GW_SPI_MSG_REV_TX = 4`（仅主机 → 从机）：载荷 `rev_seq u8 (1..255) | 0 | count (1..12) × 18 B`。停等协议、**至多一次**投递：从机对重复的 `rev_seq` 只回 ACK 不再入队（CRC 重传绝不会让车上收到重复帧）；主机在 `rev_ack_seq == rev_seq` 前每次传输重发在途批次，批次内帧超过 100 ms 或模式离开 `BIDIR_ACTIVE` 时立即丢弃；新 `rev_seq` 取从机最后 ACK + 1（跳过 0），保证与从机记录不同。从机头部 `mode != BIDIR_ACTIVE` 的 `REV_TX` 计入 `rev_rejected` 丢弃。
 
@@ -70,7 +70,7 @@ Phase 3 头部扩展（不增加任何额外传输）：主机头部字节 31 = 
 
 - R1–R4 遥测（`GET_TELEMETRY 0x04`）：缓存配置中前 24 条正向规则（按配置顺序）对应帧的最新原始数据、时间与计数。R1–R4 的 ID 来自 JSON 配置，T2CAN 只读观测使用独立的内部过滤。
 - R5 黑匣子（`BLACKBOX_CTRL 0x05` / `BLACKBOX_READ 0x06`）：512 帧 RAM 环，记录指纹/正向规则 ID 的车侧帧（无论 C3 是否在线）；Bus-Off 或线路 `AMBIGUOUS`/`MISMATCH` 时自动冻结，也可手动冻结/恢复/清空，分块读出。
-- R6 故障快照（`GET_FAULTS 0x07`）：`0x0801A000`（A）/ `0x0801A800`（B）双槽，魔数 + 单调代数 + CRC-32，读取经 AN4894 ECCD NMI 恢复；故障上升沿保存原因、运行时间、`map_epoch`、线路状态、Bus-Off/Error-Passive 掩码、SPI 错误、丢帧、FIFO 溢出与最后 8 帧黑匣子记录。至多每 60 s 写一次 Flash（写失败同样计入限速，不会紧循环重试）。
+- R6 故障快照（`GET_FAULTS 0x07`）：`0x0801A000`（A）/ `0x0801A800`（B）双槽，魔数 + 单调代数 + CRC-32，读取经 AN4894 ECCD NMI 恢复；固件只读上报已存的快照；故障上升沿只冻结 RAM 黑匣子，不再写 Flash（避免在总线仍有流量时擦页停顿 CPU）。
 - 双 LED（仅故障闪烁）：正常健康状态（含 C3 offroad / 未连接）两颗 LED 均切为模拟高阻（Analog Hi-Z）完全熄灭；开机 3 s 后仍无 SPI 对端或处于未配置态时 LED2（PC5）1.5 Hz 慢闪；Bus-Off 或线路识别 `AMBIGUOUS`/`MISMATCH` 时 LED1（PA3）与 LED2（PC5）同步 5 Hz 快闪。
 
 ## Flash 分区
@@ -133,7 +133,7 @@ python3 -m unittest discover -s gateway/tests -v
 
    回读不一致时设备会停在 DFU，备份文件保留在 `gateway/host/backups/` 下。禁止全片擦除。
 
-固件收到 OTA 请求（文本 `AT+OTA\r\n`，或带 `0xA5 0x5A` 魔数且角色匹配的二进制 `ENTER_OTA`）后，会等 ACK 的 USB IN 传输真正完成，再开始 100 ms 复位倒计时。ACK 尚未完成且 USB 断开或重新枚举时，允许从请求起 1.5 s 后进入 DFU。复位入口先把 D+（PA12）拉低：OTA 路径与 V83 相同，保持约 100 万个 NOP 后跳转 ROM；正常启动（含 ROM DFU `leave` 返回）先初始化 CAN，再保持 200 ms D+ 拉低后释放并初始化 USB，CAN 在复位后数毫秒内即开始监听。
+固件收到 OTA 请求（文本 `AT+OTA\r\n`，或带 `0xA5 0x5A` 魔数且角色匹配的二进制 `ENTER_OTA`）后，会等 ACK 的 USB IN 传输真正完成，再开始 100 ms 复位倒计时。ACK 尚未完成且 USB 断开或重新枚举时，允许从请求起 1.5 s 后进入 DFU。复位入口先把 D+（PA12）拉低：OTA 路径与 V83 相同，保持约 100 万个 NOP 后跳转 ROM；正常启动（含 ROM DFU `leave` 返回）先初始化 CAN，再在主循环中非阻塞地保持 200 ms D+ 拉低后释放并初始化 USB（期间 CAN 环形缓冲照常排空），CAN 在复位后数毫秒内即开始监听。
 
 ## 抓包、配置与诊断（Mac）
 
@@ -175,7 +175,7 @@ python3 gateway/host/sanpo_gw_studio.py --lan    # 监听 0.0.0.0 并打印局�
 ## 已知限制
 
 - 尚未上板验证：本次只完成交叉编译、ELF 检查、原生单元测试（ASan + UBSan）与双 MCU 仿真、PTY 主机工具测试。
-- MCU1 写配置或故障快照时擦除 Flash 页，CPU 停顿约 20–25 ms，期间 CAN3/CAN4 可能溢出 3 级 RX FIFO（计入 `hw_lost`），CAN4 转发暂停；故障快照至多每 60 s 一次。
+- MCU1 写配置时擦除 Flash 页，CPU 停顿约 20–25 ms，期间 CAN3/CAN4 可能溢出 3 级 RX FIFO（计入 `hw_lost`），CAN4 转发暂停。`FEATURE_SETTINGS` 立即在 RAM 生效，所有总线（含本机发送）连续静默 3 s 后才落盘（应答中的 generation 在落盘后才递增）。
 - C3 未连接时 CAN4 无 ACK 进入 Error Passive（不是 Bus-Off），模式仍可为 `FORWARD_ACTIVE`/`BIDIR_ACTIVE`，待发帧每 50 ms 被中止并计入 `tx_drops`。
 - 车侧端口在 Normal 模式下会对总线上的帧发送 ACK，并参与错误帧；这是反向发送的必然代价，因此只对反向规则出口端口开启，且仅在 `BIDIR_ACTIVE` 期间。模式切换会重新初始化该 FDCAN，期间（微秒级）可能丢失该端口 RX FIFO 中的帧。
 - 反向停等协议每批次至少占两次 SPI 传输（约 2 ms），容量远高于 3 条规则 × 100 Hz 的上限。

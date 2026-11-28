@@ -31,6 +31,7 @@
 #define GW_SPI_MAX_FRAMES   12U
 #define GW_SPI_CFG_CHUNK    208U
 #define GW_SPI_WINDOW       4U
+#define GW_SPI_ERR_STREAK_MAX 100U /* consecutive MCU1 RX / transport errors before the peer is dropped */
 
 enum { GW_SPI_MSG_DATA = 1, GW_SPI_MSG_CFG_SYNC = 2, GW_SPI_MSG_CFG_ACK = 3, GW_SPI_MSG_REV_TX = 4 };
 enum { GW_SPI_OK = 0, GW_SPI_E_MAGIC = -1, GW_SPI_E_VERSION = -2, GW_SPI_E_CRC = -3, GW_SPI_E_FORMAT = -4 };
@@ -46,9 +47,10 @@ enum { GW_SPI_OK = 0, GW_SPI_E_MAGIC = -1, GW_SPI_E_VERSION = -2, GW_SPI_E_CRC =
 #define GW_SPI_FLAG_THERMAL     0x04U /* master requests thermal observations from CAN2 */
 #define GW_SPI_FLAG_SYNCED      0x01U /* master: ack_seq is meaningful */
 #define GW_SPI_FLAG_CAPTURE_ALL 0x02U /* master: USB capture includes CAN1/CAN2 -> slave sends every frame */
-#define GW_SPI_SLAVE_FLAG_TX_A  0x01U /* slave: FDCAN1 (CAN1) in normal (TX-capable) mode */
-#define GW_SPI_SLAVE_FLAG_TX_B  0x02U /* slave: FDCAN2 (CAN2) in normal (TX-capable) mode */
-#define GW_SPI_REV_HDR          2U    /* REV_TX payload: rev_seq u8 | reserved u8 */
+#define GW_SPI_SLAVE_FLAG_TX_A    0x01U /* slave: FDCAN1 (CAN1) in normal (TX-capable) mode */
+#define GW_SPI_SLAVE_FLAG_TX_B    0x02U /* slave: FDCAN2 (CAN2) in normal (TX-capable) mode */
+#define GW_SPI_SLAVE_FLAG_CAN_ACT 0x04U /* slave: toggles on build when local CAN1/CAN2 activity advances */
+#define GW_SPI_REV_HDR            2U    /* REV_TX payload: rev_seq u8 | reserved u8 */
 
 static inline uint8_t GwSpi_PackMap(const uint8_t port_of_bus[GW_LOGICAL_BUS_COUNT])
 {
@@ -91,14 +93,15 @@ typedef struct
   uint32_t filter_hash; /* mirror hash id_filter was built from, 0 = none */
   uint32_t filtered;    /* frames withheld from SPI by the filter */
   /* Local status supplied by the application before each Build() */
-  uint8_t health, mode, slave_flags;
-  uint32_t drops;
+  uint8_t health, mode, slave_flags, can_act_toggle;
+  uint32_t drops, can_activity, last_can_act;
   uint32_t rx_ok, rx_err, rewinds;
   /* Phase 3: master state seen on every valid transfer + REV_TX downlink */
   uint8_t master_mode, master_port_of_bus[GW_LOGICAL_BUS_COUNT];
   uint32_t master_hash;
   gw_ring_t *rev_ring; /* accepted REV_TX frames for the superloop; NULL = every REV_TX is rejected */
   uint8_t last_rev_seq, rev_invalidated; /* latched until the MCU2 TX pass clears old queues */
+  uint8_t link_fault; /* last SPI event was a transport / CRC error (cleared by the next valid packet) */
   uint32_t rev_rx, rev_rejected, rev_flushed;
 } gw_spi_slave_t;
 
@@ -128,7 +131,8 @@ typedef struct
   uint8_t rev_batch[GW_SPI_MAX_FRAMES * GW_FRAME_RECORD_SIZE];
   uint8_t rev_count, rev_seq, rev_next_seq, rev_sends; /* rev_seq 0 = no batch in flight */
   uint32_t rev_oldest_us, rev_epoch, rev_cfg_hash;
-  uint8_t slave_flags, slave_rev_ack;
+  uint8_t slave_flags, slave_rev_ack, slave_act_bit;
+  uint32_t slave_act_bumps;
   uint32_t rev_batches, rev_retries, rev_acked, rev_expired, rev_flushed;
 } gw_spi_master_t;
 

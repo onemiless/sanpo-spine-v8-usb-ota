@@ -709,7 +709,7 @@ class NativeCSuite(unittest.TestCase):
                "-I", str(GW / "tests/stubs"), "-I", str(GW / "firmware/common"), "-I", str(GW / "protocol"),
                str(GW / "tests/test_mcu2_tx.c"), *map(str, sorted((GW / "protocol").glob("*.c"))), "-o", str(exe)]
         subprocess.run(cmd, check=True)
-        for scenario in ("withdraw", "epoch", "dma", "crc", "rapid", "rapid-dma", "rapid-valid", "rapid-map", "crc-rev"):
+        for scenario in ("withdraw", "epoch", "dma", "crc", "rapid", "rapid-dma", "rapid-valid", "rapid-map", "crc-rev", "crc-recover"):
             with self.subTest(scenario=scenario):
                 subprocess.run([str(exe), scenario], check=True, timeout=5)
 

@@ -36,6 +36,7 @@ int GwFlashStore_Load(gw_flash_store_t *st, const gw_flash_ops_t *ops, gw_config
   st->active_slot = -1;
   st->generation = 0U;
   st->settings = GW_FEATURE_SETTINGS_DEFAULT;
+  st->settings_dirty = 0U;
   for (int i = 0; i < 2; i++)
   {
     if (ops->read(ops->ctx, slot_addr[i], st->slot_buf, GW_SLOT_RECORD_SIZE) != 0) continue;
@@ -52,6 +53,11 @@ int GwFlashStore_Load(gw_flash_store_t *st, const gw_flash_ops_t *ops, gw_config
   st->active_slot = (int8_t)pick;
   st->generation = gen[pick];
   return GW_STORE_OK;
+}
+
+static int settings_valid(gw_feature_settings_t s)
+{
+  return s.enabled_mask <= 127U && s.target_c >= 20U && s.target_c <= 50U;
 }
 
 static int save(gw_flash_store_t *st, const uint8_t image[GW_CFG_IMAGE_SIZE], gw_feature_settings_t settings)
@@ -87,6 +93,7 @@ static int save(gw_flash_store_t *st, const uint8_t image[GW_CFG_IMAGE_SIZE], gw
   st->active_slot = (int8_t)target;
   st->generation = generation;
   st->settings = settings;
+  st->settings_dirty = 0U;
   return GW_STORE_OK;
 }
 
@@ -97,9 +104,25 @@ int GwFlashStore_Save(gw_flash_store_t *st, const uint8_t image[GW_CFG_IMAGE_SIZ
 
 int GwFlashStore_SaveSettings(gw_flash_store_t *st, const uint8_t image[GW_CFG_IMAGE_SIZE], gw_feature_settings_t settings)
 {
-  if (st->active_slot < 0 || settings.enabled_mask > 127U || settings.target_c < 20U || settings.target_c > 50U)
-    return GW_STORE_E_CONFIG;
-  if (settings.enabled_mask == st->settings.enabled_mask && settings.target_c == st->settings.target_c)
+  if (st->active_slot < 0 || !settings_valid(settings)) return GW_STORE_E_CONFIG;
+  if (!st->settings_dirty && settings.enabled_mask == st->settings.enabled_mask && settings.target_c == st->settings.target_c)
     return GW_STORE_OK;
   return save(st, image, settings);
+}
+
+int GwFlashStore_SetSettings(gw_flash_store_t *st, gw_feature_settings_t settings)
+{
+  if (st->active_slot < 0 || !settings_valid(settings)) return GW_STORE_E_CONFIG;
+  if (settings.enabled_mask == st->settings.enabled_mask && settings.target_c == st->settings.target_c)
+    return GW_STORE_OK;
+  st->settings = settings;
+  st->settings_dirty = 1U;
+  return GW_STORE_OK;
+}
+
+int GwFlashStore_FlushSettings(gw_flash_store_t *st, const uint8_t image[GW_CFG_IMAGE_SIZE])
+{
+  if (!st->settings_dirty) return GW_STORE_OK;
+  st->settings_dirty = 0U;
+  return save(st, image, st->settings);
 }

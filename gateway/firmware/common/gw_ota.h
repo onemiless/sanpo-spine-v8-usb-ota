@@ -11,8 +11,9 @@
 
 /* Called from Reset_Handler before SystemInit, .data copy and .bss zero. Uses no initialised RAM. */
 void GwOta_OnReset(void);
-/* Finish the D+ low hold started in GwOta_OnReset (~1,000,000 NOPs) and release PA12. */
-void GwOta_ReleaseUsbDplus(void);
+/* Finish the D+ low hold started in GwOta_OnReset: releases PA12 and returns 1 once now_ms is 200 ms
+ * past start_ms, else 0 (non-blocking; call every superloop pass until it returns 1, then init USB). */
+int GwOta_ReleaseUsbDplus(uint32_t start_ms, uint32_t now_ms);
 uint8_t GwOta_BootloaderValid(void);
 /* Set the .noinit.ota magic and soft-reset; GwOta_OnReset then jumps to the STM32 ROM DFU. */
 void GwOta_EnterBootloader(void) __attribute__((noreturn));

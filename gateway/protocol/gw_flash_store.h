@@ -47,7 +47,8 @@ typedef struct
   const gw_flash_ops_t *ops;
   int8_t active_slot; /* -1 none, 0 = A, 1 = B */
   uint32_t generation;
-  gw_feature_settings_t settings;
+  gw_feature_settings_t settings; /* live value (RAM); equals the active slot unless settings_dirty */
+  uint8_t settings_dirty;         /* GwFlashStore_SetSettings() not yet persisted */
   uint8_t slot_buf[GW_SLOT_RECORD_SIZE];
   uint8_t verify_buf[GW_SLOT_RECORD_SIZE];
 } gw_flash_store_t;
@@ -59,5 +60,26 @@ int GwFlashStore_Load(gw_flash_store_t *st, const gw_flash_ops_t *ops, gw_config
 int GwFlashStore_Save(gw_flash_store_t *st, const uint8_t image[GW_CFG_IMAGE_SIZE]);
 
 int GwFlashStore_SaveSettings(gw_flash_store_t *st, const uint8_t image[GW_CFG_IMAGE_SIZE], gw_feature_settings_t settings);
+/* RAM-first: validates and applies settings at once, marks them dirty; nothing touches Flash. */
+int GwFlashStore_SetSettings(gw_flash_store_t *st, gw_feature_settings_t settings);
+/* Persists dirty settings (one A/B slot write). OK when nothing is dirty. The dirty flag is cleared by
+ * every attempt, so a failing Flash is not erased again until the settings change. */
+int GwFlashStore_FlushSettings(gw_flash_store_t *st, const uint8_t image[GW_CFG_IMAGE_SIZE]);
+
+/* Bus-quiet window for deferred Flash writes: a page erase stalls the CPU (and every ISR) for tens of
+ * ms, so writes wait until no frame has been seen on any bus for GW_QUIET_MS. */
+#define GW_QUIET_MS 3000U
+typedef struct
+{
+  uint32_t activity, since_ms;
+} gw_quiet_t;
+/* activity = any monotonically changing RX counter sum. Returns 1 once per quiet window. */
+static inline int GwQuiet_Due(gw_quiet_t *q, uint32_t activity, uint32_t now_ms)
+{
+  if (activity != q->activity) { q->activity = activity; q->since_ms = now_ms; return 0; }
+  if ((uint32_t)(now_ms - q->since_ms) < GW_QUIET_MS) return 0;
+  q->since_ms = now_ms; /* next opportunity one full window later */
+  return 1;
+}
 
 #endif

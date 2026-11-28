@@ -81,6 +81,29 @@ void GwSpiLink_Init(uint8_t master)
   if (HAL_SPI_Init(&s_spi) != HAL_OK) Error_Handler();
 }
 
+/* Register-level abort for both roles (no HAL_SPI_Abort BSY/FTLVL wait, which can last 100 ms):
+ * stop both DMA channels, then RCC force-reset flushes SPI1 FIFOs and shifter immediately.
+ * The next GwSpiLink_Init() runs MspInit again, which re-enables the three IRQs. */
+static void spi_hw_reset(void)
+{
+  HAL_NVIC_DisableIRQ(DMA1_Channel1_IRQn);
+  HAL_NVIC_DisableIRQ(DMA1_Channel2_3_IRQn);
+  HAL_NVIC_DisableIRQ(SPI1_IRQn);
+  (void)HAL_DMA_Abort(&s_dma_rx);
+  (void)HAL_DMA_Abort(&s_dma_tx);
+  CLEAR_BIT(s_dma_rx.Instance->CCR, DMA_CCR_EN); /* HAL_DMA_Abort skips channels it does not see BUSY */
+  CLEAR_BIT(s_dma_tx.Instance->CCR, DMA_CCR_EN);
+  __HAL_RCC_SPI1_FORCE_RESET();
+  __HAL_RCC_SPI1_RELEASE_RESET();
+  s_spi.State = HAL_SPI_STATE_RESET;
+}
+
+static void master_reset(void)
+{
+  spi_hw_reset();
+  GwSpiLink_Init(1U);
+}
+
 int GwSpiLink_MasterStart(void)
 {
   if (s_busy) return -1;
@@ -91,6 +114,7 @@ int GwSpiLink_MasterStart(void)
   if (HAL_SPI_TransmitReceive_DMA(&s_spi, g_spi_tx, g_spi_rx, GW_SPI_XFER_SIZE) != HAL_OK)
   {
     GPIOA->BSRR = GPIO_PIN_4;
+    master_reset();
     s_busy = 0U;
     return -1;
   }
@@ -99,10 +123,11 @@ int GwSpiLink_MasterStart(void)
 
 int GwSpiLink_MasterDone(uint32_t now_ms)
 {
-  if (s_done) { s_done = 0U; return 1; }
+  /* Completion can interrupt this poll. Check busy first so completion is seen here or on the next poll. */
   if (s_busy && (uint32_t)(now_ms - s_start_ms) < 5U) return 0;
-  (void)HAL_SPI_Abort(&s_spi);
+  if (s_done) { s_done = 0U; return 1; }
   GPIOA->BSRR = GPIO_PIN_4;
+  master_reset();
   s_busy = 0U;
   return -1;
 }
@@ -124,16 +149,7 @@ void GwSpiLink_SlaveStart(gw_spi_slave_t *slave)
 
 static void slave_reset_and_arm(uint32_t now_us)
 {
-  HAL_NVIC_DisableIRQ(DMA1_Channel1_IRQn);
-  HAL_NVIC_DisableIRQ(DMA1_Channel2_3_IRQn);
-  HAL_NVIC_DisableIRQ(SPI1_IRQn);
-  /* Abort DMA channels directly (no HAL_SPI_Abort BSY/FTLVL wait in slave mode);
-   * RCC force-reset below flushes SPI1 FIFOs and shifter immediately. */
-  (void)HAL_DMA_Abort(&s_dma_rx);
-  (void)HAL_DMA_Abort(&s_dma_tx);
-  __HAL_RCC_SPI1_FORCE_RESET();
-  __HAL_RCC_SPI1_RELEASE_RESET();
-  s_spi.State = HAL_SPI_STATE_RESET;
+  spi_hw_reset();
   s_rx_ready = 0U;
   s_resync = 0U;
   s_stuck_polls = 0U;

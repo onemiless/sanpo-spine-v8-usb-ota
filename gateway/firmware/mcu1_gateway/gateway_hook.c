@@ -9,7 +9,9 @@ void GwGateway_ResetInputs(void)
   GwFeat_StateInit(&s_state);
 }
 
-int GwGateway_Forward(const gw_config_t *cfg, const uint8_t bus_of_port[GW_CAR_PORT_COUNT],
+void GwGateway_Expire(uint32_t now_ms) { GwFeat_ExpireState(&s_state, now_ms); }
+
+int GwGateway_Forward(const gw_config_t *cfg, const uint8_t bus_of_port[GW_CAR_PORT_COUNT], int rule,
                       const gw_can_frame_t *in, gw_can_frame_t *out, gw_router_stats_t *stats,
                       const gw_feature_settings_t *settings, uint32_t now_ms, uint32_t now_us)
 {
@@ -18,15 +20,16 @@ int GwGateway_Forward(const gw_config_t *cfg, const uint8_t bus_of_port[GW_CAR_P
   const uint8_t bus = bus_of_port[in->port - GW_PORT_CAN1];
   if (bench)
   {
+    /* State expiry runs once per superloop pass (GwGateway_Expire / GwGateway_Tick), not per frame. */
     const uint32_t age_us = now_us - in->ts_us;
     if (age_us <= GW_REV_MAX_AGE_US &&
         bus == (in->id == 0x399U ? GW_LOGICAL_BUS_1 : GW_LOGICAL_BUS_2))
       GwFeat_ObserveState(&s_state, in, now_ms - age_us / 1000U);
-    GwFeat_ExpireState(&s_state, now_ms);
   }
 
-  int rule = GwRouter_Forward(cfg, bus_of_port, in, out, stats);
-  if (rule >= 0 && bench && bus == GW_LOGICAL_BUS_1 && in->id == out->id)
+  if (rule < 0) return -1;
+  GwRouter_ApplyForward(cfg, rule, in, out, stats);
+  if (bench && bus == GW_LOGICAL_BUS_1 && in->id == out->id)
     GwFeat_RewriteFrame(out, settings, &s_state);
   return rule;
 }

@@ -29,7 +29,8 @@ int main(int argc, char **argv)
   for (unsigned i = 0; i < sizeof(inputs)/sizeof(inputs[0]); i++)
   {
     assert(GwIdFilter_Has(filter, &inputs[i]));
-    int rule = GwGateway_Forward(&cfg, buses, &inputs[i], &out, NULL, &settings, 20000, 0);
+    int rule = GwGateway_Forward(&cfg, buses, GwRouter_LookupForward(&cfg, NULL, buses, &inputs[i]), &inputs[i],
+                                 &out, NULL, &settings, 20000, 0);
     if (inputs[i].id == GW_FEAT_ID_PREHEAT_STD) assert(rule < 0);
     else assert(rule >= 0 && out.port == GW_PORT_C3);
     if (inputs[i].id == GW_FEAT_ID_DAS_CTRL)

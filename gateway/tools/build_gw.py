@@ -30,6 +30,10 @@ INCLUDES = [GW / "protocol", GW / "firmware/common",
             V83 / "Drivers/CMSIS/Device/ST/STM32G0xx/Include", V83 / "Drivers/CMSIS/Include",
             USB_LIB / "Core/Inc", USB_LIB / "Class/CDC/Inc"]
 STRICT = ["-Wall", "-Wextra", "-Werror"]
+# Per-frame / per-transfer hot paths: -O2 instead of -Os (everything else stays size-optimised).
+HOT = {"gw_can.c", "gw_ring.c", "gw_router.c", "gw_spi_proto.c", "gw_crc.c", "gw_types.c", "gw_line_id.c",
+       "gw_telemetry.c", "gw_t2can.c", "gw_blackbox.c", "gw_feature_rewrite.c", "gateway_hook.c", "main.c",
+       "stm32g0xx_hal_fdcan.c"}
 
 
 def tool(name):
@@ -54,7 +58,8 @@ def build(app, role, gcc, objcopy, size):
         shutil.rmtree(out)
     objdir.mkdir(parents=True)
     common = [gcc, "-mcpu=cortex-m0plus", "-mthumb", "-std=gnu11", "-Os", "-g", "-ffunction-sections",
-              "-fdata-sections", "-DUSE_HAL_DRIVER", "-DSTM32G0B1xx", f"-DGW_MCU_ROLE={role}", "-DGW_PHASE=3"]
+              "-fdata-sections", "-DUSE_HAL_DRIVER", "-DSTM32G0B1xx", f"-DGW_MCU_ROLE={role}", "-DGW_PHASE=3",
+              "-DGW_CRC16_HW"]
     for inc in INCLUDES:
         common += ["-I", str(inc)]
     strict = sorted((GW / "protocol").glob("*.c")) + sorted((GW / "firmware/common").glob("*.c")) + \
@@ -63,7 +68,8 @@ def build(app, role, gcc, objcopy, size):
     objects = []
     for src, flags in [(s, STRICT) for s in strict] + [(s, ["-Wall"]) for s in vendor]:
         obj = objdir / (src.stem + ".o")
-        run(common + flags + ["-c", str(src), "-o", str(obj)])
+        opt = ["-O2"] if src.name in HOT else []  # a later -O wins over -Os in common
+        run(common + flags + opt + ["-c", str(src), "-o", str(obj)])
         objects.append(str(obj))
     startup = objdir / "startup_stm32g0b1rctx.o"
     run(common + STRICT + ["-x", "assembler-with-cpp", "-c", str(GW / "firmware/common/startup_stm32g0b1rctx.s"),

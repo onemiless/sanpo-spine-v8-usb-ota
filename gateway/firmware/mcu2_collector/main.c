@@ -23,6 +23,11 @@
 
 #define DRAIN_BURST 16 /* keep SlaveService() latency short so the DMA is re-armed before the next CS */
 #define CAR_TX_STALL_MS 20U
+/* SPI glitch tolerance: queues are voided and the software TX gate closes at once, but a car port keeps
+ * its normal (TX-capable) hardware mode for this long before CAN2 is re-initialised into monitoring.
+ * An explicit MCU1 withdrawal (valid packet leaving BIDIR_ACTIVE, epoch 0, map moving off the port, or
+ * hash change) is immediate. */
+#define CAR_TX_HOLD_MS 80U
 
 static gw_can_frame_t s_can1_store[GW_CAN_RING_SLOTS], s_can2_store[GW_CAN_RING_SLOTS];
 static gw_can_frame_t s_spi_store[GW_SPI_RING_SLOTS], s_cap_store[GW_USB_RING_SLOTS];
@@ -32,6 +37,8 @@ static gw_tx_watch_t s_watch1, s_watch2;
 static gw_can_t s_can1, s_can2;
 static gw_spi_slave_t s_spi;
 static uint8_t s_peer_online;
+static uint8_t s_hw_tx_mask, s_holding; /* ports left in normal mode / hold-off running */
+static uint32_t s_hold_ms;
 static uint32_t s_rev_rejected, s_rev_drops;
 
 /* MCU2's own view of whether MCU1's BIDIR_ACTIVE claim can be trusted. */
@@ -101,6 +108,28 @@ static void drain_rev(uint32_t master_now_us)
   }
 }
 
+/* The authorization was lost to a transport fault, not withdrawn by a valid MCU1 packet. */
+static uint8_t link_glitch(void)
+{
+  return s_peer_online && (s_spi.link_fault || !GwSpiLink_SlaveHealthy());
+}
+
+static uint8_t hw_tx_mask(uint8_t ok, uint32_t now_ms)
+{
+  if (ok)
+  {
+    s_holding = 0U;
+    return GwRouter_CarTxNeededMask(&s_spi.mirror, s_spi.master_port_of_bus, GW_MODE_BIDIR_ACTIVE);
+  }
+  if (!s_hw_tx_mask || !link_glitch()) return 0U;
+  if (!s_holding)
+  {
+    s_holding = 1U;
+    s_hold_ms = now_ms;
+  }
+  return (uint32_t)(now_ms - s_hold_ms) < CAR_TX_HOLD_MS ? s_hw_tx_mask : 0U;
+}
+
 static void flush_tx_queues(void)
 {
   gw_can_frame_t f;
@@ -126,9 +155,12 @@ static void service_tx(uint32_t now_ms, uint32_t now_us)
     flush_tx_queues();
     s_spi.rev_invalidated = 0U;
   }
-  uint8_t need = ok ? GwRouter_CarTxNeededMask(&s_spi.mirror, s_spi.master_port_of_bus, GW_MODE_BIDIR_ACTIVE) : 0U;
+  /* While held (ok == 0) mode() is SAFE_LISTEN: drain_rev rejects and the TX queues are discarded. */
+  uint8_t need = hw_tx_mask(ok, now_ms);
   (void)GwCan_SetCarTxMode(&s_can1, (need & (1U << GW_PORT_CAN1)) != 0U);
   (void)GwCan_SetCarTxMode(&s_can2, (need & (1U << GW_PORT_CAN2)) != 0U);
+  s_hw_tx_mask = (uint8_t)((s_can1.monitoring ? 0U : 1U << GW_PORT_CAN1) | (s_can2.monitoring ? 0U : 1U << GW_PORT_CAN2));
+  if (!s_hw_tx_mask) s_holding = 0U;
   uint32_t master_now = now_us + (uint32_t)s_spi.time_offset_us; /* frame ts_us are MCU1 time */
   drain_rev(master_now);
   s_rev_drops += GwCan_ServiceTxQueue(&s_can1, &s_txq1, &s_watch1, mode(), now_ms, master_now, CAR_TX_STALL_MS, GW_REV_MAX_AGE_US);
@@ -155,18 +187,19 @@ int main(void)
   GwSpiLink_Init(0U);
   GwSpiLink_SlaveStart(&s_spi);
 
-  GwOta_ReleaseUsbDplus();
   GwMgmt_Init(&s_hooks, &s_cap_ring);
-  MX_USB_Device_Init();
 
-  uint32_t last_peer_rx = 0U, last_peer_ms = 0U;
+  uint32_t last_peer_rx = 0U, last_peer_ms = 0U, dplus_ms = HAL_GetTick();
+  uint8_t usb_up = 0U;
   for (;;)
   {
     uint32_t now_ms = HAL_GetTick();
+    if (!usb_up && GwOta_ReleaseUsbDplus(dplus_ms, now_ms)) { MX_USB_Device_Init(); usb_up = 1U; }
     if (s_spi.rx_ok != last_peer_rx) { last_peer_rx = s_spi.rx_ok; last_peer_ms = now_ms; s_peer_online = 1U; }
     else if (s_peer_online && (uint32_t)(now_ms - last_peer_ms) >= 250U) s_peer_online = 0U;
     s_spi.mode = mode();
     s_spi.drops = s_can1_ring.drops + s_can2_ring.drops;
+    s_spi.can_activity = s_can1.rx + s_can2.rx + s_can1.tx + s_can2.tx;
     s_spi.health = (uint8_t)((s_can1.bus_off ? GW_HEALTH_BUSOFF_A : 0U) | (s_can2.bus_off ? GW_HEALTH_BUSOFF_B : 0U) |
                              (s_can1.passive ? GW_HEALTH_PASSIVE_A : 0U) | (s_can2.passive ? GW_HEALTH_PASSIVE_B : 0U));
     drain(&s_can1_ring);

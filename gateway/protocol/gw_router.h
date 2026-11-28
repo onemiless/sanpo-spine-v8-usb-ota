@@ -30,6 +30,24 @@ typedef struct
 int GwRouter_Forward(const gw_config_t *cfg, const uint8_t bus_of_port[GW_CAR_PORT_COUNT],
                      const gw_can_frame_t *in, gw_can_frame_t *out, gw_router_stats_t *st);
 
+/* O(1) forward lookup built once per config: head[bus - 1][can_id] = first forward rule index + 1 for that
+ * (logical bus, car ID), next[i] = following rule index + 1 with the same key (only rules with distinct
+ * exact DLCs can share one), 0 = end. Chains keep config order, so matches equal the linear scan. */
+typedef struct
+{
+  uint8_t head[GW_LOGICAL_BUS_COUNT][2048];
+  uint8_t next[GW_CFG_MAX_RULES];
+} gw_fwd_index_t;
+
+void GwRouter_BuildForwardIndex(const gw_config_t *cfg, gw_fwd_index_t *ix);
+/* Matching forward rule index for a car frame, or -1 (same conditions as GwRouter_Forward).
+ * ix NULL = linear scan over cfg (reference path). */
+int GwRouter_LookupForward(const gw_config_t *cfg, const gw_fwd_index_t *ix,
+                           const uint8_t bus_of_port[GW_CAR_PORT_COUNT], const gw_can_frame_t *in);
+/* Fills *out for a rule returned by GwRouter_LookupForward and counts it in st (may be NULL). */
+void GwRouter_ApplyForward(const gw_config_t *cfg, int rule, const gw_can_frame_t *in, gw_can_frame_t *out,
+                           gw_router_stats_t *st);
+
 /* Reverse translation of a C3 frame onto its car port (port_of_bus from IDENTIFIED line-ID).
  * Returns the reverse rule index (>= 0) when matched AND allowed (Config ENABLE_REVERSE_TX + TX gate for
  * the exit port); GW_REV_REFUSED when matched but gated; GW_REV_NO_MATCH otherwise (incl. bus not

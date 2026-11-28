@@ -5,7 +5,8 @@
  *   SPI1 master to MCU2 (CAN1/CAN2), Config v4 A/B Flash store, strict-bijection line identification
  *   over CAN1..CAN3, forward router + ID remapper -> CAN4, controlled single-exit reverse path
  *   CAN4 -> CAN3 (local) / CAN1, CAN2 (SPI REV_TX to MCU2), R1-R4 telemetry, R5 blackbox,
- *   R6 fault snapshot A/B Flash, USB CDC management + capture. */
+ *   R6 fault snapshots (read-only report; faults freeze the RAM blackbox, no Flash write), USB CDC
+ *   management + capture. Feature settings apply in RAM and reach Flash only once every bus is quiet. */
 #include "gw_blackbox.h"
 #include "gw_board.h"
 #include "gw_can.h"
@@ -28,6 +29,8 @@
 
 #define TX_STALL_MS 50U     /* frames older than this are aborted rather than delivered late to C3 */
 #define CAR_TX_STALL_MS 20U /* car port not acknowledging reverse TX: abort, never retry late */
+#define DRAIN_BURST 16      /* per ring per pass, CAN4 FIFO refilled in between (3-deep, ~0.7 ms at 500k) */
+#define SPI_IDLE_US 500U    /* fixed bus-idle gap after each transfer completes: MCU2 reply window */
 
 static gw_can_frame_t s_can3_store[GW_CAN_RING_SLOTS], s_c3rx_store[GW_CAN_RING_SLOTS];
 static gw_can_frame_t s_spi_store[GW_SPI_RING_SLOTS], s_cap_store[GW_USB_RING_SLOTS], s_tx_store[GW_TX_RING_SLOTS];
@@ -42,6 +45,8 @@ static gw_config_t s_cfg;
 static uint8_t s_image[GW_CFG_IMAGE_SIZE];
 static uint8_t s_have_cfg;
 static uint8_t s_id_filter[GW_ID_FILTER_BYTES];
+static gw_fwd_index_t s_fwd_ix;
+static gw_quiet_t s_quiet;
 static gw_line_id_t s_line;
 static gw_router_stats_t s_router;
 static gw_telemetry_t s_telem;
@@ -101,6 +106,7 @@ static void apply_config(void)
   GwTelemetry_Init(&s_telem, s_have_cfg ? &s_cfg : NULL);
   if (s_have_cfg) GwConfig_BuildIdFilter(&s_cfg, s_id_filter);
   else memset(s_id_filter, 0, sizeof(s_id_filter));
+  if (s_have_cfg) GwRouter_BuildForwardIndex(&s_cfg, &s_fwd_ix);
   s_spi.cfg_image = s_have_cfg ? s_image : NULL;
   s_spi.cfg_hash = s_have_cfg ? GwConfig_ImageHash(s_image) : 0U;
   GwSpiMaster_FlushRev(&s_spi);
@@ -110,10 +116,15 @@ static void apply_config(void)
 static int cfg_commit(const uint8_t *image, uint32_t *hash)
 {
   if (GwConfig_Parse(image, GW_CFG_IMAGE_SIZE, &s_cfg) != GW_CFG_OK) return GW_ST_CFG_INVALID;
+  gw_feature_settings_t live_settings = s_store.settings;
+  uint8_t was_dirty = s_store.settings_dirty;
   if (GwFlashStore_Save(&s_store, image) != GW_STORE_OK)
   {
-    /* Keep running on whatever the store now considers active (fail closed if none). */
+    /* Keep running on whatever the store now considers active (fail closed if none),
+     * without rolling back unsaved live RAM settings. */
     s_have_cfg = GwFlashStore_Load(&s_store, &g_gw_flash_stm32_ops, &s_cfg, s_image) == GW_STORE_OK;
+    s_store.settings = live_settings;
+    s_store.settings_dirty = was_dirty;
     apply_config();
     return GW_ST_FLASH_ERROR;
   }
@@ -184,10 +195,9 @@ static uint16_t diag(uint8_t type, const uint8_t *p, uint16_t len, uint8_t *out)
         else if (p[0] && p[0] <= 64U && !(p[0] & (p[0] - 1U)) && p[1] <= 1U)
           next.enabled_mask = p[1] ? next.enabled_mask | p[0] : next.enabled_mask & (uint8_t)~p[0];
         else break;
-        if (GwFlashStore_SaveSettings(&s_store, s_image, next) != GW_STORE_OK)
+        /* Live in RAM now; Flash follows once every bus is quiet (main loop, GwQuiet_Due). */
+        if (GwFlashStore_SetSettings(&s_store, next) != GW_STORE_OK)
         {
-          s_have_cfg = GwFlashStore_Load(&s_store, &g_gw_flash_stm32_ops, &s_cfg, s_image) == GW_STORE_OK;
-          apply_config();
           out[0] = GW_ST_FLASH_ERROR;
           return 1U;
         }
@@ -220,24 +230,30 @@ static void process_car(const gw_can_frame_t *f, uint32_t now_ms)
 {
   if (f->port == GW_PORT_CAN1) s_rx_remote[0]++;
   if (f->port == GW_PORT_CAN2) s_rx_remote[1]++;
-  uint8_t was_identified = s_line.state == GW_LINE_IDENTIFIED;
-  GwLineId_Observe(&s_line, f, now_ms);
-  if (was_identified && s_line.state != GW_LINE_IDENTIFIED)
+  /* Every fingerprint ID is in s_id_filter, so line-ID only needs the frames that pass it. */
+  const int wanted = s_have_cfg && GwIdFilter_Has(s_id_filter, f);
+  if (wanted)
   {
-    GwGateway_ResetInputs();
-    s_map_epoch++;
-    GwT2can_Tick(&s_t2can, now_ms, 0);
+    uint8_t was_identified = s_line.state == GW_LINE_IDENTIFIED;
+    GwLineId_Observe(&s_line, f, now_ms);
+    if (was_identified && s_line.state != GW_LINE_IDENTIFIED)
+    {
+      GwGateway_ResetInputs();
+      s_map_epoch++;
+      GwT2can_Tick(&s_t2can, now_ms, 0);
+    }
   }
   if (GwT2can_Wants(f, s_t2can.thermal_enabled) && t2can_available()) GwT2can_Observe(&s_t2can, f, now_ms, GwBoard_Micros());
-  if (!s_have_cfg || !GwIdFilter_Has(s_id_filter, f)) return;
+  if (!wanted) return;
   GwBlackbox_Record(&s_bb, f);
   if (s_line.state != GW_LINE_IDENTIFIED) return;
-  GwTelemetry_Observe(&s_telem, s_line.bus_of_port[f->port - GW_PORT_CAN1], f, now_ms);
+  const int rule = GwRouter_LookupForward(&s_cfg, &s_fwd_ix, s_line.bus_of_port, f); /* O(1) */
+  GwTelemetry_ObserveRule(&s_telem, rule, f, now_ms);
   uint8_t m = mode();
   if (m != GW_MODE_FORWARD_ACTIVE && m != GW_MODE_BIDIR_ACTIVE) return;
   if (s_cfg.flags == GW_CFG_FLAG_BENCH_CAN4 && !GwSpiMaster_CfgSynced(&s_spi)) return;
   gw_can_frame_t out;
-  if (GwGateway_Forward(&s_cfg, s_line.bus_of_port, f, &out, &s_router, &s_store.settings,
+  if (GwGateway_Forward(&s_cfg, s_line.bus_of_port, rule, f, &out, &s_router, &s_store.settings,
                         now_ms, GwBoard_Micros()) < 0) return;
   if (GwRing_Push(&s_tx_ring, &out) != 0) s_router.tx_drops++;
 }
@@ -266,7 +282,7 @@ static void process_c3(const gw_can_frame_t *f)
 static void drain(gw_ring_t *r, uint32_t now_ms)
 {
   gw_can_frame_t f;
-  for (int i = 0; i < 64 && GwRing_Pop(r, &f) == 0; i++)
+  for (int i = 0; i < DRAIN_BURST && GwRing_Pop(r, &f) == 0; i++)
   {
     if (GW_IS_CAR_PORT(f.port)) process_car(&f, now_ms);
     else if (f.port == GW_PORT_C3) process_c3(&f);
@@ -276,12 +292,17 @@ static void drain(gw_ring_t *r, uint32_t now_ms)
 
 /* CAN4 forward queue and CAN3 reverse queue -> 3-deep hardware FIFOs; never deliver stale frames.
  * Least privilege: CAN3 leaves bus monitoring only while it is a reverse exit in BIDIR_ACTIVE. */
+static void feed_c3(uint8_t m, uint32_t now_ms, uint32_t now_us)
+{
+  s_router.tx_drops += GwCan_ServiceTxQueue(&s_c3, &s_tx_ring, &s_c3_watch, m, now_ms, now_us, TX_STALL_MS,
+                                            TX_STALL_MS * 1000U);
+}
+
 static void service_tx(uint32_t now_ms, uint32_t now_us)
 {
   uint8_t m = mode();
   if (m != GW_MODE_BIDIR_ACTIVE) GwSpiMaster_FlushRev(&s_spi);
-  s_router.tx_drops += GwCan_ServiceTxQueue(&s_c3, &s_tx_ring, &s_c3_watch, m, now_ms, now_us, TX_STALL_MS,
-                                            TX_STALL_MS * 1000U);
+  feed_c3(m, now_ms, now_us);
   uint8_t need = s_line.state == GW_LINE_IDENTIFIED ? GwRouter_CarTxNeededMask(&s_cfg, s_line.port_of_bus, m) : 0U;
   (void)GwCan_SetCarTxMode(&s_can3, (need & (1U << GW_PORT_CAN3)) != 0U);
   s_router.rev_drops += GwCan_ServiceTxQueue(&s_can3, &s_can3_tx_ring, &s_can3_watch, m, now_ms, now_us,
@@ -301,24 +322,17 @@ static void check_car_bus_off(uint32_t now_ms)
   s_prev_car_bo = car_bo;
 }
 
-static void on_fault(uint8_t reason, uint32_t now_ms)
+/* RAM only: a fault (often a bus-off with traffic still flowing) must never stall the CPU on a Flash
+ * page erase. GET_FAULTS keeps reporting the stored snapshots read-only. */
+static void on_fault(uint8_t reason) { GwBlackbox_Freeze(&s_bb, reason); }
+
+/* Deferred settings persistence: only after every bus (CAN3, CAN4, CAN1/CAN2 via SPI) has been quiet,
+ * our own TX included (bench preheat / service frames on CAN4, reverse frames on CAN3). */
+static void service_settings(uint32_t now_ms)
 {
-  static gw_fault_record_t rec;
-  GwBlackbox_Freeze(&s_bb, reason);
-  memset(&rec, 0, sizeof(rec));
-  rec.reason = reason;
-  rec.line_state = s_line.state;
-  rec.bus_off_mask = (uint8_t)(car_bus_off_mask() | (s_c3.bus_off ? 0x10U : 0U));
-  rec.passive_mask = (uint8_t)(((s_spi.slave_health & GW_HEALTH_PASSIVE_A) ? 0x02U : 0U) |
-                               ((s_spi.slave_health & GW_HEALTH_PASSIVE_B) ? 0x04U : 0U) |
-                               (s_can3.passive ? 0x08U : 0U) | (s_c3.passive ? 0x10U : 0U));
-  rec.uptime_ms = now_ms;
-  rec.map_epoch = s_map_epoch;
-  rec.spi_err = s_spi.rx_err;
-  rec.drops = total_drops();
-  rec.hw_lost = s_can3.hw_lost + s_c3.hw_lost;
-  GwFaultRecord_FromBlackbox(&rec, &s_bb);
-  (void)GwFaultStore_Save(&s_faults, &rec, now_ms); /* rate limited: <= 1 Flash write per 60 s */
+  uint32_t activity = s_can3.rx + s_c3.rx + s_spi.frames_rx + s_spi.slave_act_bumps + s_can3.tx + s_c3.tx;
+  if (GwQuiet_Due(&s_quiet, activity, now_ms) && s_store.settings_dirty)
+    (void)GwFlashStore_FlushSettings(&s_store, s_image); /* on failure RAM settings stay live */
 }
 
 int main(void)
@@ -343,32 +357,34 @@ int main(void)
   (void)GwFaultStore_Init(&s_faults, &g_gw_flash_stm32_ops);
   GwSpiLink_Init(1U);
 
-  GwOta_ReleaseUsbDplus(); /* finish the board-hub D+ hold, CAN already receiving */
   GwMgmt_Init(&s_hooks, &s_cap_ring);
-  MX_USB_Device_Init();
 
-  uint32_t last_xfer_us = GwBoard_Micros(), interval_us = 1000U;
-  uint8_t xfer_active = 0U, prev_fault = GW_FAULT_NONE;
+  /* USB starts once the board-hub D+ hold ends; the superloop (CAN draining) runs meanwhile. */
+  uint32_t dplus_ms = HAL_GetTick(), last_done_us = GwBoard_Micros();
+  uint8_t usb_up = 0U, xfer_active = 0U, prev_fault = GW_FAULT_NONE;
   for (;;)
   {
-    uint32_t now_ms = HAL_GetTick(), now_us = GwBoard_Micros();
+    uint32_t now_ms = HAL_GetTick(), now_us;
+    if (!usb_up && GwOta_ReleaseUsbDplus(dplus_ms, now_ms)) { MX_USB_Device_Init(); usb_up = 1U; }
     int done = xfer_active ? GwSpiLink_MasterDone(now_ms) : 0;
     if (done)
     {
       xfer_active = 0U;
+      last_done_us = GwBoard_Micros();
       if (done > 0) (void)GwSpiMaster_Receive(&s_spi, g_spi_rx, &s_spi_ring);
       else GwSpiMaster_TransportError(&s_spi);
-      interval_us = (s_spi.slave_health & GW_HEALTH_BACKLOG) ? 500U : 1000U;
     }
     check_car_bus_off(now_ms); /* invalidate mapping before draining or queuing any CAN4 TX */
+    if (s_cfg.flags == GW_CFG_FLAG_BENCH_CAN4) GwGateway_Expire(now_ms);
     drain(&s_can3_ring, now_ms);
     drain(&s_spi_ring, now_ms);
+    feed_c3(mode(), now_ms, GwBoard_Micros()); /* keep the 3-deep CAN4 FIFO busy between drains */
     drain(&s_c3rx_ring, now_ms); /* C3 side: reverse path in BIDIR_ACTIVE + capture */
     now_us = GwBoard_Micros();
 
     uint8_t prev = s_line.state;
     if (GwLineId_Tick(&s_line, now_ms) == GW_LINE_IDENTIFIED && prev != GW_LINE_IDENTIFIED) s_map_epoch++;
-    if (!xfer_active && (uint32_t)(now_us - last_xfer_us) >= interval_us)
+    if (!xfer_active && (uint32_t)(now_us - last_done_us) >= SPI_IDLE_US)
     {
       s_spi.mode = mode();
       s_spi.map_epoch = s_map_epoch;
@@ -381,8 +397,11 @@ int main(void)
                                (s_have_cfg ? GW_HEALTH_CFG_VALID : 0U));
       GwSpiMaster_Build(&s_spi, g_spi_tx, now_us);
       if (GwSpiLink_MasterStart() == 0) xfer_active = 1U;
-      else GwSpiMaster_TransportError(&s_spi);
-      last_xfer_us = now_us;
+      else
+      {
+        GwSpiMaster_TransportError(&s_spi);
+        last_done_us = now_us;
+      }
     }
 
     service_tx(now_ms, GwBoard_Micros());
@@ -396,8 +415,9 @@ int main(void)
       GwGateway_Tick(&s_store.settings, now_ms, GwBoard_Micros(), &s_tx_ring);
 
     uint8_t fault = fault_reason();
-    if (fault != GW_FAULT_NONE && prev_fault == GW_FAULT_NONE) on_fault(fault, now_ms);
+    if (fault != GW_FAULT_NONE && prev_fault == GW_FAULT_NONE) on_fault(fault);
     prev_fault = fault;
+    service_settings(now_ms);
 
     GwCan_Service(&s_can3, now_ms);
     GwCan_Service(&s_c3, now_ms);
