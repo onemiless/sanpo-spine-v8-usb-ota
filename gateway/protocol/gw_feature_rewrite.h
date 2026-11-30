@@ -62,6 +62,10 @@
 #define GW_FEAT_ACC_FRESH_MS     100U /* Chassis DAS_control normally arrives at 25 Hz. */
 #define GW_FEAT_DAS_FRESH_MS           1000U
 #define GW_FEAT_ROAD_FRESH_MS          2000U
+#define GW_FEAT_RESTORE_SILENCE_MS     15000U /* >15 s silence of native DAS config frame opens backfill */
+#define GW_FEAT_RESTORE_PERIOD_MS      100U   /* 10 Hz backfill cadence */
+#define GW_FEAT_RESTORE_MAX_FRAMES     600U   /* cap each backfill window at 600 frames */
+#define GW_FEAT_RESTORE_MAX_MS         60000U /* cap each backfill window at 60 s */
 
 /* 0x3FD mux0 carries the TLSSC request on data[4] bits 6/7 (payload bits 38/39). */
 #define GW_FEAT_TLSSC_MASK 0xC0U
@@ -121,6 +125,33 @@ typedef struct
   uint8_t requested;
   volatile uint8_t confirmed; /* last Service TX event marker from this port */
 } gw_service_tx_t;
+
+enum
+{
+  GW_RESTORE_ARMED = 0,  /* boot / bus recovery: backfill immediately when Restore enabled & cache valid */
+  GW_RESTORE_BACKFILL,   /* actively emitting patched cached DAS config frame at 10 Hz up to 60 s / 600 frames */
+  GW_RESTORE_QUIET_WAIT, /* native vehicle DAS config frame observed; watching for >15 s silence */
+  GW_RESTORE_EXHAUSTED   /* 60 s / 600 frames finished while car stayed silent; wait for native frame or reset */
+};
+
+typedef struct
+{
+  uint8_t phase;
+  uint8_t car_rx_seen;
+  uint16_t sent_count;
+  uint32_t last_car_rx_ms;
+  uint32_t window_start_ms;
+  uint32_t last_tx_ms;
+} gw_restore_backfill_t;
+
+void GwFeat_RestoreInit(gw_restore_backfill_t *bf);
+/* Record a native vehicle DAS config frame; backs off any active backfill immediately. */
+void GwFeat_RestoreOnCarRx(gw_restore_backfill_t *bf, uint32_t now_ms);
+/* Returns 1 and fills *f (id, dlc, flags, patched 6-byte payload; preserves f->port and f->ts_us)
+ * when a backfill frame is due. Caller invokes GwFeat_RestoreOnTx() only after TX submission succeeds. */
+int GwFeat_RestoreDue(gw_restore_backfill_t *bf, const gw_feature_settings_t *s,
+                      const gw_das_cfg_cache_t *cache, uint32_t now_ms, gw_can_frame_t *f);
+void GwFeat_RestoreOnTx(gw_restore_backfill_t *bf, uint32_t now_ms);
 
 int GwFeat_ServiceRequest(const gw_service_tx_t *tx, uint8_t level, uint32_t now_ms, gw_can_frame_t *f);
 

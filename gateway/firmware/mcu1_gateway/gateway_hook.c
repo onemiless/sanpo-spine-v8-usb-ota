@@ -2,6 +2,7 @@
 #include "gw_usb_proto.h"
 
 static gw_feature_state_t s_state;
+static gw_restore_backfill_t s_restore;
 static uint8_t s_can3_overlay_pending;
 static uint32_t s_preheat_ms, s_service_ms;
 static uint8_t s_service_sent, s_service_pending;
@@ -26,6 +27,7 @@ static int enqueue_car(const gw_config_t *cfg, const uint8_t port_of_bus[GW_LOGI
 void GwGateway_ResetInputs(void)
 {
   GwFeat_StateInit(&s_state);
+  GwFeat_RestoreInit(&s_restore);
   s_preheat_ms = 0U;
   s_service_ms = 0U;
   s_service_sent = 0U;
@@ -41,7 +43,12 @@ int GwGateway_Forward(const gw_config_t *cfg, const uint8_t bus_of_port[GW_CAR_P
   if (!GW_IS_CAR_PORT(in->port)) return -1;
   const int bench = cfg->flags == GW_CFG_FLAG_BENCH_CAN4;
   const uint8_t bus = bus_of_port[in->port - GW_PORT_CAN1];
-  if (bench) observe_input(bus, in, now_ms, now_us);
+  if (bench)
+  {
+    observe_input(bus, in, now_ms, now_us);
+    if (bus == GW_LOGICAL_BUS_1 && in->id == GW_FEAT_ID_DAS_CONFIG && in->dlc == GW_DAS_CFG_DLC && in->flags == 0U)
+      GwFeat_RestoreOnCarRx(&s_restore, now_ms);
+  }
 
   if (rule < 0) return -1;
   GwRouter_ApplyForward(cfg, rule, in, out, stats);
@@ -62,6 +69,8 @@ void GwGateway_CarProcess(const gw_config_t *cfg, const uint8_t bus_of_port[GW_C
 
   /* MCU2-attached car ports (CAN1/CAN2) rewrite and transmit locally on MCU2 without SPI round-trip. */
   if (bus != GW_LOGICAL_BUS_1 || in->port != GW_PORT_CAN3) return;
+  if (in->id == GW_FEAT_ID_DAS_CONFIG && in->dlc == GW_DAS_CFG_DLC && in->flags == 0U)
+    GwFeat_RestoreOnCarRx(&s_restore, now_ms);
   if ((uint32_t)(now_us - in->ts_us) > GW_REV_MAX_AGE_US) return;
   gw_can_frame_t car_tx = *in;
   if (GwFeat_RewriteCarFrame(&car_tx, in->port, settings, &s_state) &&
@@ -84,7 +93,8 @@ void GwGateway_ServiceSent(uint8_t level)
   s_service_pending = 0U;
 }
 
-void GwGateway_Tick(const gw_feature_settings_t *settings, uint32_t now_ms, uint32_t now_us, gw_ring_t *can4_tx)
+void GwGateway_Tick(const gw_feature_settings_t *settings, const gw_das_cfg_cache_t *das_cfg,
+                    uint32_t now_ms, uint32_t now_us, gw_ring_t *can4_tx)
 {
   GwFeat_ExpireState(&s_state, now_ms);
   gw_can_frame_t f = {.port = GW_PORT_C3, .dlc = GW_FEAT_DLC_SERVICE, .ts_us = now_us};
@@ -109,14 +119,30 @@ void GwGateway_Tick(const gw_feature_settings_t *settings, uint32_t now_ms, uint
     GwFeat_PreheatPayload(f.data, s_state.trip_hw4);
     if (GwRing_Push(can4_tx, &f) == 0) s_preheat_ms = now_ms;
   }
+  if (das_cfg)
+  {
+    gw_can_frame_t rf = {.port = GW_PORT_C3, .ts_us = now_us};
+    if (GwFeat_RestoreDue(&s_restore, settings, das_cfg, now_ms, &rf) && GwRing_Push(can4_tx, &rf) == 0)
+      GwFeat_RestoreOnTx(&s_restore, now_ms);
+  }
 }
 
 void GwGateway_TickCar(const gw_config_t *cfg, const uint8_t port_of_bus[GW_LOGICAL_BUS_COUNT],
-                       const gw_feature_settings_t *settings, uint32_t now_ms, uint32_t now_us,
-                       gw_ring_t *rev_spi_tx, gw_ring_t *can3_tx, gw_service_tx_t *service_tx)
+                       const gw_feature_settings_t *settings, const gw_das_cfg_cache_t *das_cfg,
+                       uint32_t now_ms, uint32_t now_us, gw_ring_t *rev_spi_tx, gw_ring_t *can3_tx,
+                       gw_service_tx_t *service_tx)
 {
   if (!cfg || !port_of_bus || !settings || !(cfg->flags & GW_CFG_FLAG_ENABLE_REVERSE_TX)) return;
   GwFeat_ExpireState(&s_state, now_ms);
+  const uint8_t chassis = port_of_bus[GW_LOGICAL_BUS_1 - GW_LOGICAL_BUS_1];
+  if (chassis == GW_PORT_CAN3 && das_cfg)
+  {
+    gw_can_frame_t rf = {.port = chassis, .id = GW_FEAT_ID_DAS_CONFIG, .dlc = GW_DAS_CFG_DLC, .ts_us = now_us};
+    if (GwRouter_VerifyCarTx(cfg, port_of_bus, &rf, GW_PHASE, GW_MODE_BIDIR_ACTIVE) &&
+        GwFeat_RestoreDue(&s_restore, settings, das_cfg, now_ms, &rf) &&
+        enqueue_car(cfg, port_of_bus, &rf, rev_spi_tx, can3_tx) == 0)
+      GwFeat_RestoreOnTx(&s_restore, now_ms);
+  }
   const uint8_t vehicle = port_of_bus[GW_LOGICAL_BUS_2 - GW_LOGICAL_BUS_1];
   /* MCU2-attached Vehicle port (CAN1/CAN2) originates Service/Preheat locally on MCU2. */
   if (vehicle != GW_PORT_CAN3) return;

@@ -56,6 +56,18 @@ static gw_fault_store_t s_faults;
 static uint32_t s_map_epoch;
 static uint32_t s_rx_remote[2]; /* CAN1/CAN2 frames received via SPI */
 static uint8_t s_prev_car_bo;
+static gw_das_cfg_cache_t s_seen_das_cfg;
+
+static void maybe_cache_das_cfg(const uint8_t data[GW_DAS_CFG_DLC])
+{
+  if (!s_seen_das_cfg.valid)
+  {
+    s_seen_das_cfg.valid = 1U;
+    memcpy(s_seen_das_cfg.data, data, GW_DAS_CFG_DLC);
+  }
+  if (s_have_cfg && (s_store.settings.enabled_mask & GW_FEAT_BIT_RESTORE) && !s_store.das_cfg.valid)
+    (void)GwFlashStore_CacheDasConfig(&s_store, s_seen_das_cfg.data);
+}
 
 static uint8_t car_bus_off_mask(void)
 {
@@ -127,6 +139,7 @@ static int cfg_commit(const uint8_t *image, uint32_t *hash)
 {
   if (GwConfig_Parse(image, GW_CFG_IMAGE_SIZE, &s_cfg) != GW_CFG_OK) return GW_ST_CFG_INVALID;
   gw_feature_settings_t live_settings = s_store.settings;
+  gw_das_cfg_cache_t live_das_cfg = s_store.das_cfg;
   uint8_t was_dirty = s_store.settings_dirty;
   if (GwFlashStore_Save(&s_store, image) != GW_STORE_OK)
   {
@@ -134,6 +147,7 @@ static int cfg_commit(const uint8_t *image, uint32_t *hash)
      * without rolling back unsaved live RAM settings. */
     s_have_cfg = GwFlashStore_Load(&s_store, &g_gw_flash_stm32_ops, &s_cfg, s_image) == GW_STORE_OK;
     s_store.settings = live_settings;
+    s_store.das_cfg = live_das_cfg;
     s_store.settings_dirty = was_dirty;
     apply_config();
     return GW_ST_FLASH_ERROR;
@@ -227,6 +241,8 @@ static uint16_t diag(uint8_t type, const uint8_t *p, uint16_t len, uint8_t *out)
           out[0] = GW_ST_FLASH_ERROR;
           return 1U;
         }
+        if ((s_store.settings.enabled_mask & GW_FEAT_BIT_RESTORE) && !s_store.das_cfg.valid && s_seen_das_cfg.valid)
+          (void)GwFlashStore_CacheDasConfig(&s_store, s_seen_das_cfg.data);
         withdraw_can3_tlssc(HAL_GetTick());
       }
       out[0] = GW_ST_OK;
@@ -276,8 +292,13 @@ static void process_car(const gw_can_frame_t *f, uint32_t now_ms)
     }
   }
   if (GwT2can_Wants(f, s_t2can.thermal_enabled) && t2can_available()) GwT2can_Observe(&s_t2can, f, now_ms, GwBoard_Micros());
-  /* CAN3 TLSSC state inputs (0x2B9/0x399/0x238) are observed even without a forward rule. */
-  if (!wanted && !(s_have_cfg && mode() == GW_MODE_BIDIR_ACTIVE && GwFeat_Can3TlsscInput(s_line.port_of_bus, f)))
+  const int chassis_das_cfg = s_have_cfg && s_line.state == GW_LINE_IDENTIFIED &&
+                              f->port == s_line.port_of_bus[0] && f->id == GW_FEAT_ID_DAS_CONFIG &&
+                              f->dlc == GW_DAS_CFG_DLC && f->flags == 0U;
+  if (chassis_das_cfg) maybe_cache_das_cfg(f->data);
+  /* CAN3 TLSSC state inputs (0x2B9/0x399/0x238) and native DAS config are observed even without a forward rule. */
+  if (!wanted && !(s_have_cfg && mode() == GW_MODE_BIDIR_ACTIVE &&
+                   (GwFeat_Can3TlsscInput(s_line.port_of_bus, f) || (chassis_das_cfg && f->port == GW_PORT_CAN3))))
     return;
   GwBlackbox_Record(&s_bb, f);
   /* Read-only RX resumes on the isolated port once hardware clears bus-off + settle; BIDIR waits for 2 s re-ID. */
@@ -416,6 +437,7 @@ int main(void)
   GwSpiMaster_Init(&s_spi);
   s_spi.rev_ring = &s_rev_spi_ring;
   GwBlackbox_Clear(&s_bb);
+  memset(&s_seen_das_cfg, 0, sizeof(s_seen_das_cfg));
   s_have_cfg = GwFlashStore_Load(&s_store, &g_gw_flash_stm32_ops, &s_cfg, s_image) == GW_STORE_OK;
   apply_config(); /* both slots empty/corrupt -> SAFE_UNCONFIGURED */
   (void)GwFaultStore_Init(&s_faults, &g_gw_flash_stm32_ops);
@@ -457,6 +479,7 @@ int main(void)
       s_spi.drops = s_can3_ring.drops + s_c3rx_ring.drops + s_spi_ring.drops;
       s_spi.thermal_enabled = s_t2can.thermal_enabled;
       s_spi.feat_settings = s_have_cfg ? s_store.settings : (gw_feature_settings_t){0, 40};
+      s_spi.das_cfg = s_have_cfg ? s_store.das_cfg : (gw_das_cfg_cache_t){0};
       s_spi.capture_all = (GwMgmt_CaptureMask() & ((1U << GW_PORT_CAN1) | (1U << GW_PORT_CAN2))) ? 1U : 0U;
       s_spi.health = (uint8_t)((s_can3.bus_off ? GW_HEALTH_BUSOFF_A : 0U) | (s_c3.bus_off ? GW_HEALTH_BUSOFF_B : 0U) |
                                (s_have_cfg ? GW_HEALTH_CFG_VALID : 0U));
@@ -477,9 +500,9 @@ int main(void)
       GwGateway_ServiceSent((uint8_t)event.MessageMarker);
     if (s_line.state == GW_LINE_IDENTIFIED && s_cfg.flags == GW_CFG_FLAG_BENCH_CAN4 && mode() == GW_MODE_FORWARD_ACTIVE &&
         GwSpiMaster_CfgSynced(&s_spi))
-      GwGateway_Tick(&s_store.settings, now_ms, GwBoard_Micros(), &s_tx_ring);
+      GwGateway_Tick(&s_store.settings, &s_store.das_cfg, now_ms, GwBoard_Micros(), &s_tx_ring);
     else if ((s_cfg.flags & GW_CFG_FLAG_ENABLE_REVERSE_TX) && mode() == GW_MODE_BIDIR_ACTIVE)
-      GwGateway_TickCar(&s_cfg, s_line.port_of_bus, &s_store.settings, now_ms, GwBoard_Micros(),
+      GwGateway_TickCar(&s_cfg, s_line.port_of_bus, &s_store.settings, &s_store.das_cfg, now_ms, GwBoard_Micros(),
                         &s_rev_spi_ring, &s_can3_tx_ring, &s_can3.service_tx);
 
     uint8_t fault = fault_reason();

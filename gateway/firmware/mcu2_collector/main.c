@@ -44,6 +44,8 @@ static uint8_t s_hw_tx_mask, s_holding; /* ports left in normal mode / hold-off 
 static uint32_t s_hold_ms;
 static uint32_t s_rev_rejected, s_rev_drops;
 static gw_feature_state_t s_feat_state;
+static gw_restore_backfill_t s_restore;
+static gw_das_cfg_cache_t s_local_das_cfg;
 static uint32_t s_preheat_ms;
 static uint8_t s_tlssc_may_be_pending;
 static uint8_t s_local_latched;
@@ -117,6 +119,7 @@ static uint8_t local_feat_ok(void)
 
 static void update_local_latch(uint8_t ok)
 {
+  if (s_can1.bus_off || s_can2.bus_off) GwFeat_RestoreInit(&s_restore);
   if (!s_spi.mirror_valid || !(s_spi.mirror.flags & GW_CFG_FLAG_ENABLE_REVERSE_TX) ||
       s_can1.bus_off || s_can2.bus_off ||
       (s_local_latched && s_spi.mirror_hash != s_latched_hash))
@@ -263,6 +266,20 @@ static void local_car_rx(const gw_can_frame_t *f, uint32_t now_ms, uint32_t now_
       revoke_inactive_tlssc(now_ms);
     }
   }
+  if (f->port == chassis && f->id == GW_FEAT_ID_DAS_CONFIG && f->dlc == GW_DAS_CFG_DLC && f->flags == 0U)
+  {
+    if (!s_local_das_cfg.valid)
+    {
+      s_local_das_cfg.valid = 1U;
+      memcpy(s_local_das_cfg.data, f->data, GW_DAS_CFG_DLC);
+    }
+    if (s_restore.phase == GW_RESTORE_BACKFILL)
+    {
+      gw_can_t *cc = chassis == GW_PORT_CAN1 ? &s_can1 : (chassis == GW_PORT_CAN2 ? &s_can2 : NULL);
+      if (cc) abort_revoked_slots(cc, 0U, GW_FEAT_BIT_RESTORE);
+    }
+    GwFeat_RestoreOnCarRx(&s_restore, now_ms);
+  }
   if (f->port == chassis && (f->id == GW_FEAT_ID_DAS_CONFIG || f->id == GW_FEAT_ID_DAS_CTRL ||
                              f->id == GW_FEAT_ID_CHASSIS_CTRL || f->id == GW_FEAT_ID_ASSIST_CTRL))
   {
@@ -292,6 +309,19 @@ static void local_car_tick(uint32_t now_ms, uint32_t now_us)
 {
   GwFeat_ExpireState(&s_feat_state, now_ms);
   if (!local_feat_ok()) return;
+  uint8_t chassis = s_latched_ports[GW_LOGICAL_BUS_1 - GW_LOGICAL_BUS_1];
+  gw_can_t *cc = chassis == GW_PORT_CAN1 ? &s_can1 : (chassis == GW_PORT_CAN2 ? &s_can2 : NULL);
+  if (cc)
+  {
+    gw_ring_t *chassis_rx = chassis == GW_PORT_CAN1 ? &s_can1_ring : &s_can2_ring;
+    gw_ring_t *ctxq = chassis == GW_PORT_CAN1 ? &s_txq1 : &s_txq2;
+    gw_can_frame_t rf = {.port = chassis, .id = GW_FEAT_ID_DAS_CONFIG, .dlc = GW_DAS_CFG_DLC, .ts_us = now_us};
+    if (GwRing_Count(chassis_rx) == 0 &&
+        GwRouter_VerifyCarTx(&s_spi.mirror, s_latched_ports, &rf, GW_PHASE, GW_MODE_BIDIR_ACTIVE) &&
+        GwFeat_RestoreDue(&s_restore, &s_latched_feat, &s_local_das_cfg, now_ms, &rf) &&
+        local_car_tx(cc, ctxq, &rf, now_us, 0U, now_us))
+      GwFeat_RestoreOnTx(&s_restore, now_ms);
+  }
   uint8_t vehicle = s_latched_ports[GW_LOGICAL_BUS_2 - GW_LOGICAL_BUS_1];
   gw_can_t *c = vehicle == GW_PORT_CAN1 ? &s_can1 : (vehicle == GW_PORT_CAN2 ? &s_can2 : NULL);
   gw_ring_t *txq = vehicle == GW_PORT_CAN1 ? &s_txq1 : &s_txq2;
@@ -424,6 +454,7 @@ static void service_tx(uint32_t now_ms)
 {
   /* Consume SPI before taking the authorization snapshot for both hardware queues. */
   GwSpiLink_SlaveService();
+  if (s_spi.das_cfg.valid) s_local_das_cfg = s_spi.das_cfg;
   uint8_t ok = bidir_ok();
   uint8_t was_latched = s_local_latched;
   uint8_t revoked = s_spi.local_revoked || (!ok && s_spi.feat_changed);
@@ -502,6 +533,8 @@ int main(void)
   if (GwCan_Init(&s_can1, FDCAN1, GW_PORT_CAN1, 1U, &s_can1_ring) != 0) Error_Handler();
   if (GwCan_Init(&s_can2, FDCAN2, GW_PORT_CAN2, 1U, &s_can2_ring) != 0) Error_Handler();
 
+  memset(&s_local_das_cfg, 0, sizeof(s_local_das_cfg));
+  GwFeat_RestoreInit(&s_restore);
   reset_local_features();
   GwSpiSlave_Init(&s_spi, &s_spi_ring);
   s_spi.rev_ring = &s_rev_rx_ring;

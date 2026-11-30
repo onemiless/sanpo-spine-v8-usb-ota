@@ -9,10 +9,13 @@
 
 /* Master flag bits stay distinct; feature settings sit after the largest REV_TX / CFG_SYNC payload
  * and inside the CRC-covered bytes 0..253. */
-_Static_assert(((GW_SPI_FLAG_SYNCED | GW_SPI_FLAG_CAPTURE_ALL | GW_SPI_FLAG_THERMAL) & GW_SPI_FLAG_FEAT_SETTINGS) == 0U,
+_Static_assert(((GW_SPI_FLAG_SYNCED | GW_SPI_FLAG_CAPTURE_ALL | GW_SPI_FLAG_THERMAL) & GW_SPI_FLAG_FEAT_SETTINGS) == 0U &&
+               ((GW_SPI_FLAG_SYNCED | GW_SPI_FLAG_CAPTURE_ALL | GW_SPI_FLAG_THERMAL | GW_SPI_FLAG_FEAT_SETTINGS) &
+                GW_SPI_FLAG_DAS_CFG_CACHE) == 0U,
                "master SPI flag overlap");
 _Static_assert(GW_SPI_REV_HDR + GW_SPI_MAX_FRAMES * GW_FRAME_RECORD_SIZE <= GW_SPI_FEAT_OFFSET &&
                9U + GW_SPI_CFG_CHUNK <= GW_SPI_FEAT_OFFSET &&
+               GW_DAS_CFG_DLC <= GW_SPI_FEAT_OFFSET &&
                GW_SPI_HDR_SIZE + GW_SPI_FEAT_OFFSET + 3U <= GW_SPI_CRC_OFFSET, "feature settings layout");
 
 void GwSpi_Encode(uint8_t out[GW_SPI_XFER_SIZE], const gw_spi_hdr_t *h, const uint8_t *payload, size_t len)
@@ -143,6 +146,7 @@ void GwSpiSlave_TransportError(gw_spi_slave_t *s)
   s->link_fault = 1U;
   s->thermal_enabled = 0U;
   s->feat_settings.enabled_mask = 0U;
+  s->das_cfg.valid = 0U;
   s->master_mode = GW_MODE_SAFE_LISTEN;
   s->master_hash = 0U;
   s->master_map_epoch = 0U;
@@ -191,6 +195,18 @@ void GwSpiSlave_Receive(gw_spi_slave_t *s, const uint8_t in[GW_SPI_XFER_SIZE], u
     s->feat_settings.enabled_mask = 0U;
   }
   s->feat_changed |= previous_mask ^ s->feat_settings.enabled_mask;
+  if (h.msg_type == GW_SPI_MSG_DATA)
+  {
+    if (h.flags & GW_SPI_FLAG_DAS_CFG_CACHE)
+    {
+      s->das_cfg.valid = 1U;
+      memcpy(s->das_cfg.data, in + GW_SPI_HDR_SIZE, GW_DAS_CFG_DLC);
+    }
+    else
+    {
+      s->das_cfg.valid = 0U;
+    }
+  }
   if (h.msg_type == GW_SPI_MSG_CFG_SYNC) slave_cfg_chunk(s, in + GW_SPI_HDR_SIZE);
   if (h.msg_type == GW_SPI_MSG_REV_TX) slave_rev_tx(s, &h, in + GW_SPI_HDR_SIZE);
 
@@ -265,7 +281,9 @@ int GwSpiSlave_Offer(gw_spi_slave_t *s, const gw_can_frame_t *f)
       GwConfig_BuildIdFilter(&s->mirror, s->id_filter);
       s->filter_hash = s->mirror_hash;
     }
-    if (!GwIdFilter_Has(s->id_filter, f) && !GwT2can_Wants(f, s->thermal_enabled) &&
+    int want_das_cfg = !s->das_cfg.valid && s->master_port_of_bus[0] == f->port &&
+                       f->id == GW_FEAT_ID_DAS_CONFIG && f->dlc == GW_DAS_CFG_DLC && f->flags == 0U;
+    if (!GwIdFilter_Has(s->id_filter, f) && !GwT2can_Wants(f, s->thermal_enabled) && !want_das_cfg &&
         !(s->master_mode == GW_MODE_BIDIR_ACTIVE && GwFeat_Can3TlsscInput(s->master_port_of_bus, f))) { s->filtered++; return 0; }
   }
   return GwRing_Push(s->tx_ring, f) == 0 ? 1 : -1;
@@ -411,6 +429,12 @@ void GwSpiMaster_Build(gw_spi_master_t *m, uint8_t out[GW_SPI_XFER_SIZE], uint32
     memcpy(payload + GW_SPI_REV_HDR, m->rev_batch, (size_t)m->rev_count * GW_FRAME_RECORD_SIZE);
     len = GW_SPI_REV_HDR + (size_t)m->rev_count * GW_FRAME_RECORD_SIZE;
     if (m->rev_sends++) m->rev_retries++;
+  }
+  else if (m->das_cfg.valid)
+  {
+    h.flags |= GW_SPI_FLAG_DAS_CFG_CACHE;
+    memcpy(payload, m->das_cfg.data, GW_DAS_CFG_DLC);
+    len = GW_DAS_CFG_DLC;
   }
   if (m->feat_settings.enabled_mask || m->feat_settings.target_c)
   {

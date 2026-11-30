@@ -44,19 +44,29 @@ int main(int argc, char **argv)
   gw_can_frame_t storage[4];
   gw_ring_t queue;
   assert(!GwRing_Init(&queue, storage, 4));
-  GwGateway_Tick(&settings, 20000, 0, &queue);
+  const gw_das_cfg_cache_t das_cache = {.valid = 1, .data = {0xC0, 0x11, 0x22, 0x33, 0x44, 0x55}};
+  GwGateway_Tick(&settings, &das_cache, 20000, 0, &queue);
   assert(!GwRing_Pop(&queue, &out) && out.port == GW_PORT_C3 && out.id == GW_FEAT_ID_SERVICE_REQ);
   assert(!GwRing_Pop(&queue, &out) && out.port == GW_PORT_C3 && out.id == GW_FEAT_ID_PREHEAT_STD);
+  assert(!GwRing_Count(&queue)); /* native DAS config arrived at 20000: no backfill */
   settings.enabled_mask = GW_FEAT_BIT_SERVICE;
-  GwGateway_Tick(&settings, 20249, 0, &queue);
+  GwGateway_Tick(&settings, &das_cache, 20249, 0, &queue);
   assert(!GwRing_Count(&queue));
-  GwGateway_Tick(&settings, 20250, 0, &queue);
+  GwGateway_Tick(&settings, &das_cache, 20250, 0, &queue);
   assert(!GwRing_Pop(&queue, &out) && out.id == GW_FEAT_ID_SERVICE_REQ && out.data[5] == 0x80);
   GwGateway_ServiceSent(1);
-  GwGateway_Tick(&settings, 21000, 0, &queue);
+  GwGateway_Tick(&settings, &das_cache, 21000, 0, &queue);
   assert(!GwRing_Count(&queue));
   settings.enabled_mask = 0;
-  GwGateway_Tick(&settings, 21001, 0, &queue);
+  GwGateway_Tick(&settings, &das_cache, 21001, 0, &queue);
   assert(!GwRing_Pop(&queue, &out) && out.id == GW_FEAT_ID_SERVICE_REQ && !out.data[5]);
+  GwGateway_ServiceSent(0);
+  /* >15 s silence on CAN4 bench triggers 10 Hz patched cached DAS config backfill. */
+  settings.enabled_mask = GW_FEAT_BIT_RESTORE;
+  GwGateway_Tick(&settings, &das_cache, 20000U + GW_FEAT_RESTORE_SILENCE_MS, 0, &queue);
+  assert(!GwRing_Count(&queue));
+  GwGateway_Tick(&settings, &das_cache, 20000U + GW_FEAT_RESTORE_SILENCE_MS + 1U, 0, &queue);
+  assert(!GwRing_Pop(&queue, &out) && out.port == GW_PORT_C3 && out.id == GW_FEAT_ID_DAS_CONFIG &&
+         out.dlc == 6U && out.data[0] == 0xDBU && out.data[5] == 0x55U);
   return 0;
 }

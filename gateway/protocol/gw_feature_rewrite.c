@@ -275,3 +275,85 @@ void GwFeat_ServicePayload(uint8_t out[GW_FEAT_DLC_SERVICE], uint8_t enter)
   memset(out, 0, GW_FEAT_DLC_SERVICE);
   out[5] = enter ? 0x80U : 0x00U;
 }
+
+void GwFeat_RestoreInit(gw_restore_backfill_t *bf)
+{
+  if (!bf) return;
+  memset(bf, 0, sizeof(*bf));
+  bf->phase = GW_RESTORE_ARMED;
+}
+
+void GwFeat_RestoreOnCarRx(gw_restore_backfill_t *bf, uint32_t now_ms)
+{
+  if (!bf) return;
+  bf->phase = GW_RESTORE_QUIET_WAIT;
+  bf->car_rx_seen = 1U;
+  bf->sent_count = 0U;
+  bf->last_car_rx_ms = now_ms;
+}
+
+int GwFeat_RestoreDue(gw_restore_backfill_t *bf, const gw_feature_settings_t *s,
+                      const gw_das_cfg_cache_t *cache, uint32_t now_ms, gw_can_frame_t *f)
+{
+  if (!bf || !s || !cache || !f) return 0;
+
+  if (bf->phase == GW_RESTORE_QUIET_WAIT &&
+      (uint32_t)(now_ms - bf->last_car_rx_ms) > GW_FEAT_RESTORE_SILENCE_MS)
+    bf->last_car_rx_ms = now_ms - (GW_FEAT_RESTORE_SILENCE_MS + 1U);
+
+  if ((s->enabled_mask & GW_FEAT_BIT_RESTORE) == 0U || !cache->valid)
+  {
+    if (bf->phase == GW_RESTORE_BACKFILL)
+    {
+      bf->phase = bf->car_rx_seen ? GW_RESTORE_QUIET_WAIT : GW_RESTORE_ARMED;
+      bf->sent_count = 0U;
+    }
+    return 0;
+  }
+
+  if (bf->phase == GW_RESTORE_ARMED)
+  {
+    bf->phase = GW_RESTORE_BACKFILL;
+    bf->window_start_ms = now_ms;
+    bf->sent_count = 0U;
+  }
+  else if (bf->phase == GW_RESTORE_QUIET_WAIT)
+  {
+    if ((uint32_t)(now_ms - bf->last_car_rx_ms) <= GW_FEAT_RESTORE_SILENCE_MS) return 0;
+    bf->phase = GW_RESTORE_BACKFILL;
+    bf->window_start_ms = now_ms;
+    bf->sent_count = 0U;
+  }
+  else if (bf->phase == GW_RESTORE_EXHAUSTED)
+  {
+    return 0;
+  }
+
+  if (bf->sent_count >= GW_FEAT_RESTORE_MAX_FRAMES ||
+      (uint32_t)(now_ms - bf->window_start_ms) >= GW_FEAT_RESTORE_MAX_MS)
+  {
+    bf->phase = GW_RESTORE_EXHAUSTED;
+    return 0;
+  }
+  if (bf->sent_count != 0U && (uint32_t)(now_ms - bf->last_tx_ms) < GW_FEAT_RESTORE_PERIOD_MS)
+    return 0;
+
+  f->id = GW_FEAT_ID_DAS_CONFIG;
+  f->dlc = GW_DAS_CFG_DLC;
+  f->flags = 0U;
+  f->tlssc_overlay = 0U;
+  f->service_marker = 0U;
+  memcpy(f->data, cache->data, GW_DAS_CFG_DLC);
+  f->data[6] = 0U;
+  f->data[7] = 0U;
+  f->data[0] = (uint8_t)((f->data[0] & 0xC0U) | 0x1BU);
+  return 1;
+}
+
+void GwFeat_RestoreOnTx(gw_restore_backfill_t *bf, uint32_t now_ms)
+{
+  if (!bf || bf->phase != GW_RESTORE_BACKFILL) return;
+  bf->last_tx_ms = now_ms;
+  if (bf->sent_count < UINT16_MAX) bf->sent_count++;
+  if (bf->sent_count >= GW_FEAT_RESTORE_MAX_FRAMES) bf->phase = GW_RESTORE_EXHAUSTED;
+}

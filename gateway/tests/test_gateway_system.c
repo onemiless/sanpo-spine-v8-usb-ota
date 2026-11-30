@@ -58,7 +58,7 @@ static int transmit_frame(gw_can_t *c, const gw_can_frame_t *f, uint8_t m, uint3
 #include "services.inc"
 
 typedef struct {
-  gw_can_frame_t rx[RX_DEPTH], tx[TX_DEPTH];
+  gw_can_frame_t rx[RX_DEPTH], tx[TX_DEPTH], last_tx;
   unsigned nr, nt, tx_max, resets, aborted, delivered;
   uint64_t tx_due, backlog_idle_us;
   unsigned backlog_empty;
@@ -203,6 +203,7 @@ static void hardware_can(void)
     bus->nr = 0;
     if (!bus->nt || elapsed < bus->tx_due) continue;
     const gw_can_frame_t f = bus->tx[0];
+    bus->last_tx = f;
     bus->delivered++;
     bus->nt--;
     memmove(bus->tx, bus->tx + 1, bus->nt * sizeof(f));
@@ -1032,6 +1033,132 @@ static void signals(int count, char **paths)
   printf("signals configs=%d fingerprints=%u T2CAN IDs=11 clocks=3\n", count, fps);
 }
 
+static void advance_ms(uint32_t delta_ms)
+{
+  /* Step in <=90 ms chunks so MCU2's 250 ms SPI peer timeout stays healthy while running fast. */
+  while (delta_ms)
+  {
+    uint32_t chunk = delta_ms > 90U ? 90U : delta_ms;
+    while (active) run_for(STEP_US);
+    if (chunk > 2U) elapsed += (uint64_t)(chunk - 2U) * 1000U;
+    run_for((uint64_t)(chunk > 2U ? 2U : chunk) * 1000U);
+    delta_ms -= chunk;
+  }
+}
+
+/* End-to-end TLSSC anti-reboot (DAS config): single-shot NVS cache, cold-boot 10 Hz backfill,
+ * immediate backoff on native RX, >15 s silence trigger capped at 600 frames / 60 s, bus-off recovery. */
+static int restore_reboot(const uint8_t *image)
+{
+  boot(image, 1000U, 0U);
+  set_feature(GW_FEAT_BIT_RESTORE, 1U);
+  identify();
+  CHECK(!s_store.das_cfg.valid && !collector_spi()->das_cfg.valid);
+  /* Uncached at boot: zero backfill frames emitted. */
+  const unsigned tx0 = can[GW_PORT_CAN1].delivered;
+  advance_ms(500U);
+  CHECK(can[GW_PORT_CAN1].delivered == tx0);
+
+  /* First native real vehicle DAS config frame arrives -> echoed, cached in RAM, flushed once to NVS. */
+  const uint8_t real1[GW_DAS_CFG_DLC] = {0xD7, 0x11, 0x22, 0x33, 0x44, 0x55};
+  const uint8_t real2[GW_DAS_CFG_DLC] = {0x40, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE};
+  frame_in(GW_PORT_CAN1, GW_FEAT_ID_DAS_CONFIG, GW_DAS_CFG_DLC, 0U);
+  memcpy(can[GW_PORT_CAN1].rx[0].data, real1, GW_DAS_CFG_DLC);
+  run_for(10000U);
+  CHECK(can[GW_PORT_CAN1].delivered == tx0 + 1U && can[GW_PORT_CAN1].last_tx.id == GW_FEAT_ID_DAS_CONFIG &&
+        can[GW_PORT_CAN1].last_tx.data[0] == 0xDBU && !memcmp(can[GW_PORT_CAN1].last_tx.data + 1, real1 + 1, 5));
+  CHECK(s_store.das_cfg.valid && !memcmp(s_store.das_cfg.data, real1, GW_DAS_CFG_DLC));
+  /* Wait past quiet window (3 s < 15 s silence threshold) so NVS flushes once. */
+  const unsigned e0 = erases;
+  advance_ms(GW_QUIET_MS + 200U);
+  CHECK(erases == e0 + 1U && !s_store.settings_dirty);
+  /* Second differing native frame must NOT overwrite NVS or trigger another Flash erase. */
+  frame_in(GW_PORT_CAN1, GW_FEAT_ID_DAS_CONFIG, GW_DAS_CFG_DLC, 0U);
+  memcpy(can[GW_PORT_CAN1].rx[0].data, real2, GW_DAS_CFG_DLC);
+  run_for(10000U);
+  CHECK(!memcmp(s_store.das_cfg.data, real1, GW_DAS_CFG_DLC) && !s_store.settings_dirty);
+  advance_ms(GW_QUIET_MS + 200U);
+  CHECK(erases == e0 + 1U);
+
+  /* Reboot both MCUs preserving Flash: NVS cache reloads, syncs over SPI, and triggers power-on 10 Hz backfill. */
+  memset(can, 0, sizeof(can));
+  elapsed = spi_start = spi_done = 0U;
+  exchanges = active = pending = 0U;
+  usb_init[1] = usb_init[2] = 0U;
+  roles = 1;
+  init_1();
+  roles = 2;
+  init_2();
+  CHECK(s_store.das_cfg.valid && !memcmp(s_store.das_cfg.data, real1, GW_DAS_CFG_DLC) && !s_store.settings_dirty);
+  identify();
+  CHECK(collector_spi()->das_cfg.valid && !memcmp(collector_spi()->das_cfg.data, real1, GW_DAS_CFG_DLC));
+  CHECK(can[GW_PORT_CAN1].delivered >= 1U && can[GW_PORT_CAN1].last_tx.id == GW_FEAT_ID_DAS_CONFIG &&
+        can[GW_PORT_CAN1].last_tx.data[0] == 0xDBU && !memcmp(can[GW_PORT_CAN1].last_tx.data + 1, real1 + 1, 5));
+  const unsigned boot_tx = can[GW_PORT_CAN1].delivered;
+  run_for(500000U); /* 500 ms continuous superloop -> 5 frames at 10 Hz */
+  CHECK(can[GW_PORT_CAN1].delivered >= boot_tx + 4U && can[GW_PORT_CAN1].delivered <= boot_tx + 6U);
+
+  /* Native vehicle frame recovers (already patched -> no echo) -> immediate backoff. */
+  const uint32_t rx_ms = HAL_GetTick();
+  frame_in(GW_PORT_CAN1, GW_FEAT_ID_DAS_CONFIG, GW_DAS_CFG_DLC, 0U);
+  memcpy(can[GW_PORT_CAN1].rx[0].data, real1, GW_DAS_CFG_DLC);
+  can[GW_PORT_CAN1].rx[0].data[0] = 0xDBU;
+  run_for(10000U);
+  const unsigned backed_off_tx = can[GW_PORT_CAN1].delivered;
+  /* Stay silent up to 15.000 s -> zero backfill frames. */
+  while ((uint32_t)(HAL_GetTick() - rx_ms) < GW_FEAT_RESTORE_SILENCE_MS - 50U) advance_ms(50U);
+  CHECK(can[GW_PORT_CAN1].delivered == backed_off_tx);
+  /* Cross >15 s silence -> automatic 10 Hz backfill, capped at 600 frames / 60 s, then stops. */
+  advance_ms(60U);
+  CHECK(can[GW_PORT_CAN1].delivered == backed_off_tx + 1U);
+  for (unsigned step = 0; step < 650U; step++)
+  {
+    while (active) run_for(STEP_US);
+    elapsed += 98000U;
+    run_for(2000U);
+  }
+  const unsigned total_silence_tx = can[GW_PORT_CAN1].delivered - backed_off_tx;
+  CHECK(total_silence_tx == GW_FEAT_RESTORE_MAX_FRAMES);
+  /* Stays quiet after exhaustion (no re-trigger). */
+  advance_ms(5000U);
+  CHECK(can[GW_PORT_CAN1].delivered - backed_off_tx == GW_FEAT_RESTORE_MAX_FRAMES);
+
+  /* CAN1 bus-off -> isolation -> recovery -> immediately opens bus-recovery backfill, then backs off on native RX. */
+  gw_can_t *can1 = ports[GW_PORT_CAN1];
+  roles = 2;
+  can1->bus_off = 1U;
+  run_for(5000U);
+  CHECK(s_line.state == GW_LINE_PORT_ISOLATED && can1->monitoring);
+  can1->bus_off = 0U;
+  run_for(5000U);               /* let SPI report bus-off clear and arm the isolation timer */
+  advance_ms(TX_STALL_MS + 20U); /* wait out the 50 ms post-bus-off settle before injecting fingerprints */
+  const unsigned pre_rec_tx = can[GW_PORT_CAN1].delivered;
+  for (unsigned i = 0; i < s_cfg.fp_count; i++)
+  {
+    const gw_fingerprint_t *fp = &s_cfg.fps[i];
+    if (fp->logical_bus != GW_LOGICAL_BUS_1) continue;
+    for (unsigned r = 0; r < 2; r++)
+    {
+      frame_in(GW_PORT_CAN1, fp->can_id, fp->dlc, 0U);
+      run_for(1000U);
+    }
+  }
+  advance_ms(GW_LINE_DETECT_MS + 100U);
+  CHECK(s_line.state == GW_LINE_IDENTIFIED && !can1->monitoring);
+  CHECK(can[GW_PORT_CAN1].delivered > pre_rec_tx && can[GW_PORT_CAN1].last_tx.id == GW_FEAT_ID_DAS_CONFIG &&
+        can[GW_PORT_CAN1].last_tx.data[0] == 0xDBU);
+  /* Native frame resumes -> immediate backoff after bus recovery. */
+  frame_in(GW_PORT_CAN1, GW_FEAT_ID_DAS_CONFIG, GW_DAS_CFG_DLC, 0U);
+  memcpy(can[GW_PORT_CAN1].rx[0].data, real1, GW_DAS_CFG_DLC);
+  can[GW_PORT_CAN1].rx[0].data[0] = 0xDBU;
+  run_for(10000U);
+  const unsigned post_rec_tx = can[GW_PORT_CAN1].delivered;
+  advance_ms(1000U);
+  CHECK(can[GW_PORT_CAN1].delivered == post_rec_tx);
+  printf("restore-reboot: single-shot NVS cached, boot/silence/bus-recovery backfill=600 cap, immediate backoff OK\n");
+  return 0;
+}
+
 int main(int argc, char **argv)
 {
   assert(argc >= 3);
@@ -1042,6 +1169,7 @@ int main(int argc, char **argv)
   if (!strcmp(scenario, "master")) { assert(argc == 4); master_errors(argv[3], image); }
   else if (!strcmp(scenario, "load")) { assert(argc == 4); load(image, (unsigned)strtoul(argv[3], NULL, 10)); }
   else if (!strcmp(scenario, "signals")) signals(argc - 3, argv + 3);
+  else if (!strcmp(scenario, "restore-reboot")) result = restore_reboot(image);
   else if (!strcmp(scenario, "gbn") || !strcmp(scenario, "gbn-replay") || !strcmp(scenario, "restart-overlap"))
     result = gbn(scenario, image);
   else if (!strcmp(scenario, "settings") || !strcmp(scenario, "quiet-remote") || !strcmp(scenario, "commit-fails"))

@@ -25,10 +25,12 @@ static int ext_v1_valid(const uint8_t *s)
 static int ext_v2_valid(const uint8_t *s)
 {
   const uint8_t *ext = s + GW_SLOT_SIZE;
-  if (gw_get_u16(ext) != 0x5302U || gw_get_u16(ext + 2) > GW_FEATURE_MASK_MAX || ext[4] < 20U || ext[4] > 50U)
+  if (gw_get_u16(ext) != 0x5302U || gw_get_u16(ext + 2) > GW_FEATURE_MASK_MAX ||
+      ext[4] < 20U || ext[4] > 50U || ext[5] > 1U)
     return 0;
-  for (unsigned i = 5U; i < 12U; i++)
-    if (ext[i] != 0U) return 0;
+  if (ext[5] == 0U)
+    for (unsigned i = 6U; i < 12U; i++)
+      if (ext[i] != 0U) return 0;
   return gw_get_u32(ext + 12) == GwCrc32(s, GW_SLOT_SIZE + 12U);
 }
 
@@ -52,6 +54,7 @@ int GwFlashStore_Load(gw_flash_store_t *st, const gw_flash_ops_t *ops, gw_config
   st->active_slot = -1;
   st->generation = 0U;
   st->settings = GW_FEATURE_SETTINGS_DEFAULT;
+  memset(&st->das_cfg, 0, sizeof(st->das_cfg));
   st->settings_dirty = 0U;
   for (int i = 0; i < 2; i++)
   {
@@ -65,7 +68,15 @@ int GwFlashStore_Load(gw_flash_store_t *st, const gw_flash_ops_t *ops, gw_config
     return GW_STORE_EMPTY;
   memcpy(image, st->slot_buf + 8, GW_CFG_IMAGE_SIZE);
   const uint8_t *ext = st->slot_buf + GW_SLOT_SIZE;
-  if (ext_v2_valid(st->slot_buf)) st->settings = (gw_feature_settings_t){gw_get_u16(ext + 2), ext[4]};
+  if (ext_v2_valid(st->slot_buf))
+  {
+    st->settings = (gw_feature_settings_t){gw_get_u16(ext + 2), ext[4]};
+    if (ext[5] == 1U)
+    {
+      st->das_cfg.valid = 1U;
+      memcpy(st->das_cfg.data, ext + 6, GW_DAS_CFG_DLC);
+    }
+  }
   else if (ext_v1_valid(st->slot_buf)) st->settings = (gw_feature_settings_t){ext[2], ext[3]};
   st->active_slot = (int8_t)pick;
   st->generation = gen[pick];
@@ -96,6 +107,11 @@ static int save(gw_flash_store_t *st, const uint8_t image[GW_CFG_IMAGE_SIZE], gw
   gw_put_u16(ext, 0x5302U);
   gw_put_u16(ext + 2, settings.enabled_mask);
   ext[4] = settings.target_c;
+  if (st->das_cfg.valid)
+  {
+    ext[5] = 1U;
+    memcpy(ext + 6, st->das_cfg.data, GW_DAS_CFG_DLC);
+  }
   gw_put_u32(ext + 12, GwCrc32(st->slot_buf, GW_SLOT_SIZE + 12U));
 
   if (st->ops->erase_page(st->ops->ctx, addr) != 0) return GW_STORE_E_IO;
@@ -133,6 +149,16 @@ int GwFlashStore_SetSettings(gw_flash_store_t *st, gw_feature_settings_t setting
   if (settings.enabled_mask == st->settings.enabled_mask && settings.target_c == st->settings.target_c)
     return GW_STORE_OK;
   st->settings = settings;
+  st->settings_dirty = 1U;
+  return GW_STORE_OK;
+}
+
+int GwFlashStore_CacheDasConfig(gw_flash_store_t *st, const uint8_t data[GW_DAS_CFG_DLC])
+{
+  if (!st || !data || st->active_slot < 0) return GW_STORE_E_CONFIG;
+  if (st->das_cfg.valid) return GW_STORE_OK;
+  st->das_cfg.valid = 1U;
+  memcpy(st->das_cfg.data, data, GW_DAS_CFG_DLC);
   st->settings_dirty = 1U;
   return GW_STORE_OK;
 }

@@ -976,6 +976,35 @@ static void test_spi_feature_settings(void)
       }
     }
   }
+
+  /* Cached DAS config frame syncs on DATA packets and survives CFG_SYNC / REV_TX transfers. */
+  const uint8_t cached[GW_DAS_CFG_DLC] = {0xD7, 0x11, 0x22, 0x33, 0x44, 0x55};
+  sim.master.das_cfg.valid = 1U;
+  memcpy(sim.master.das_cfg.data, cached, GW_DAS_CFG_DLC);
+  sim.master.rev_seq = 0U;
+  uint8_t pkt[GW_SPI_XFER_SIZE];
+  gw_spi_hdr_t dh;
+  GwSpiMaster_Build(&sim.master, pkt, 200U);
+  CHECK_EQ(GwSpi_Decode(pkt, &dh), GW_SPI_OK);
+  CHECK(dh.msg_type == GW_SPI_MSG_DATA && (dh.flags & GW_SPI_FLAG_DAS_CFG_CACHE));
+  GwSpiSlave_Receive(&sim.slave, pkt, 200U);
+  CHECK(sim.slave.das_cfg.valid && !memcmp(sim.slave.das_cfg.data, cached, GW_DAS_CFG_DLC));
+  /* A subsequent REV_TX does not clear slave.das_cfg. */
+  gw_can_frame_t rf = mkframe(GW_PORT_CAN2, 0x123, 8, 0, 200U);
+  CHECK_EQ(GwRing_Push(&tx, &rf), 0);
+  GwSpiMaster_Build(&sim.master, pkt, 200U);
+  CHECK_EQ(GwSpi_Decode(pkt, &dh), GW_SPI_OK);
+  CHECK(dh.msg_type == GW_SPI_MSG_REV_TX && !(dh.flags & GW_SPI_FLAG_DAS_CFG_CACHE));
+  GwSpiSlave_Receive(&sim.slave, pkt, 200U);
+  CHECK(sim.slave.das_cfg.valid && !memcmp(sim.slave.das_cfg.data, cached, GW_DAS_CFG_DLC));
+  /* DATA without the flag clears slave.das_cfg. */
+  sim.master.rev_seq = 0U;
+  sim.master.das_cfg.valid = 0U;
+  GwSpiMaster_Build(&sim.master, pkt, 201U);
+  CHECK_EQ(GwSpi_Decode(pkt, &dh), GW_SPI_OK);
+  CHECK(dh.msg_type == GW_SPI_MSG_DATA && !(dh.flags & GW_SPI_FLAG_DAS_CFG_CACHE));
+  GwSpiSlave_Receive(&sim.slave, pkt, 201U);
+  CHECK(!sim.slave.das_cfg.valid);
 }
 
 static void test_spi_rev_tx(void)
@@ -1490,6 +1519,39 @@ static void test_flash_store(void)
             peek.settings.target_c == 35U && !peek.settings_dirty);
     }
     gw_put_u32(bad + 12, GwCrc32(flash_ptr(newer), GW_SLOT_SIZE + 12U));
+    CHECK_EQ(GwFlashStore_Load(&st, &ops, &cfg, out), GW_STORE_OK);
+
+    /* Single-shot NVS cache for real vehicle DAS config frame inside the 0x5302 extension. */
+    CHECK(!st.das_cfg.valid);
+    const uint8_t real1[GW_DAS_CFG_DLC] = {0xD7, 0x12, 0x34, 0x56, 0x78, 0x9A};
+    const uint8_t real2[GW_DAS_CFG_DLC] = {0x40, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE};
+    CHECK_EQ(GwFlashStore_CacheDasConfig(&st, real1), GW_STORE_OK);
+    CHECK(st.das_cfg.valid && st.settings_dirty && !memcmp(st.das_cfg.data, real1, GW_DAS_CFG_DLC));
+    CHECK_EQ(GwFlashStore_FlushSettings(&st, img), GW_STORE_OK);
+    CHECK(!st.settings_dirty);
+    /* Second capture is a no-op: original cached frame stays and Flash is not dirtied again. */
+    CHECK_EQ(GwFlashStore_CacheDasConfig(&st, real2), GW_STORE_OK);
+    CHECK(!st.settings_dirty && !memcmp(st.das_cfg.data, real1, GW_DAS_CFG_DLC));
+    memset(&peek, 0, sizeof(peek));
+    CHECK_EQ(GwFlashStore_Load(&peek, &ops, &pc, pimg), GW_STORE_OK);
+    CHECK(peek.das_cfg.valid && !memcmp(peek.das_cfg.data, real1, GW_DAS_CFG_DLC) && !peek.settings_dirty);
+    /* Survives subsequent config Save and SaveSettings. */
+    CHECK_EQ(GwFlashStore_Save(&st, img), GW_STORE_OK);
+    CHECK_EQ(GwFlashStore_Load(&peek, &ops, &pc, pimg), GW_STORE_OK);
+    CHECK(peek.das_cfg.valid && !memcmp(peek.das_cfg.data, real1, GW_DAS_CFG_DLC));
+    /* Invalid valid-flag (>1) or non-zero payload with valid==0 is rejected and falls back. */
+    uint32_t cur = st.active_slot ? GW_FLASH_CFG_SLOT_B : GW_FLASH_CFG_SLOT_A;
+    uint8_t *cext = flash_ptr(cur + GW_SLOT_SIZE);
+    cext[5] = 2U;
+    gw_put_u32(cext + 12, GwCrc32(flash_ptr(cur), GW_SLOT_SIZE + 12U));
+    CHECK_EQ(GwFlashStore_Load(&peek, &ops, &pc, pimg), GW_STORE_OK);
+    CHECK(peek.active_slot != st.active_slot);
+    cext[5] = 0U; /* payload bytes cext[6..11] remain non-zero -> must reject */
+    gw_put_u32(cext + 12, GwCrc32(flash_ptr(cur), GW_SLOT_SIZE + 12U));
+    CHECK_EQ(GwFlashStore_Load(&peek, &ops, &pc, pimg), GW_STORE_OK);
+    CHECK(peek.active_slot != st.active_slot);
+    cext[5] = 1U;
+    gw_put_u32(cext + 12, GwCrc32(flash_ptr(cur), GW_SLOT_SIZE + 12U));
     CHECK_EQ(GwFlashStore_Load(&st, &ops, &cfg, out), GW_STORE_OK);
   }
 
@@ -2382,6 +2444,67 @@ static void test_feature_rewrite(void)
   GwFeat_ObserveState(&st, &pt, 20000);
   GwFeat_ObserveState(&st, &bms, 20000);
   CHECK_EQ(GwFeat_PreheatDue(20000, 0, 0, &s, &st), 1);
+
+  /* TLSSC anti-reboot backfill FSM (power-on, bus recovery, >15 s silence, 10 Hz / 60 s / 600 frames, backoff). */
+  gw_restore_backfill_t bf;
+  gw_das_cfg_cache_t cache = {0};
+  gw_can_frame_t out_f = {.port = GW_PORT_CAN1, .ts_us = 999U};
+  GwFeat_RestoreInit(&bf);
+  s.enabled_mask = GW_FEAT_BIT_RESTORE;
+  CHECK_EQ(GwFeat_RestoreDue(&bf, &s, &cache, 1000U, &out_f), 0); /* uncached: never fabricate */
+  cache.valid = 1U;
+  const uint8_t raw_das[GW_DAS_CFG_DLC] = {0xD7, 0x11, 0x22, 0x33, 0x44, 0x55};
+  memcpy(cache.data, raw_das, GW_DAS_CFG_DLC);
+  /* Restore disabled: never emits. */
+  s.enabled_mask = 0U;
+  CHECK_EQ(GwFeat_RestoreDue(&bf, &s, &cache, 1000U, &out_f), 0);
+  /* Power-on trigger: emits immediately at 10 Hz, patched to 0x1B while preserving bits 7..6 and bytes 1..5. */
+  s.enabled_mask = GW_FEAT_BIT_RESTORE;
+  CHECK_EQ(GwFeat_RestoreDue(&bf, &s, &cache, 2000U, &out_f), 1);
+  CHECK(out_f.port == GW_PORT_CAN1 && out_f.ts_us == 999U && out_f.id == GW_FEAT_ID_DAS_CONFIG &&
+        out_f.dlc == 6U && out_f.flags == 0U && out_f.data[0] == 0xDBU &&
+        !memcmp(out_f.data + 1, raw_das + 1, 5));
+  GwFeat_RestoreOnTx(&bf, 2000U);
+  CHECK_EQ(GwFeat_RestoreDue(&bf, &s, &cache, 2099U, &out_f), 0);
+  CHECK_EQ(GwFeat_RestoreDue(&bf, &s, &cache, 2100U, &out_f), 1);
+  GwFeat_RestoreOnTx(&bf, 2100U);
+  /* Native vehicle frame recovers mid-backfill -> immediate backoff. */
+  GwFeat_RestoreOnCarRx(&bf, 2150U);
+  CHECK_EQ(bf.phase, GW_RESTORE_QUIET_WAIT);
+  CHECK_EQ(GwFeat_RestoreDue(&bf, &s, &cache, 2200U, &out_f), 0);
+  /* Car silence <= 15 s stays quiet; > 15 s opens a 600-frame / 60 s window and exhausts cleanly. */
+  CHECK_EQ(GwFeat_RestoreDue(&bf, &s, &cache, 2150U + GW_FEAT_RESTORE_SILENCE_MS, &out_f), 0);
+  unsigned emitted = 0;
+  uint32_t t_ms = 2150U + GW_FEAT_RESTORE_SILENCE_MS + 1U;
+  for (unsigned step = 0; step < 700U; step++)
+  {
+    if (GwFeat_RestoreDue(&bf, &s, &cache, t_ms, &out_f))
+    {
+      GwFeat_RestoreOnTx(&bf, t_ms);
+      emitted++;
+    }
+    t_ms += GW_FEAT_RESTORE_PERIOD_MS;
+  }
+  CHECK_EQ(emitted, GW_FEAT_RESTORE_MAX_FRAMES);
+  CHECK_EQ(bf.phase, GW_RESTORE_EXHAUSTED);
+  /* Stays quiet after exhaustion even if silence continues indefinitely. */
+  CHECK_EQ(GwFeat_RestoreDue(&bf, &s, &cache, t_ms + 30000U, &out_f), 0);
+  /* Native frame resumes -> silence cycle re-arms for a future reboot; time cap at 60 s also bounds sparse TX. */
+  GwFeat_RestoreOnCarRx(&bf, t_ms + 31000U);
+  CHECK_EQ(GwFeat_RestoreDue(&bf, &s, &cache, t_ms + 31000U + GW_FEAT_RESTORE_SILENCE_MS + 1U, &out_f), 1);
+  GwFeat_RestoreOnTx(&bf, t_ms + 31000U + GW_FEAT_RESTORE_SILENCE_MS + 1U);
+  CHECK_EQ(GwFeat_RestoreDue(&bf, &s, &cache, t_ms + 31000U + GW_FEAT_RESTORE_SILENCE_MS + 1U + GW_FEAT_RESTORE_MAX_MS,
+                             &out_f), 0);
+  CHECK_EQ(bf.phase, GW_RESTORE_EXHAUSTED);
+  /* Bus recovery (RestoreInit) re-arms from exhausted, and uint32 wrap-around stays safe. */
+  GwFeat_RestoreInit(&bf);
+  GwFeat_RestoreOnCarRx(&bf, UINT32_MAX - 5000U);
+  CHECK_EQ(GwFeat_RestoreDue(&bf, &s, &cache, 9999U, &out_f), 0); /* 15000 ms elapsed */
+  CHECK_EQ(GwFeat_RestoreDue(&bf, &s, &cache, 10000U, &out_f), 1); /* 15001 ms elapsed */
+  GwFeat_RestoreOnTx(&bf, 10000U);
+  /* Disabling Restore mid-backfill stops immediately. */
+  s.enabled_mask = 0U;
+  CHECK_EQ(GwFeat_RestoreDue(&bf, &s, &cache, 10100U, &out_f), 0);
 }
 
 int main(int argc, char **argv)

@@ -94,7 +94,8 @@ int main(int argc, char **argv)
   /* MCU1 must not emit any CAN1/CAN2 feature frames onto rev_spi (handled locally on MCU2). */
   assert(GwRing_Count(&rev_spi) == 0 && GwRing_Count(&can3_tx) == 0);
   gw_service_tx_t service_tx = {0};
-  GwGateway_TickCar(&cfg, ports, &settings, 20000, 0, &rev_spi, &can3_tx, &service_tx);
+  const gw_das_cfg_cache_t das_cache = {.valid = 1, .data = {0x80, 0xA1, 0xB2, 0xC3, 0xD4, 0xE5}};
+  GwGateway_TickCar(&cfg, ports, &settings, &das_cache, 20000, 0, &rev_spi, &can3_tx, &service_tx);
   assert(GwRing_Count(&rev_spi) == 0 && GwRing_Count(&can3_tx) == 0);
   const uint8_t chassis3[] = {GW_PORT_CAN3, GW_PORT_CAN2, GW_PORT_CAN1};
   const uint8_t buses3[] = {GW_LOGICAL_BUS_3, GW_LOGICAL_BUS_2, GW_LOGICAL_BUS_1};
@@ -125,18 +126,32 @@ int main(int argc, char **argv)
   const uint8_t vehicle3[] = {GW_PORT_CAN1, GW_PORT_CAN3, GW_PORT_CAN2};
   memcpy(cfg.expected_port_map, vehicle3, sizeof(vehicle3));
   settings.enabled_mask = GW_FEAT_BIT_SERVICE;
-  GwGateway_TickCar(&cfg, vehicle3, &settings, 10, 0, &rev_spi, &can3_tx, &service_tx);
+  GwGateway_TickCar(&cfg, vehicle3, &settings, &das_cache, 10, 0, &rev_spi, &can3_tx, &service_tx);
   assert(!GwRing_Pop(&can3_tx, &out) && out.data[5] == 0x80U);
   service_tx.confirmed = out.service_marker;
   settings.enabled_mask = 0;
-  GwGateway_TickCar(&cfg, vehicle3, &settings, 11, 0, &rev_spi, &can3_tx, &service_tx);
+  GwGateway_TickCar(&cfg, vehicle3, &settings, &das_cache, 11, 0, &rev_spi, &can3_tx, &service_tx);
   assert(!GwRing_Pop(&can3_tx, &out) && out.data[5] == 0);
-  GwGateway_TickCar(&cfg, vehicle3, &settings, 260, 0, &rev_spi, &can3_tx, &service_tx);
+  GwGateway_TickCar(&cfg, vehicle3, &settings, &das_cache, 260, 0, &rev_spi, &can3_tx, &service_tx);
   assert(!GwRing_Count(&can3_tx));
-  GwGateway_TickCar(&cfg, vehicle3, &settings, 261, 0, &rev_spi, &can3_tx, &service_tx);
+  GwGateway_TickCar(&cfg, vehicle3, &settings, &das_cache, 261, 0, &rev_spi, &can3_tx, &service_tx);
   assert(!GwRing_Pop(&can3_tx, &out) && out.data[5] == 0);
   service_tx.confirmed = out.service_marker;
-  GwGateway_TickCar(&cfg, vehicle3, &settings, 600, 0, &rev_spi, &can3_tx, &service_tx);
+  GwGateway_TickCar(&cfg, vehicle3, &settings, &das_cache, 600, 0, &rev_spi, &can3_tx, &service_tx);
   assert(!GwRing_Count(&can3_tx));
+
+  /* CAN3 Chassis anti-reboot backfill + immediate backoff on native DAS config RX. */
+  memcpy(cfg.expected_port_map, chassis3, sizeof(chassis3));
+  GwGateway_ResetInputs();
+  settings.enabled_mask = GW_FEAT_BIT_RESTORE;
+  GwGateway_TickCar(&cfg, chassis3, &settings, &das_cache, 1000, 0, &rev_spi, &can3_tx, &service_tx);
+  assert(!GwRing_Pop(&can3_tx, &out) && out.port == GW_PORT_CAN3 && out.id == GW_FEAT_ID_DAS_CONFIG &&
+         out.dlc == 6U && out.data[0] == 0x9BU && out.data[5] == 0xE5U);
+  gw_can_frame_t native_das = {.port = GW_PORT_CAN3, .id = GW_FEAT_ID_DAS_CONFIG, .dlc = 6,
+                               .data = {0x9B, 0xA1, 0xB2, 0xC3, 0xD4, 0xE5}};
+  GwGateway_CarProcess(&cfg, buses3, chassis3, &native_das, &settings, 1050, 0, &rev_spi, &can3_tx);
+  assert(!GwRing_Count(&can3_tx));
+  GwGateway_TickCar(&cfg, chassis3, &settings, &das_cache, 1200, 0, &rev_spi, &can3_tx, &service_tx);
+  assert(!GwRing_Count(&can3_tx)); /* backed off immediately */
   return 0;
 }

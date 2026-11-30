@@ -24,6 +24,7 @@
 #define GW_SLOT_EXT_V2_SIZE 16U
 #define GW_SLOT_RECORD_SIZE (GW_SLOT_SIZE + GW_SLOT_EXT_V2_SIZE)
 #define GW_FEATURE_MASK_MAX 0x7FFFU
+#define GW_DAS_CFG_DLC      6U
 
 typedef struct
 {
@@ -32,6 +33,12 @@ typedef struct
   uint16_t enabled_mask;
   uint8_t target_c;
 } gw_feature_settings_t;
+
+typedef struct
+{
+  uint8_t valid;
+  uint8_t data[GW_DAS_CFG_DLC];
+} gw_das_cfg_cache_t;
 
 #define GW_FEATURE_SETTINGS_DEFAULT ((gw_feature_settings_t){0U, 40U})
 
@@ -54,7 +61,8 @@ typedef struct
   int8_t active_slot; /* -1 none, 0 = A, 1 = B */
   uint32_t generation;
   gw_feature_settings_t settings; /* live value (RAM); equals the active slot unless settings_dirty */
-  uint8_t settings_dirty;         /* GwFlashStore_SetSettings() not yet persisted */
+  gw_das_cfg_cache_t das_cfg;     /* single-shot cached real vehicle DAS config frame (RAM/Flash) */
+  uint8_t settings_dirty;         /* GwFlashStore_SetSettings() or CacheDasConfig() not yet persisted */
   uint8_t slot_buf[GW_SLOT_RECORD_SIZE];
   uint8_t verify_buf[GW_SLOT_RECORD_SIZE];
 } gw_flash_store_t;
@@ -68,6 +76,9 @@ int GwFlashStore_Save(gw_flash_store_t *st, const uint8_t image[GW_CFG_IMAGE_SIZ
 int GwFlashStore_SaveSettings(gw_flash_store_t *st, const uint8_t image[GW_CFG_IMAGE_SIZE], gw_feature_settings_t settings);
 /* RAM-first: validates and applies settings at once, marks them dirty; nothing touches Flash. */
 int GwFlashStore_SetSettings(gw_flash_store_t *st, gw_feature_settings_t settings);
+/* Single-shot RAM-first cache of the real vehicle DAS config frame (DLC 6). Once valid (from Flash
+ * or an earlier capture), later calls are a no-op so Flash is never rewritten for it. */
+int GwFlashStore_CacheDasConfig(gw_flash_store_t *st, const uint8_t data[GW_DAS_CFG_DLC]);
 /* Persists dirty settings (one A/B slot write). OK when nothing is dirty. The dirty flag is cleared by
  * every attempt, so a failing Flash is not erased again until the settings change. */
 int GwFlashStore_FlushSettings(gw_flash_store_t *st, const uint8_t image[GW_CFG_IMAGE_SIZE]);

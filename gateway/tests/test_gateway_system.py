@@ -132,6 +132,9 @@ class SystemTests(unittest.TestCase):
         self.run_case("isolate-pending", "car", config=self.car)
         self.run_case("quiet-link-loss", "car", config=self.car)
 
+    def test_tlssc_restore_anti_reboot(self):
+        self.run_case("restore-reboot", config=self.car)
+
     def test_reproduce_can3_reverse_only_feature_drop(self):
         self.assertIn("REPRO can3-features", self.run_case("can3-features", config=self.can3, status=2))
 

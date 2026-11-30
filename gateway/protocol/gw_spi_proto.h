@@ -47,6 +47,7 @@ enum { GW_SPI_OK = 0, GW_SPI_E_MAGIC = -1, GW_SPI_E_VERSION = -2, GW_SPI_E_CRC =
 #define GW_HEALTH_BACKLOG    0x40U /* slave has more frames queued: master should poll sooner */
 #define GW_SPI_FLAG_THERMAL       0x04U /* master requests thermal observations from CAN2 */
 #define GW_SPI_FLAG_FEAT_SETTINGS 0x08U /* master appends 3-byte feature settings at payload[218..220] */
+#define GW_SPI_FLAG_DAS_CFG_CACHE 0x10U /* master: DATA payload[0..5] carries cached DAS config frame */
 #define GW_SPI_FLAG_SYNCED        0x01U /* master: ack_seq is meaningful */
 #define GW_SPI_FLAG_CAPTURE_ALL   0x02U /* master: USB capture includes CAN1/CAN2 -> slave sends every frame */
 #define GW_SPI_SLAVE_FLAG_TX_A    0x01U /* slave: FDCAN1 (CAN1) in normal (TX-capable) mode */
@@ -109,6 +110,7 @@ typedef struct
   uint32_t rev_rx, rev_rejected, rev_flushed;
   uint16_t feat_changed; /* accumulated until the collector invalidates queued feature frames */
   gw_feature_settings_t feat_settings; /* synced from MCU1 every SPI transfer; cleared on transport error */
+  gw_das_cfg_cache_t das_cfg;          /* cached real DAS config frame synced from MCU1 DATA packets */
 } gw_spi_slave_t;
 
 void GwSpiSlave_Init(gw_spi_slave_t *s, gw_ring_t *tx_ring);
@@ -141,6 +143,7 @@ typedef struct
   uint32_t slave_act_bumps;
   uint32_t rev_batches, rev_retries, rev_acked, rev_expired, rev_flushed;
   gw_feature_settings_t feat_settings;
+  gw_das_cfg_cache_t das_cfg;
 } gw_spi_master_t;
 
 void GwSpiMaster_Init(gw_spi_master_t *m);

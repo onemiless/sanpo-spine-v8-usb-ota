@@ -91,8 +91,10 @@ int GwCan_Transmit(gw_can_t *c, const gw_can_frame_t *f, uint8_t mode)
   if (fifo_busy || c->monitoring || mode != GW_MODE_BIDIR_ACTIVE) return -1;
   if (c->port == GW_PORT_CAN1)
   {
-    uint8_t slot = (uint8_t)(1U << (direct_tx_n % 3U));
+    uint8_t idx = (uint8_t)(direct_tx_n % 3U);
+    uint8_t slot = (uint8_t)(1U << idx);
     can1_pending |= slot;
+    c->tx_id[idx] = f->id;
     if (f->tlssc_overlay) c->tlssc_slots |= slot;
     else c->tlssc_slots &= (uint8_t)~slot;
   }
@@ -430,9 +432,33 @@ int main(int argc, char **argv)
   assert(!GwRing_Push(&s_can1_ring, &c1_in[3]));
   service_tx(20107U);
   assert(direct_tx_n == 0U && s_can1.monitoring && s_can2.monitoring);
+  /* Bus-off recovery re-arms anti-reboot backfill; native DAS config arrival aborts pending backfill slot. */
   s_can1.bus_off = 0U;
   link_healthy = 1;
   s_peer_online = 1;
+  can1_pending = 0U;
+  direct_tx_n = 0U;
+  sim_feat.enabled_mask = GW_FEAT_BIT_RESTORE;
+  receive(GW_MODE_BIDIR_ACTIVE, 0);
+  service_tx(20200U);
+  /* Service exit may also be emitted on CAN2; verify CAN1 backfill specifically. */
+  unsigned restore_idx = 0U;
+  while (restore_idx < direct_tx_n && direct_tx[restore_idx].id != GW_FEAT_ID_DAS_CONFIG) restore_idx++;
+  assert(restore_idx < direct_tx_n && direct_tx[restore_idx].port == GW_PORT_CAN1 &&
+         direct_tx[restore_idx].data[0] == 0xDBU && can1_pending == 1U && s_restore.phase == GW_RESTORE_BACKFILL);
+  s_can2.service_tx.confirmed = s_can2.service_tx.requested;
+  direct_tx_n = 0U;
+  /* Native frame already patched (unchanged): aborts pending backfill hardware slot and backs off at once. */
+  gw_can_frame_t native_ok = c1_in[3];
+  native_ok.data[0] = 0xDBU;
+  assert(!GwRing_Push(&s_can1_ring, &native_ok));
+  service_tx(20300U);
+  assert(can1_pending == 0U && direct_tx_n == 0U && s_restore.phase == GW_RESTORE_QUIET_WAIT);
+  /* Silence <= 15 s stays quiet; > 15 s opens a 10 Hz backfill window capped at 600 frames. */
+  service_tx(20300U + GW_FEAT_RESTORE_SILENCE_MS);
+  assert(direct_tx_n == 0U);
+  service_tx(20300U + GW_FEAT_RESTORE_SILENCE_MS + 1U);
+  assert(direct_tx_n == 1U && direct_tx[0].id == GW_FEAT_ID_DAS_CONFIG && direct_tx[0].data[0] == 0xDBU);
 
   /* The offline CAN4 template still receives its explicitly forwarded non-telemetry mux. */
   s_spi.mirror.flags = GW_CFG_FLAG_BENCH_CAN4;
