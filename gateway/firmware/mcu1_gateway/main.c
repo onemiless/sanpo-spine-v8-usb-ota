@@ -56,6 +56,8 @@ static gw_fault_store_t s_faults;
 static uint32_t s_map_epoch;
 static uint32_t s_rx_remote[2]; /* CAN1/CAN2 frames received via SPI */
 static uint8_t s_prev_car_bo, s_prev_c3_bo;
+static uint8_t s_das_seen;      /* bit p: native DAS config seen on car port p since the last apply */
+static uint32_t s_das_ms[3];    /* last native DAS config RX time per car port (CAN1..CAN3) */
 static gw_das_cfg_cache_t s_seen_das_cfg;
 
 static void maybe_cache_das_cfg(const uint8_t data[GW_DAS_CFG_DLC])
@@ -212,6 +214,16 @@ static void withdraw_can3_restore(void)
   s_router.rev_drops += GwRing_DiscardId(&s_can3_tx_ring, GW_FEAT_ID_DAS_CONFIG);
 }
 
+/* Only the identified chassis port (the backfill TX port) backs off; pre-ID frames apply once the map is known. */
+static void apply_das_backoff(void)
+{
+  if (s_line.state != GW_LINE_IDENTIFIED || !s_das_seen) return;
+  const uint8_t p = s_line.port_of_bus[0];
+  if (GW_IS_CAR_PORT(p) && (s_das_seen & (1U << p)) && GwGateway_NativeDasCfg(s_das_ms[p - GW_PORT_CAN1]))
+    withdraw_can3_restore();
+  s_das_seen = 0U;
+}
+
 static uint16_t diag(uint8_t type, const uint8_t *p, uint16_t len, uint8_t *out)
 {
   switch (type)
@@ -308,10 +320,13 @@ static void process_car(const gw_can_frame_t *f, uint32_t now_ms)
                               f->port == s_line.port_of_bus[0] && f->id == GW_FEAT_ID_DAS_CONFIG &&
                               f->dlc == GW_DAS_CFG_DLC && f->flags == 0U;
   if (chassis_das_cfg) maybe_cache_das_cfg(f->data);
-  /* Before line-ID the chassis port is unknown: any native DAS config means the car is awake, so back off. */
-  if (s_have_cfg && f->id == GW_FEAT_ID_DAS_CONFIG && f->dlc == GW_DAS_CFG_DLC && f->flags == 0U &&
-      (s_line.state != GW_LINE_IDENTIFIED || f->port == s_line.port_of_bus[0]) && GwGateway_NativeDasCfg(now_ms))
-    withdraw_can3_restore();
+  if (s_have_cfg && GW_IS_CAR_PORT(f->port) && f->id == GW_FEAT_ID_DAS_CONFIG && f->dlc == GW_DAS_CFG_DLC &&
+      f->flags == 0U)
+  {
+    s_das_seen |= (uint8_t)(1U << f->port);
+    s_das_ms[f->port - GW_PORT_CAN1] = now_ms;
+  }
+  apply_das_backoff();
   /* CAN3 TLSSC state inputs (0x2B9/0x399/0x238) and native DAS config are observed even without a forward rule. */
   if (!wanted && !(s_have_cfg && mode() == GW_MODE_BIDIR_ACTIVE &&
                    (GwFeat_Can3TlsscInput(s_line.port_of_bus, f) || (chassis_das_cfg && f->port == GW_PORT_CAN3))))
@@ -397,6 +412,7 @@ static void check_car_bus_off(uint32_t now_ms)
   if (car_bo & ~s_prev_car_bo)
   {
     GwGateway_ResetInputs();
+    s_das_seen = 0U; /* bus recovery opens a fresh window: pre-bus-off RX must not back it off */
     s_map_epoch++;
     GwSpiMaster_FlushRev(&s_spi);
     /* Queued CAN4 frames no longer carry their source port after routing. */
@@ -519,10 +535,16 @@ int main(void)
       GwGateway_ServiceSent((uint8_t)event.MessageMarker);
     if (s_line.state == GW_LINE_IDENTIFIED && s_cfg.flags == GW_CFG_FLAG_BENCH_CAN4 && mode() == GW_MODE_FORWARD_ACTIVE &&
         GwSpiMaster_CfgSynced(&s_spi))
+    {
+      apply_das_backoff();
       GwGateway_Tick(&s_store.settings, &s_store.das_cfg, now_ms, GwBoard_Micros(), &s_tx_ring);
+    }
     else if ((s_cfg.flags & GW_CFG_FLAG_ENABLE_REVERSE_TX) && mode() == GW_MODE_BIDIR_ACTIVE)
+    {
+      apply_das_backoff();
       GwGateway_TickCar(&s_cfg, s_line.port_of_bus, &s_store.settings, &s_store.das_cfg, now_ms, GwBoard_Micros(),
                         &s_rev_spi_ring, &s_can3_tx_ring, &s_can3.service_tx);
+    }
 
     uint8_t fault = fault_reason();
     if (fault != GW_FAULT_NONE && prev_fault == GW_FAULT_NONE) on_fault(fault);

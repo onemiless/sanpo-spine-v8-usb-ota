@@ -1175,6 +1175,23 @@ static int restore_reboot(const uint8_t *image)
   identify();
   advance_ms(1000U);
   CHECK(can[GW_PORT_CAN1].delivered == 0U);
+
+  /* DAS config seen only on the non-chassis port (CAN2) before line-ID does not back off the CAN1 backfill. */
+  memset(can, 0, sizeof(can));
+  elapsed = spi_start = spi_done = 0U;
+  exchanges = active = pending = 0U;
+  usb_init[1] = usb_init[2] = 0U;
+  roles = 1;
+  init_1();
+  roles = 2;
+  init_2();
+  frame_in(GW_PORT_CAN2, GW_FEAT_ID_DAS_CONFIG, GW_DAS_CFG_DLC, 0U);
+  memcpy(can[GW_PORT_CAN2].rx[0].data, real1, GW_DAS_CFG_DLC);
+  can[GW_PORT_CAN2].rx[0].data[0] = 0xDBU;
+  run_for(10000U);
+  identify();
+  CHECK(can[GW_PORT_CAN1].delivered >= 1U && can[GW_PORT_CAN1].last_tx.id == GW_FEAT_ID_DAS_CONFIG &&
+        can[GW_PORT_CAN1].last_tx.data[0] == 0xDBU);
   printf("restore-reboot: single-shot NVS cached, boot/silence/bus-recovery backfill=600 cap, immediate backoff OK\n");
   return 0;
 }

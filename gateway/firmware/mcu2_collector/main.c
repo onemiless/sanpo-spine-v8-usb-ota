@@ -46,6 +46,8 @@ static uint32_t s_rev_rejected, s_rev_drops;
 static gw_feature_state_t s_feat_state;
 static gw_restore_backfill_t s_restore;
 static gw_das_cfg_cache_t s_local_das_cfg;
+static uint8_t s_das_seen;   /* bit p: native DAS config seen on local port p since the last apply */
+static uint32_t s_das_ms[2]; /* last native DAS config RX time on CAN1 / CAN2 */
 static uint32_t s_preheat_ms;
 static uint8_t s_tlssc_may_be_pending;
 static uint8_t s_local_latched;
@@ -119,7 +121,11 @@ static uint8_t local_feat_ok(void)
 
 static void update_local_latch(uint8_t ok)
 {
-  if (s_can1.bus_off || s_can2.bus_off) GwFeat_RestoreInit(&s_restore);
+  if (s_can1.bus_off || s_can2.bus_off)
+  {
+    GwFeat_RestoreInit(&s_restore);
+    s_das_seen = 0U;
+  }
   if (!s_spi.mirror_valid || !(s_spi.mirror.flags & GW_CFG_FLAG_ENABLE_REVERSE_TX) ||
       s_can1.bus_off || s_can2.bus_off ||
       (s_local_latched && s_spi.mirror_hash != s_latched_hash))
@@ -245,24 +251,37 @@ static void revoke_inactive_tlssc(uint32_t now_ms)
   s_tlssc_may_be_pending = 0U;
 }
 
+/* Only the latched chassis port (the backfill TX port) backs off; pre-latch frames apply once it is known. */
+static void apply_das_backoff(void)
+{
+  if (!s_local_latched || !s_das_seen) return;
+  const uint8_t p = s_latched_ports[GW_LOGICAL_BUS_1 - GW_LOGICAL_BUS_1];
+  gw_can_t *dc = p == GW_PORT_CAN1 ? &s_can1 : (p == GW_PORT_CAN2 ? &s_can2 : NULL);
+  if (dc && (s_das_seen & (1U << p)))
+  {
+    /* BACKFILL or EXHAUSTED: the last submitted frame may still sit in a hardware slot. */
+    if (s_restore.phase != GW_RESTORE_QUIET_WAIT) abort_revoked_slots(dc, 0U, GW_FEAT_BIT_RESTORE);
+    GwFeat_RestoreOnCarRx(&s_restore, s_das_ms[p - GW_PORT_CAN1]);
+  }
+  s_das_seen = 0U;
+}
+
 static void local_car_rx(const gw_can_frame_t *f, uint32_t now_ms, uint32_t now_us)
 {
   int restore = GwT2can_IsRestoreFrame(f);
-  /* Native DAS config backs off the backfill even before the line map latches (any local port then).
-   * While a port is bus-off the backfill is held re-armed, so frames drained then do not count. */
+  /* While a port is bus-off the backfill is held re-armed, so frames drained then do not count. */
   if (f->id == GW_FEAT_ID_DAS_CONFIG && f->dlc == GW_DAS_CFG_DLC && f->flags == 0U &&
-      !s_can1.bus_off && !s_can2.bus_off && (!s_local_latched || f->port == s_latched_ports[0]))
+      (f->port == GW_PORT_CAN1 || f->port == GW_PORT_CAN2) && !s_can1.bus_off && !s_can2.bus_off)
   {
-    if (s_local_latched && !s_local_das_cfg.valid)
+    if (s_local_latched && f->port == s_latched_ports[0] && !s_local_das_cfg.valid)
     {
       s_local_das_cfg.valid = 1U;
       memcpy(s_local_das_cfg.data, f->data, GW_DAS_CFG_DLC);
     }
-    /* BACKFILL or EXHAUSTED: the last submitted frame may still sit in a hardware slot. */
-    gw_can_t *dc = f->port == GW_PORT_CAN1 ? &s_can1 : (f->port == GW_PORT_CAN2 ? &s_can2 : NULL);
-    if (dc && s_restore.phase != GW_RESTORE_QUIET_WAIT) abort_revoked_slots(dc, 0U, GW_FEAT_BIT_RESTORE);
-    GwFeat_RestoreOnCarRx(&s_restore, now_ms);
+    s_das_seen |= (uint8_t)(1U << f->port);
+    s_das_ms[f->port - GW_PORT_CAN1] = now_ms;
   }
+  apply_das_backoff();
   if (!local_feat_ok())
   {
     if (restore) gw_restore_counts[GW_RS_BLOCKED]++;
@@ -310,6 +329,7 @@ static void local_car_tick(uint32_t now_ms, uint32_t now_us)
 {
   GwFeat_ExpireState(&s_feat_state, now_ms);
   if (!local_feat_ok()) return;
+  apply_das_backoff();
   uint8_t chassis = s_latched_ports[GW_LOGICAL_BUS_1 - GW_LOGICAL_BUS_1];
   gw_can_t *cc = chassis == GW_PORT_CAN1 ? &s_can1 : (chassis == GW_PORT_CAN2 ? &s_can2 : NULL);
   if (cc)
