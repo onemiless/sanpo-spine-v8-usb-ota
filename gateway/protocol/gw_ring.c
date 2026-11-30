@@ -27,6 +27,19 @@ uint32_t GwRing_DiscardTlssc(gw_ring_t *q)
   return dropped;
 }
 
+uint32_t GwRing_DiscardId(gw_ring_t *q, uint32_t id)
+{
+  uint32_t dropped = 0U;
+  gw_can_frame_t f;
+  for (uint32_t n = GwRing_Count(q); n > 0; n--)
+  {
+    (void)GwRing_Pop(q, &f);
+    if (f.id == id) dropped++;
+    else (void)GwRing_Push(q, &f);
+  }
+  return dropped;
+}
+
 uint32_t GwRing_Free(const gw_ring_t *r) { return r->mask + 1U - GwRing_Count(r); }
 
 int GwRing_Push(gw_ring_t *r, const gw_can_frame_t *f)

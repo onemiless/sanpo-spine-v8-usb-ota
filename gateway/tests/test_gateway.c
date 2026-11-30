@@ -1539,18 +1539,30 @@ static void test_flash_store(void)
     CHECK_EQ(GwFlashStore_Save(&st, img), GW_STORE_OK);
     CHECK_EQ(GwFlashStore_Load(&peek, &ops, &pc, pimg), GW_STORE_OK);
     CHECK(peek.das_cfg.valid && !memcmp(peek.das_cfg.data, real1, GW_DAS_CFG_DLC));
-    /* Invalid valid-flag (>1) or non-zero payload with valid==0 is rejected and falls back. */
+    /* Rollback-safe layout: the 0x5302 extension stays byte-identical to what older firmware
+     * accepts (bytes 5..11 zero); the cache lives in its own record after GW_SLOT_RECORD_SIZE. */
     uint32_t cur = st.active_slot ? GW_FLASH_CFG_SLOT_B : GW_FLASH_CFG_SLOT_A;
     uint8_t *cext = flash_ptr(cur + GW_SLOT_SIZE);
+    for (unsigned i = 5U; i < 12U; i++) CHECK_EQ(cext[i], 0);
+    uint8_t *crec = flash_ptr(cur + GW_SLOT_RECORD_SIZE);
+    CHECK(gw_get_u16(crec) == 0x5331U && !memcmp(crec + 2, real1, GW_DAS_CFG_DLC));
+    /* A corrupt cache record drops only the cache, never the slot. */
+    crec[3] ^= 0x01U;
+    CHECK_EQ(GwFlashStore_Load(&peek, &ops, &pc, pimg), GW_STORE_OK);
+    CHECK(peek.active_slot == st.active_slot && !peek.das_cfg.valid);
+    crec[3] ^= 0x01U;
+    /* Slots written by 98c0bc3 (cache inside ext bytes 5..11) still load with their cache. */
+    memset(crec, 0xFF, GW_SLOT_DAS_SIZE);
+    cext[5] = 1U;
+    memcpy(cext + 6, real2, GW_DAS_CFG_DLC);
+    gw_put_u32(cext + 12, GwCrc32(flash_ptr(cur), GW_SLOT_SIZE + 12U));
+    CHECK_EQ(GwFlashStore_Load(&peek, &ops, &pc, pimg), GW_STORE_OK);
+    CHECK(peek.active_slot == st.active_slot && peek.das_cfg.valid && !memcmp(peek.das_cfg.data, real2, GW_DAS_CFG_DLC));
     cext[5] = 2U;
     gw_put_u32(cext + 12, GwCrc32(flash_ptr(cur), GW_SLOT_SIZE + 12U));
     CHECK_EQ(GwFlashStore_Load(&peek, &ops, &pc, pimg), GW_STORE_OK);
     CHECK(peek.active_slot != st.active_slot);
-    cext[5] = 0U; /* payload bytes cext[6..11] remain non-zero -> must reject */
-    gw_put_u32(cext + 12, GwCrc32(flash_ptr(cur), GW_SLOT_SIZE + 12U));
-    CHECK_EQ(GwFlashStore_Load(&peek, &ops, &pc, pimg), GW_STORE_OK);
-    CHECK(peek.active_slot != st.active_slot);
-    cext[5] = 1U;
+    memset(cext + 5, 0, 7);
     gw_put_u32(cext + 12, GwCrc32(flash_ptr(cur), GW_SLOT_SIZE + 12U));
     CHECK_EQ(GwFlashStore_Load(&st, &ops, &cfg, out), GW_STORE_OK);
   }
@@ -2505,6 +2517,21 @@ static void test_feature_rewrite(void)
   /* Disabling Restore mid-backfill stops immediately. */
   s.enabled_mask = 0U;
   CHECK_EQ(GwFeat_RestoreDue(&bf, &s, &cache, 10100U, &out_f), 0);
+  /* Re-enabling resumes the same window: one silence never exceeds 600 frames / 60 s in total. */
+  s.enabled_mask = GW_FEAT_BIT_RESTORE;
+  emitted = 1U;
+  for (t_ms = 10200U; t_ms < 10000U + 2U * GW_FEAT_RESTORE_MAX_MS; t_ms += GW_FEAT_RESTORE_PERIOD_MS)
+  {
+    if (t_ms == 30000U) s.enabled_mask = 0U;
+    if (t_ms == 30100U) s.enabled_mask = GW_FEAT_BIT_RESTORE;
+    if (GwFeat_RestoreDue(&bf, &s, &cache, t_ms, &out_f))
+    {
+      GwFeat_RestoreOnTx(&bf, t_ms);
+      emitted++;
+    }
+  }
+  CHECK(emitted <= GW_FEAT_RESTORE_MAX_FRAMES);
+  CHECK_EQ(bf.phase, GW_RESTORE_EXHAUSTED);
 }
 
 int main(int argc, char **argv)

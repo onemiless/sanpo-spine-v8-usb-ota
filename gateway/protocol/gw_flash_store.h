@@ -23,6 +23,10 @@
 #define GW_SLOT_EXT_V1_SIZE 8U
 #define GW_SLOT_EXT_V2_SIZE 16U
 #define GW_SLOT_RECORD_SIZE (GW_SLOT_SIZE + GW_SLOT_EXT_V2_SIZE)
+/* DAS config cache record after the 0x5302 extension: tag u16 0x5331 | data[6] | zero[4] | crc32 over
+ * slot+ext+first 12 bytes. Older firmware reads only GW_SLOT_RECORD_SIZE, so it never sees it. */
+#define GW_SLOT_DAS_SIZE    16U
+#define GW_SLOT_PAGE_DATA   (GW_SLOT_RECORD_SIZE + GW_SLOT_DAS_SIZE)
 #define GW_FEATURE_MASK_MAX 0x7FFFU
 #define GW_DAS_CFG_DLC      6U
 
@@ -63,8 +67,8 @@ typedef struct
   gw_feature_settings_t settings; /* live value (RAM); equals the active slot unless settings_dirty */
   gw_das_cfg_cache_t das_cfg;     /* single-shot cached real vehicle DAS config frame (RAM/Flash) */
   uint8_t settings_dirty;         /* GwFlashStore_SetSettings() or CacheDasConfig() not yet persisted */
-  uint8_t slot_buf[GW_SLOT_RECORD_SIZE];
-  uint8_t verify_buf[GW_SLOT_RECORD_SIZE];
+  uint8_t slot_buf[GW_SLOT_PAGE_DATA];
+  uint8_t verify_buf[GW_SLOT_PAGE_DATA];
 } gw_flash_store_t;
 
 /* Loads the newest valid slot into cfg/image. GW_STORE_EMPTY => fail closed (SAFE_UNCONFIGURED). */

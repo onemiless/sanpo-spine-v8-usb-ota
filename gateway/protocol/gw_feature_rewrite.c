@@ -301,15 +301,8 @@ int GwFeat_RestoreDue(gw_restore_backfill_t *bf, const gw_feature_settings_t *s,
       (uint32_t)(now_ms - bf->last_car_rx_ms) > GW_FEAT_RESTORE_SILENCE_MS)
     bf->last_car_rx_ms = now_ms - (GW_FEAT_RESTORE_SILENCE_MS + 1U);
 
-  if ((s->enabled_mask & GW_FEAT_BIT_RESTORE) == 0U || !cache->valid)
-  {
-    if (bf->phase == GW_RESTORE_BACKFILL)
-    {
-      bf->phase = bf->car_rx_seen ? GW_RESTORE_QUIET_WAIT : GW_RESTORE_ARMED;
-      bf->sent_count = 0U;
-    }
-    return 0;
-  }
+  /* Pausing keeps the window's start and count, so toggling Restore cannot extend one silence past 60 s / 600. */
+  if ((s->enabled_mask & GW_FEAT_BIT_RESTORE) == 0U || !cache->valid) return 0;
 
   if (bf->phase == GW_RESTORE_ARMED)
   {

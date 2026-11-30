@@ -3,7 +3,7 @@
 #include "gw_crc.h"
 #include <string.h>
 
-#if (GW_SLOT_SIZE % 8U) != 0U || GW_SLOT_RECORD_SIZE > GW_FLASH_PAGE_SIZE
+#if (GW_SLOT_SIZE % 8U) != 0U || GW_SLOT_PAGE_DATA > GW_FLASH_PAGE_SIZE
 #error "Config slot must be doubleword aligned and fit one 2 KiB page"
 #endif
 
@@ -32,6 +32,13 @@ static int ext_v2_valid(const uint8_t *s)
     for (unsigned i = 6U; i < 12U; i++)
       if (ext[i] != 0U) return 0;
   return gw_get_u32(ext + 12) == GwCrc32(s, GW_SLOT_SIZE + 12U);
+}
+
+static int das_record_valid(const uint8_t *s)
+{
+  const uint8_t *d = s + GW_SLOT_RECORD_SIZE;
+  return gw_get_u16(d) == 0x5331U && gw_get_u32(d + 8) == 0U &&
+         gw_get_u32(d + 12) == GwCrc32(s, GW_SLOT_RECORD_SIZE + 12U);
 }
 
 static int slot_valid(const uint8_t *s, gw_config_t *cfg)
@@ -64,14 +71,19 @@ int GwFlashStore_Load(gw_flash_store_t *st, const gw_flash_ops_t *ops, gw_config
   }
   int pick = (valid[0] && valid[1]) ? ((int32_t)(gen[1] - gen[0]) > 0 ? 1 : 0) : (valid[1] ? 1 : (valid[0] ? 0 : -1));
   if (pick < 0) return GW_STORE_EMPTY;
-  if (ops->read(ops->ctx, slot_addr[pick], st->slot_buf, GW_SLOT_RECORD_SIZE) != 0 || !slot_valid(st->slot_buf, cfg))
+  if (ops->read(ops->ctx, slot_addr[pick], st->slot_buf, GW_SLOT_PAGE_DATA) != 0 || !slot_valid(st->slot_buf, cfg))
     return GW_STORE_EMPTY;
   memcpy(image, st->slot_buf + 8, GW_CFG_IMAGE_SIZE);
   const uint8_t *ext = st->slot_buf + GW_SLOT_SIZE;
   if (ext_v2_valid(st->slot_buf))
   {
     st->settings = (gw_feature_settings_t){gw_get_u16(ext + 2), ext[4]};
-    if (ext[5] == 1U)
+    if (das_record_valid(st->slot_buf))
+    {
+      st->das_cfg.valid = 1U;
+      memcpy(st->das_cfg.data, st->slot_buf + GW_SLOT_RECORD_SIZE + 2, GW_DAS_CFG_DLC);
+    }
+    else if (ext[5] == 1U) /* slot written by 98c0bc3: cache inside the ext record; rewritten on next save */
     {
       st->das_cfg.valid = 1U;
       memcpy(st->das_cfg.data, ext + 6, GW_DAS_CFG_DLC);
@@ -98,6 +110,7 @@ static int save(gw_flash_store_t *st, const uint8_t image[GW_CFG_IMAGE_SIZE], gw
 
   uint32_t generation = st->generation + 1U;
   memset(st->slot_buf, 0, GW_SLOT_RECORD_SIZE);
+  memset(st->slot_buf + GW_SLOT_RECORD_SIZE, 0xFF, GW_SLOT_DAS_SIZE); /* erased unless a cache is written */
   gw_put_u32(st->slot_buf, GW_SLOT_MAGIC);
   gw_put_u32(st->slot_buf + 4, generation);
   memcpy(st->slot_buf + 8, image, GW_CFG_IMAGE_SIZE);
@@ -107,21 +120,26 @@ static int save(gw_flash_store_t *st, const uint8_t image[GW_CFG_IMAGE_SIZE], gw
   gw_put_u16(ext, 0x5302U);
   gw_put_u16(ext + 2, settings.enabled_mask);
   ext[4] = settings.target_c;
+  gw_put_u32(ext + 12, GwCrc32(st->slot_buf, GW_SLOT_SIZE + 12U));
+  uint8_t *das = st->slot_buf + GW_SLOT_RECORD_SIZE;
   if (st->das_cfg.valid)
   {
-    ext[5] = 1U;
-    memcpy(ext + 6, st->das_cfg.data, GW_DAS_CFG_DLC);
+    memset(das, 0, GW_SLOT_DAS_SIZE);
+    gw_put_u16(das, 0x5331U);
+    memcpy(das + 2, st->das_cfg.data, GW_DAS_CFG_DLC);
+    gw_put_u32(das + 12, GwCrc32(st->slot_buf, GW_SLOT_RECORD_SIZE + 12U));
   }
-  gw_put_u32(ext + 12, GwCrc32(st->slot_buf, GW_SLOT_SIZE + 12U));
 
   if (st->ops->erase_page(st->ops->ctx, addr) != 0) return GW_STORE_E_IO;
+  if (st->das_cfg.valid &&
+      (st->ops->program(st->ops->ctx, addr + GW_SLOT_RECORD_SIZE, das, GW_SLOT_DAS_SIZE) != 0)) return GW_STORE_E_IO;
   /* A torn update cannot masquerade as a legacy slot with an erased extension. */
   if (st->ops->program(st->ops->ctx, addr + GW_SLOT_SIZE, ext, GW_SLOT_EXT_V2_SIZE) != 0) return GW_STORE_E_IO;
   if (st->ops->read(st->ops->ctx, addr + GW_SLOT_SIZE, st->verify_buf, GW_SLOT_EXT_V2_SIZE) != 0 ||
       memcmp(ext, st->verify_buf, GW_SLOT_EXT_V2_SIZE) != 0) return GW_STORE_E_VERIFY;
   if (st->ops->program(st->ops->ctx, addr, st->slot_buf, GW_SLOT_SIZE) != 0) return GW_STORE_E_IO;
-  if (st->ops->read(st->ops->ctx, addr, st->verify_buf, GW_SLOT_RECORD_SIZE) != 0 ||
-      memcmp(st->verify_buf, st->slot_buf, GW_SLOT_RECORD_SIZE) != 0)
+  if (st->ops->read(st->ops->ctx, addr, st->verify_buf, GW_SLOT_PAGE_DATA) != 0 ||
+      memcmp(st->verify_buf, st->slot_buf, GW_SLOT_PAGE_DATA) != 0)
     return GW_STORE_E_VERIFY;
   st->active_slot = (int8_t)target;
   st->generation = generation;

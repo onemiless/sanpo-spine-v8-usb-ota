@@ -43,12 +43,7 @@ int GwGateway_Forward(const gw_config_t *cfg, const uint8_t bus_of_port[GW_CAR_P
   if (!GW_IS_CAR_PORT(in->port)) return -1;
   const int bench = cfg->flags == GW_CFG_FLAG_BENCH_CAN4;
   const uint8_t bus = bus_of_port[in->port - GW_PORT_CAN1];
-  if (bench)
-  {
-    observe_input(bus, in, now_ms, now_us);
-    if (bus == GW_LOGICAL_BUS_1 && in->id == GW_FEAT_ID_DAS_CONFIG && in->dlc == GW_DAS_CFG_DLC && in->flags == 0U)
-      GwFeat_RestoreOnCarRx(&s_restore, now_ms);
-  }
+  if (bench) observe_input(bus, in, now_ms, now_us);
 
   if (rule < 0) return -1;
   GwRouter_ApplyForward(cfg, rule, in, out, stats);
@@ -69,8 +64,6 @@ void GwGateway_CarProcess(const gw_config_t *cfg, const uint8_t bus_of_port[GW_C
 
   /* MCU2-attached car ports (CAN1/CAN2) rewrite and transmit locally on MCU2 without SPI round-trip. */
   if (bus != GW_LOGICAL_BUS_1 || in->port != GW_PORT_CAN3) return;
-  if (in->id == GW_FEAT_ID_DAS_CONFIG && in->dlc == GW_DAS_CFG_DLC && in->flags == 0U)
-    GwFeat_RestoreOnCarRx(&s_restore, now_ms);
   if ((uint32_t)(now_us - in->ts_us) > GW_REV_MAX_AGE_US) return;
   gw_can_frame_t car_tx = *in;
   if (GwFeat_RewriteCarFrame(&car_tx, in->port, settings, &s_state) &&
@@ -86,6 +79,15 @@ int GwGateway_WithdrawTlssc(const gw_feature_settings_t *settings, uint32_t now_
   s_can3_overlay_pending = 0U;
   return 1;
 }
+
+int GwGateway_NativeDasCfg(uint32_t now_ms)
+{
+  const int pending = s_restore.phase != GW_RESTORE_QUIET_WAIT;
+  GwFeat_RestoreOnCarRx(&s_restore, now_ms);
+  return pending;
+}
+
+void GwGateway_RearmRestore(void) { GwFeat_RestoreInit(&s_restore); }
 
 void GwGateway_ServiceSent(uint8_t level)
 {

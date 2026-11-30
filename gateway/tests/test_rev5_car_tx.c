@@ -149,7 +149,9 @@ int main(int argc, char **argv)
          out.dlc == 6U && out.data[0] == 0x9BU && out.data[5] == 0xE5U);
   gw_can_frame_t native_das = {.port = GW_PORT_CAN3, .id = GW_FEAT_ID_DAS_CONFIG, .dlc = 6,
                                .data = {0x9B, 0xA1, 0xB2, 0xC3, 0xD4, 0xE5}};
+  assert(GwGateway_NativeDasCfg(1050) == 1); /* process_car: backfill was active, withdraw CAN3 */
   GwGateway_CarProcess(&cfg, buses3, chassis3, &native_das, &settings, 1050, 0, &rev_spi, &can3_tx);
+  assert(GwGateway_NativeDasCfg(1100) == 0); /* steady native traffic: nothing to withdraw */
   assert(!GwRing_Count(&can3_tx));
   GwGateway_TickCar(&cfg, chassis3, &settings, &das_cache, 1200, 0, &rev_spi, &can3_tx, &service_tx);
   assert(!GwRing_Count(&can3_tx)); /* backed off immediately */

@@ -822,7 +822,9 @@ static int car_slot(const uint8_t *image, const char *scenario, int car_profile)
   while ((uint32_t)(HAL_GetTick() - last_activity) < GW_QUIET_MS - 1U) run_for(1000U);
   CHECK(erases == base && programs == programmed);
   run_for(2000U);
-  CHECK(erases == base + 1U && programs == programmed + 2U && !s_store.settings_dirty);
+  /* ext + base record, plus the DAS config cache record once a native frame was captured. */
+  CHECK(erases == base + 1U && programs == programmed + 2U + (s_store.das_cfg.valid ? 1U : 0U) &&
+        !s_store.settings_dirty);
   static gw_flash_store_t reloaded;
   CHECK(GwFlashStore_Load(&reloaded, &g_gw_flash_stm32_ops, &parsed, scratch) == GW_STORE_OK);
   CHECK(reloaded.settings.enabled_mask == 0x7858U && reloaded.settings.target_c == 40U);
@@ -1155,6 +1157,24 @@ static int restore_reboot(const uint8_t *image)
   const unsigned post_rec_tx = can[GW_PORT_CAN1].delivered;
   advance_ms(1000U);
   CHECK(can[GW_PORT_CAN1].delivered == post_rec_tx);
+
+  /* Reboot while the car is already awake: a native frame seen before line-ID suppresses the boot backfill. */
+  memset(can, 0, sizeof(can));
+  elapsed = spi_start = spi_done = 0U;
+  exchanges = active = pending = 0U;
+  usb_init[1] = usb_init[2] = 0U;
+  roles = 1;
+  init_1();
+  roles = 2;
+  init_2();
+  CHECK(s_store.das_cfg.valid);
+  frame_in(GW_PORT_CAN1, GW_FEAT_ID_DAS_CONFIG, GW_DAS_CFG_DLC, 0U);
+  memcpy(can[GW_PORT_CAN1].rx[0].data, real1, GW_DAS_CFG_DLC);
+  can[GW_PORT_CAN1].rx[0].data[0] = 0xDBU;
+  run_for(10000U);
+  identify();
+  advance_ms(1000U);
+  CHECK(can[GW_PORT_CAN1].delivered == 0U);
   printf("restore-reboot: single-shot NVS cached, boot/silence/bus-recovery backfill=600 cap, immediate backoff OK\n");
   return 0;
 }

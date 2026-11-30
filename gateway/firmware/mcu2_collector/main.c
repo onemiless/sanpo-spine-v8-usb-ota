@@ -248,6 +248,21 @@ static void revoke_inactive_tlssc(uint32_t now_ms)
 static void local_car_rx(const gw_can_frame_t *f, uint32_t now_ms, uint32_t now_us)
 {
   int restore = GwT2can_IsRestoreFrame(f);
+  /* Native DAS config backs off the backfill even before the line map latches (any local port then).
+   * While a port is bus-off the backfill is held re-armed, so frames drained then do not count. */
+  if (f->id == GW_FEAT_ID_DAS_CONFIG && f->dlc == GW_DAS_CFG_DLC && f->flags == 0U &&
+      !s_can1.bus_off && !s_can2.bus_off && (!s_local_latched || f->port == s_latched_ports[0]))
+  {
+    if (s_local_latched && !s_local_das_cfg.valid)
+    {
+      s_local_das_cfg.valid = 1U;
+      memcpy(s_local_das_cfg.data, f->data, GW_DAS_CFG_DLC);
+    }
+    /* BACKFILL or EXHAUSTED: the last submitted frame may still sit in a hardware slot. */
+    gw_can_t *dc = f->port == GW_PORT_CAN1 ? &s_can1 : (f->port == GW_PORT_CAN2 ? &s_can2 : NULL);
+    if (dc && s_restore.phase != GW_RESTORE_QUIET_WAIT) abort_revoked_slots(dc, 0U, GW_FEAT_BIT_RESTORE);
+    GwFeat_RestoreOnCarRx(&s_restore, now_ms);
+  }
   if (!local_feat_ok())
   {
     if (restore) gw_restore_counts[GW_RS_BLOCKED]++;
@@ -265,20 +280,6 @@ static void local_car_rx(const gw_can_frame_t *f, uint32_t now_ms, uint32_t now_
       GwFeat_ObserveState(&s_feat_state, f, now_ms - age_us / 1000U);
       revoke_inactive_tlssc(now_ms);
     }
-  }
-  if (f->port == chassis && f->id == GW_FEAT_ID_DAS_CONFIG && f->dlc == GW_DAS_CFG_DLC && f->flags == 0U)
-  {
-    if (!s_local_das_cfg.valid)
-    {
-      s_local_das_cfg.valid = 1U;
-      memcpy(s_local_das_cfg.data, f->data, GW_DAS_CFG_DLC);
-    }
-    if (s_restore.phase == GW_RESTORE_BACKFILL)
-    {
-      gw_can_t *cc = chassis == GW_PORT_CAN1 ? &s_can1 : (chassis == GW_PORT_CAN2 ? &s_can2 : NULL);
-      if (cc) abort_revoked_slots(cc, 0U, GW_FEAT_BIT_RESTORE);
-    }
-    GwFeat_RestoreOnCarRx(&s_restore, now_ms);
   }
   if (f->port == chassis && (f->id == GW_FEAT_ID_DAS_CONFIG || f->id == GW_FEAT_ID_DAS_CTRL ||
                              f->id == GW_FEAT_ID_CHASSIS_CTRL || f->id == GW_FEAT_ID_ASSIST_CTRL))
